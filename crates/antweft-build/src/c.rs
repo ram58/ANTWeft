@@ -306,9 +306,7 @@ pub(crate) fn build_c(
             );
             // On Windows every symbol must resolve at link time, so a missing one shows up here.
             if output.contains("undefined symbol: ") {
-                let mut err = crate::errors::import_failure(&output, m, modules);
-                err.details.get_or_insert(output); // the linker's own words, below ours
-                return Err(err);
+                return Err(crate::errors::import_failure(&output, m, modules));
             }
             return Err(crate::errors::extension_failure(
                 &output,
