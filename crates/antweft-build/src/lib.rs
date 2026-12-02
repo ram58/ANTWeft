@@ -21,6 +21,7 @@ mod deps;
 mod errors;
 pub mod go;
 pub mod lock;
+pub mod pydeps;
 pub mod python;
 pub mod state;
 pub mod toolchain;

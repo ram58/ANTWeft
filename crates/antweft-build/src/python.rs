@@ -114,6 +114,11 @@ impl Python {
 /// project folder, then `python3`/`python` on `PATH` (`python`/`py -3` on Windows).
 fn candidates(root: &Path) -> Vec<Vec<String>> {
     let mut out = Vec::new();
+    // The project's own environment, made from the Python chosen below, once it holds the
+    // packages the program asked for.
+    if let Some(p) = crate::pydeps::project_python() {
+        return vec![vec![p.to_string_lossy().into_owned()]];
+    }
     if let Some(p) = antweft_core::config::setting("ANTWEFT_PYTHON") {
         return vec![vec![p]];
     }

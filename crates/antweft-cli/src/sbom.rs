@@ -3,7 +3,8 @@
 //!
 //! - **Components:** the project's source files (SHA-256), the Rust crates in the hidden
 //!   workspace's `Cargo.lock` (purl, crates.io checksum, licence when cargo knows it), the Go
-//!   modules in the generated `go.mod` (purl, `go.sum` hash as a property), and the built
+//!   modules in the generated `go.mod` (purl, `go.sum` hash as a property), the Python packages
+//!   in `antweft.lock` (purl), and the built
 //!   modules and libraries (SHA-256).
 //! - **Toolchains** (rustc, Go, Python, the C compiler) are components with scope `excluded`:
 //!   used to build, not shipped.
@@ -158,6 +159,45 @@ pub(crate) fn bom(root: &Path, python: &Path) -> Value {
                 "purl": purl,
                 "properties": props,
             }));
+        }
+    }
+
+    // Python packages, as installed and recorded in antweft.lock.
+    if let Ok(Some(lock)) = antweft_build::lock::read(root)
+        && let Some(py) = &lock.python
+    {
+        for line in py.resolved.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
+            let (name, version, url) = if let Some((n, v)) = line.split_once("==") {
+                (n.trim(), Some(v.trim()), None)
+            } else if let Some((n, u)) = line.split_once(" @ ") {
+                (n.trim(), None, Some(u.trim()))
+            } else {
+                continue;
+            };
+            // PEP 503 names: lower case, runs of `-_.` as one `-`.
+            let mut norm = String::new();
+            for c in name.chars() {
+                if matches!(c, '-' | '_' | '.') {
+                    if !norm.ends_with('-') {
+                        norm.push('-');
+                    }
+                } else {
+                    norm.extend(c.to_lowercase());
+                }
+            }
+            let purl = match version {
+                Some(v) => format!("pkg:pypi/{norm}@{v}"),
+                None => format!("pkg:pypi/{norm}"),
+            };
+            let mut c = json!({"type": "library", "bom-ref": purl, "name": name, "purl": purl});
+            if let Some(v) = version {
+                c["version"] = json!(v);
+            }
+            if let Some(u) = url {
+                c["externalReferences"] = json!([{"type": "distribution", "url": u}]);
+            }
+            depends.push(purl.clone());
+            components.push(c);
         }
     }
 

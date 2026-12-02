@@ -852,3 +852,111 @@ fn antweft_toml_mistakes_name_their_line() {
     assert_eq!(code, Some(1), "{text}");
     assert!(text.contains("`fast.ad`, but there's no such function"), "{text}");
 }
+
+// --- Python packages --------------------------------------------------------------
+
+/// A one-module wheel built here, so installing it needs no network; returns its `file:` URL.
+fn tiny_wheel(dir: &Path) -> String {
+    let script = "import base64, hashlib, pathlib, sys, zipfile\n\
+        out = pathlib.Path(sys.argv[1]) / 'tinypkg-1.0-py3-none-any.whl'\n\
+        files = {'tinypkg/__init__.py': 'def greet():\\n    return \"hi from tinypkg\"\\n',\n\
+                 'tinypkg-1.0.dist-info/METADATA': 'Metadata-Version: 2.1\\nName: tinypkg\\nVersion: 1.0\\n',\n\
+                 'tinypkg-1.0.dist-info/WHEEL': 'Wheel-Version: 1.0\\nGenerator: test\\nRoot-Is-Purelib: true\\nTag: py3-none-any\\n'}\n\
+        rec = []\n\
+        with zipfile.ZipFile(out, 'w') as z:\n\
+        \x20   for n, c in files.items():\n\
+        \x20       z.writestr(n, c)\n\
+        \x20       d = base64.urlsafe_b64encode(hashlib.sha256(c.encode()).digest()).rstrip(b'=').decode()\n\
+        \x20       rec.append(f'{n},sha256={d},{len(c)}')\n\
+        \x20   rec.append('tinypkg-1.0.dist-info/RECORD,,')\n\
+        \x20   z.writestr('tinypkg-1.0.dist-info/RECORD', '\\n'.join(rec) + '\\n')\n\
+        print(out.resolve().as_uri())\n";
+    let out = Command::new(python_path())
+        .args(["-c", script])
+        .arg(dir)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+/// A script's PEP 723 dependencies are installed into .antweft/venv, which runs it; a warm run
+/// installs nothing; the lock records the version, and `--locked` installs exactly that after
+/// `antweft clean`.
+#[test]
+fn script_dependencies_are_installed_and_locked() {
+    let dir = temp_project(
+        "pydeps",
+        &[("fast.rs", "pub fn add(a: i64, b: i64) -> i64 { a + b }\n")],
+    );
+    let url = tiny_wheel(&dir);
+    std::fs::write(
+        dir.join("main.py"),
+        format!(
+            "# /// script\n# dependencies = [\"tinypkg @ {url}\"]\n# ///\n\
+             import fast, sys, tinypkg\nprint(tinypkg.greet(), fast.add(2, 3), '.antweft' in sys.prefix)\n"
+        ),
+    )
+    .unwrap();
+    let (code, text) = run_in(&dir, &["run", "main.py"], &[("ANTWEFT_PYTHON", "")]);
+    assert_eq!(code, Some(0), "{text}");
+    assert!(text.contains("Installing Python packages (tinypkg"), "{text}");
+    assert!(text.contains("hi from tinypkg 5 True"), "{text}");
+    let lock = std::fs::read_to_string(dir.join("antweft.lock")).unwrap();
+    assert!(lock.contains("[python]") && lock.contains("tinypkg"), "{lock}");
+    let (code, text) = run_in(&dir, &["sbom", "."], &[("ANTWEFT_PYTHON", "")]);
+    assert_eq!(code, Some(0), "{text}");
+    let bom = std::fs::read_to_string(dir.join("sbom.cdx.json")).unwrap();
+    assert!(bom.contains("pkg:pypi/tinypkg"), "the SBOM lists Python packages: {bom}");
+    let (code, text) = run_in(&dir, &["run", "main.py"], &[("ANTWEFT_PYTHON", "")]);
+    assert_eq!(code, Some(0), "{text}");
+    assert!(
+        !text.contains("Installing"),
+        "a warm run installs nothing: {text}"
+    );
+    // After `clean`, --locked installs the locked version; a new requirement needs a new lock.
+    let (code, _) = run_in(&dir, &["clean", "."], &[]);
+    assert_eq!(code, Some(0));
+    let (code, text) = run_in(&dir, &["--locked", "run", "main.py"], &[("ANTWEFT_PYTHON", "")]);
+    assert_eq!(code, Some(0), "{text}");
+    assert!(text.contains("hi from tinypkg 5 True"), "{text}");
+    let main = std::fs::read_to_string(dir.join("main.py")).unwrap();
+    std::fs::write(
+        dir.join("main.py"),
+        main.replace("dependencies = [", "dependencies = [\"six\", "),
+    )
+    .unwrap();
+    let (code, text) = run_in(&dir, &["--locked", "run", "main.py"], &[("ANTWEFT_PYTHON", "")]);
+    assert_eq!(code, Some(1), "{text}");
+    assert!(
+        text.contains("antweft.lock doesn't record these Python packages"),
+        "{text}"
+    );
+}
+
+/// `[project] dependencies` in pyproject.toml work the same way; a broken `# /// script`
+/// block is an error naming the script.
+#[test]
+fn pyproject_dependencies_are_installed() {
+    let dir = temp_project(
+        "pydeps-pyproject",
+        &[("main.py", "import tinypkg\nprint(tinypkg.greet())\n")],
+    );
+    let url = tiny_wheel(&dir);
+    std::fs::write(
+        dir.join("pyproject.toml"),
+        format!("[project]\nname = \"demo\"\nversion = \"0\"\ndependencies = [\"tinypkg @ {url}\"]\n"),
+    )
+    .unwrap();
+    let (code, text) = run_in(&dir, &["run", "main.py"], &[("ANTWEFT_PYTHON", "")]);
+    assert_eq!(code, Some(0), "{text}");
+    assert!(text.contains("hi from tinypkg"), "{text}");
+    std::fs::write(
+        dir.join("main.py"),
+        "# /// script\n# dependencies = [\"x\"]\nimport tinypkg\n",
+    )
+    .unwrap();
+    let (code, text) = run_in(&dir, &["run", "main.py"], &[]);
+    assert_eq!(code, Some(1), "{text}");
+    assert!(text.contains("no closing `# ///` line"), "{text}");
+}

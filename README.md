@@ -280,6 +280,19 @@ A function can take a Python callable, `fast.apply(xs, lambda x: x * 2)`, and ca
   package ids
   ```
 
+- **Python packages your program needs** go in the script's inline metadata (PEP 723), or in `[project]
+  dependencies` in a `pyproject.toml` next to it:
+
+  ```python
+  # /// script
+  # dependencies = ["requests>=2.31", "numpy"]
+  # ///
+  import fast, requests
+  ```
+
+  Antweft installs them into `.antweft/venv`, made from the Python it would otherwise use, and runs your program with
+  it. It uses uv when it's installed, pip otherwise. A run whose packages are already there installs nothing, and the
+  exact versions go in `antweft.lock`.
 - **Downloads:** the first build fetches them (crates.io, the Go module proxy). Later builds reuse them offline, and a
   project with no dependencies never goes online. A Go import with no `require` line still builds with the newest
   version, and Antweft prints the line that pins it.
@@ -397,8 +410,8 @@ same name, functions, records and enums, so the same `main.py` runs either way.
 ### Lockfile and SBOM
 
 - **`antweft.lock`**: when your files name dependencies (a `cargo` block, an `antweft: require` line, a crate or
-  module folder), Antweft writes `antweft.lock` next to them. It records the exact crate and Go module versions
-  resolved, and the Rust, Go, Python and C compiler versions. **Commit it:** a fresh checkout, or a build after
+  module folder, Python packages), Antweft writes `antweft.lock` next to them. It records the exact crate, Go module
+  and Python package versions resolved, and the Rust, Go, Python and C compiler versions. **Commit it:** a fresh checkout, or a build after
   `antweft clean`, uses those versions.
 - **`--locked`** (or `ANTWEFT_LOCKED=1`) in CI: the build uses exactly what the lock records, fails if a toolchain
   differs, and never rewrites the lock.

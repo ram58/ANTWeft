@@ -30,6 +30,9 @@ pub fn run(file: &Path, args: &[String], yes: bool, wasm: bool) -> ExitCode {
     // `absolute`, not `canonicalize`: on Windows the latter gives `\\?\` paths that compilers
     // and error messages handle badly.
     let root = std::path::absolute(parent).unwrap_or_else(|_| parent.to_path_buf());
+    if let Err(code) = python_packages(&root, Some(file)) {
+        return code;
+    }
     let prepared = if wasm {
         prepare_wasm(&root, yes)
     } else {
@@ -38,6 +41,30 @@ pub fn run(file: &Path, args: &[String], yes: bool, wasm: bool) -> ExitCode {
     match prepared {
         Ok(p) => exec_python(&p.python, file, args, p.py_dir.as_deref(), p.wasmtime.as_deref()),
         Err(code) => code,
+    }
+}
+
+/// The Python packages the script (PEP 723) or pyproject.toml names, installed into
+/// `.antweft/venv`, whose Python then runs everything. Nothing happens when none are named.
+fn python_packages(root: &Path, script: Option<&Path>) -> Result<(), ExitCode> {
+    let reqs = match antweft_build::pydeps::requirements(root, script) {
+        Ok(Some(r)) => r,
+        Ok(None) => return Ok(()),
+        Err(e) => return Err(fail(root, &e)),
+    };
+    // The environment is made from the Python that would run otherwise. `locate` is enough to
+    // name it (and cheap on a warm run); `find` only to explain why there's none.
+    let base = match python::locate(root) {
+        Some(p) => p,
+        None => match python::find(root) {
+            Ok(py) => py.executable,
+            Err(e) => return Err(fail(root, &e)),
+        },
+    };
+    let mut log = |s: &str| eprintln!("{s}");
+    match antweft_build::pydeps::prepare(root, &base, &reqs, &mut log) {
+        Ok(_) => Ok(()),
+        Err(e) => Err(fail(root, &e)),
     }
 }
 
@@ -62,6 +89,9 @@ pub fn build(path: &Path, yes: bool, wasm: bool) -> ExitCode {
         return ExitCode::FAILURE;
     }
     let root = std::path::absolute(folder).unwrap_or_else(|_| folder.to_path_buf());
+    if let Err(code) = python_packages(&root, None) {
+        return code;
+    }
     let p = match if wasm {
         prepare_wasm(&root, yes)
     } else {
@@ -178,7 +208,7 @@ pub(crate) fn prepare(root: &Path, yes: bool, baseline: bool) -> Result<Prepared
         names
     };
 
-    // Step 9's fast path: nothing changed since the last successful build, so start Python
+    // The fast path: nothing changed since the last successful build, so start Python
     // right away, without scanning, asking Python about itself, or calling any toolchain.
     let files = project::discover(&root).map(|d| d.files).unwrap_or_default();
     let sources: Vec<PathBuf> = files.iter().map(|f| f.path.clone()).collect();

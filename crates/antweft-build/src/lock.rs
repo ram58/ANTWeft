@@ -17,6 +17,10 @@
 //! intent = '''...'''          # the go.mod Antweft generated (the `antweft: require` lines)
 //! go_mod = '''...'''          # go.mod as Go left it (with indirect requirements)
 //! go_sum = '''...'''
+//!
+//! [python]
+//! requirements = ["requests>=2.31"]   # as the program wrote them
+//! resolved = '''...'''        # the exact versions installed (pip freeze)
 //! ```
 //!
 //! Antweft writes it when the project names dependencies (a `cargo` block, an
@@ -44,6 +48,26 @@ pub struct Lock {
     pub rust: Option<RustLock>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub go: Option<GoLock>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub python: Option<PythonLock>,
+}
+
+/// The Python packages the program asked for, and the exact versions that were installed.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PythonLock {
+    pub requirements: Vec<String>,
+    /// `pip freeze` output: one `name==version` per line.
+    pub resolved: String,
+}
+
+/// Record the Python packages in the lock, keeping everything else in it.
+pub fn set_python(root: &Path, python: PythonLock) -> Result<(), BuildError> {
+    let mut lock = read(root)?.unwrap_or(Lock {
+        version: VERSION,
+        ..Lock::default()
+    });
+    lock.python = Some(python);
+    write(root, &lock)
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -176,11 +200,14 @@ pub fn current(
         }),
         _ => None,
     };
+    // The Python packages are recorded separately (`set_python`); keep them.
+    let python = self::read(root).ok().flatten().and_then(|l| l.python);
     Some(Lock {
         version: VERSION,
         toolchains,
         rust,
         go,
+        python,
     })
 }
 
@@ -202,6 +229,7 @@ mod tests {
                 cargo_lock: "# lock\n[[package]]\nname = \"itoa\"\n".into(),
             }),
             go: None,
+            python: None,
         };
         write(&dir, &lock).unwrap();
         assert_eq!(read(&dir).unwrap(), Some(lock.clone()));
