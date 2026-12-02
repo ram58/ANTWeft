@@ -847,3 +847,111 @@ fn c_output_arrays_come_back_as_lists() {
         "{text}"
     );
 }
+
+/// `@antweft.export`: Rust, C and Go call Python functions by name, with numbers and strings,
+/// from their own threads; an exception is reported and the caller gets zero; an export not
+/// registered yet, and a declared function nothing defines, are clear errors.
+#[test]
+fn native_code_calls_exported_python_functions() {
+    let dir = temp_project(
+        "exports",
+        &[
+            (
+                "main.py",
+                "import antweft, threading\n\n\
+                 @antweft.export\ndef scale(x: float, label: str) -> float:\n    return x * 10 + len(label)\n\n\
+                 @antweft.export\ndef name_of(n: int) -> str:\n    return f'item-{n}'\n\n\
+                 @antweft.export\ndef boom(n: int) -> int:\n    raise ValueError(f'bad {n}')\n\n\
+                 import rs, cc, gg\n\
+                 print('rust', rs.run(2.5))\n\
+                 print('c', cc.run(3), cc.second_char(7), cc.try_boom(5))\n\
+                 print('go', gg.Run(4.0), gg.Name(9))\n\
+                 ts = [threading.Thread(target=rs.run, args=(1.0,)) for _ in range(8)]\n\
+                 [t.start() for t in ts]\n[t.join() for t in ts]\nprint('threads ok')\n",
+            ),
+            (
+                "rs.rs",
+                "use std::ffi::CString;\nuse std::os::raw::c_char;\n\n\
+                 unsafe extern \"C\" {\n    fn scale(x: f64, label: *const c_char) -> f64;\n}\n\n\
+                 /// Calls `scale` from a thread of its own.\n\
+                 pub fn run(x: f64) -> f64 {\n\
+                 \x20   let label = CString::new(\"rs\").unwrap();\n\
+                 \x20   std::thread::spawn(move || unsafe { scale(x, label.as_ptr()) }).join().unwrap()\n}\n",
+            ),
+            (
+                "cc.c",
+                "#include <stdint.h>\ndouble scale(double x, const char *label);\n\
+                 const char *name_of(int64_t n);\nint64_t boom(int64_t n);\n\
+                 double run(int64_t n) { return scale((double)n, \"cc\"); }\n\
+                 int64_t second_char(int64_t n) { const char *s = name_of(n); return s ? s[5] - '0' : -1; }\n\
+                 int64_t try_boom(int64_t n) { return boom(n); }\n",
+            ),
+            (
+                "gg.go",
+                "package gg\n\n/*\n#include <stdint.h>\n#include <stdlib.h>\n\
+                 double scale(double x, const char *label);\nconst char *name_of(int64_t n);\n*/\n\
+                 import \"C\"\n\nimport \"unsafe\"\n\n\
+                 // Run calls scale.\nfunc Run(x float64) float64 {\n\
+                 \tl := C.CString(\"gog\")\n\tdefer C.free(unsafe.Pointer(l))\n\
+                 \treturn float64(C.scale(C.double(x), l))\n}\n\n\
+                 // Name calls name_of from a goroutine.\nfunc Name(n int64) string {\n\
+                 \tch := make(chan string)\n\tgo func() { ch <- C.GoString(C.name_of(C.int64_t(n))) }()\n\
+                 \treturn <-ch\n}\n",
+            ),
+        ],
+    );
+    let (code, text) = run_in(&dir, &["run", "main.py"], &[]);
+    assert_eq!(code, Some(0), "{text}");
+    for want in [
+        "rust 27.0",
+        "c 32.0 7 0",
+        "go 43.0 item-9",
+        "threads ok",
+        "Exception ignored in: 'the exported Python function boom, called from native code'",
+        "ValueError: bad 5",
+    ] {
+        assert!(text.contains(want), "missing {want:?}: {text}");
+    }
+    let (code, text) = run_in(&dir, &["check"], &[]);
+    assert_eq!(code, Some(0), "{text}");
+    assert!(
+        text.contains("main.py:4 → native code can call scale(x: float, label: str) -> float"),
+        "{text}"
+    );
+
+    // Not registered yet: the module with the export isn't imported first.
+    let dir = temp_project(
+        "exports-late",
+        &[
+            (
+                "helpers.py",
+                "import antweft\n\n@antweft.export\ndef later(x: int) -> int:\n    return x + 1\n",
+            ),
+            ("main.py", "import cc\nprint('c', cc.go(1))\n"),
+            (
+                "cc.c",
+                "#include <stdint.h>\nint64_t later(int64_t x);\nint64_t go(int64_t x) { return later(x); }\n",
+            ),
+        ],
+    );
+    let (code, text) = run_in(&dir, &["run", "main.py"], &[]);
+    assert_eq!(code, Some(0), "{text}");
+    assert!(text.contains("c 0"), "{text}");
+    assert!(
+        text.contains("it isn't registered yet: import the module with `@antweft.export def later`"),
+        "{text}"
+    );
+    // Nothing defines it: named at build time, with the export as a way out.
+    std::fs::write(
+        dir.join("cc.c"),
+        "#include <stdint.h>\nint64_t nothere(int64_t x);\nint64_t go(int64_t x) { return nothere(x); }\n",
+    )
+    .unwrap();
+    let (code, text) = run_in(&dir, &["run", "main.py"], &[]);
+    assert_eq!(code, Some(1), "{text}");
+    assert!(
+        text.contains("`cc.c` uses `nothere`, but nothing defines it"),
+        "{text}"
+    );
+    assert!(text.contains("mark it `@antweft.export`"), "{text}");
+}

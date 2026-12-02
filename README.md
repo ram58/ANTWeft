@@ -240,6 +240,36 @@ A function can take a Python callable, `fast.apply(xs, lambda x: x * 2)`, and ca
   called again, and their result is discarded.
 - **Threads:** a call taking a callback always lets other Python threads run.
 
+### Calling Python by name: `@antweft.export`
+
+Native code can also call a Python function by its name, without being handed it:
+
+```python
+import antweft
+
+@antweft.export
+def scale(x: float, label: str) -> float:
+    return x * 2
+```
+
+```rust
+unsafe extern "C" {
+    fn scale(x: f64, label: *const std::os::raw::c_char) -> f64;
+}
+```
+
+In C, declare `double scale(double x, const char *label);`, and in Go put that prototype in the cgo comment and call
+`C.scale`. Then call it like any C function, from any thread.
+- **Types:** `int` is `int64_t`, `float` is `double`, `bool` is `bool`, `str` is a UTF-8 `const char *`. A `str`
+  result stays valid until the same thread calls the same function again. `-> None` returns nothing.
+- **Order:** the module with the `@antweft.export` must be imported before native code calls it. Otherwise the
+  call reports a clear error and returns zero.
+- **Exceptions:** there's no Python caller to raise to, so an exception is printed with its traceback (as
+  "Exception ignored in …") and the native caller gets zero (or `NULL`).
+- **The GIL:** in a project with exports, every native function lets other Python threads run during its call, so a
+  native thread calling Python can't deadlock. Mark one `antweft: keep-gil` to opt out.
+- `antweft check` lists the exports. A declared function that nothing defines is a build error naming it.
+
 ### The GIL
 
 - **Released when it pays:** other Python threads keep running while a call works on text, bytes or lists of 16 KiB or
@@ -300,7 +330,7 @@ A function can take a Python callable, `fast.apply(xs, lambda x: x * 2)`, and ca
   manifest: its dependencies, edition and `mod` files. A binary crate, a workspace or a `cdylib`-only library gets a
   note saying why it isn't a module.
 - **A folder with its own `go.mod`** is one module too: its root package (every non-test `.go` file there), built from
-  that `go.mod` with its dependencies.
+  that `go.mod` with its dependencies. A type, its `New...` constructor and its methods may be in different files.
 - **Leaving a folder out:** put an empty `.antweft-skip` file in it (vendored or generated code).
 
 ### Code that calls across languages: the shared native core
@@ -482,7 +512,6 @@ The same settings as environment variables win over the file:
   `.py` file of the same name.
 - **C++:** only `extern "C"` functions are bound; classes need `extern "C"` wrappers for now. A C++ file needs a
   header.
-- **Go module folders:** a type's methods must be in the same file as the type.
 - **Rust statics:** a Rust file that is both a Python module and a C-ABI library has two copies of its own statics
   (C's globals are shared; Rust's aren't, yet).
 - **Crate folders:** their own `[profile]` and `[patch]` sections don't apply, and they can't be in the shared

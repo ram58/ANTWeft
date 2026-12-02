@@ -166,7 +166,12 @@ pub(crate) fn bom(root: &Path, python: &Path) -> Value {
     if let Ok(Some(lock)) = antweft_build::lock::read(root)
         && let Some(py) = &lock.python
     {
-        for line in py.resolved.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
+        for line in py
+            .resolved
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        {
             let (name, version, url) = if let Some((n, v)) = line.split_once("==") {
                 (n.trim(), Some(v.trim()), None)
             } else if let Some((n, u)) = line.split_once(" @ ") {

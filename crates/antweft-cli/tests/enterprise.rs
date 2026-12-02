@@ -615,6 +615,48 @@ fn go_module_folders_are_modules() {
     assert!(names_a_hidden_path(&text).is_none(), "{text}");
 }
 
+/// In a module folder, a type, its constructor and its methods may be in different files: one
+/// class, each method's stub naming its own file and line.
+#[test]
+fn go_methods_may_be_in_other_files() {
+    let dir = temp_project(
+        "go-split-class",
+        &[
+            ("shop/go.mod", "module example.com/shop\n\ngo 1.22\n"),
+            (
+                "shop/types.go",
+                "package shop\n\n// Cart holds items.\ntype Cart struct{ items []Item }\n\n\
+                 // Item is one line of a cart.\ntype Item struct {\n\tName  string\n\tPrice int64\n}\n",
+            ),
+            (
+                "shop/new.go",
+                "package shop\n\n// NewCart starts empty.\nfunc NewCart() *Cart { return &Cart{} }\n",
+            ),
+            (
+                "shop/methods.go",
+                "package shop\n\nimport \"strings\"\n\n// Add puts an item in.\nfunc (c *Cart) Add(it Item) { c.items = append(c.items, it) }\n\n\
+                 // Total adds the prices.\nfunc (c *Cart) Total() int64 {\n\tvar t int64\n\tfor _, it := range c.items {\n\t\tt += it.Price\n\t}\n\treturn t\n}\n\n\
+                 // Names lists the items.\nfunc (c *Cart) Names() string {\n\tn := []string{}\n\tfor _, it := range c.items {\n\t\tn = append(n, it.Name)\n\t}\n\treturn strings.Join(n, \",\")\n}\n",
+            ),
+            (
+                "main.py",
+                "import shop\nc = shop.Cart()\nc.Add(shop.Item(Name='tea', Price=3))\nc.Add(shop.Item(Name='jam', Price=4))\nprint(c.Total(), c.Names())\n",
+            ),
+        ],
+    );
+    let (code, text) = run_in(&dir, &["run", "main.py"], &[]);
+    assert_eq!(code, Some(0), "{text}");
+    assert!(text.starts_with("7 tea,jam\n"), "{text}");
+    let stub = std::fs::read_to_string(dir.join("typings/shop.pyi")).unwrap();
+    assert!(stub.contains("Defined in shop/methods.go:6"), "{stub}");
+    assert!(stub.contains("Defined in shop/types.go:4"), "{stub}");
+    // A file of another package is named, with the one it disagrees with.
+    std::fs::write(dir.join("shop/extra.go"), "package other\n").unwrap();
+    let (code, text) = run_in(&dir, &["run", "main.py"], &[]);
+    assert_eq!(code, Some(1), "{text}");
+    assert!(text.contains("`shop/extra.go` is package `other`"), "{text}");
+}
+
 // --- C files calling each other ------------------------------------------------------
 
 /// A C file calling another's function links to it through the shared C core: one copy of the
@@ -907,7 +949,10 @@ fn script_dependencies_are_installed_and_locked() {
     let (code, text) = run_in(&dir, &["sbom", "."], &[("ANTWEFT_PYTHON", "")]);
     assert_eq!(code, Some(0), "{text}");
     let bom = std::fs::read_to_string(dir.join("sbom.cdx.json")).unwrap();
-    assert!(bom.contains("pkg:pypi/tinypkg"), "the SBOM lists Python packages: {bom}");
+    assert!(
+        bom.contains("pkg:pypi/tinypkg"),
+        "the SBOM lists Python packages: {bom}"
+    );
     let (code, text) = run_in(&dir, &["run", "main.py"], &[("ANTWEFT_PYTHON", "")]);
     assert_eq!(code, Some(0), "{text}");
     assert!(

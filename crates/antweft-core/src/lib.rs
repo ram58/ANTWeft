@@ -5,6 +5,7 @@
 //! components. See "The type core".
 
 pub mod config;
+pub mod exports;
 pub mod project;
 
 use serde::Serialize;
@@ -710,6 +711,14 @@ pub fn release_gil_for_kept_callbacks(modules: &mut [Module]) -> bool {
     if !any {
         return false;
     }
+    release_gil_everywhere(modules);
+    true
+}
+
+/// Every function releases the GIL during its call, except where the user marked
+/// `antweft: keep-gil`: for projects whose native code may call Python from its own threads
+/// (kept callbacks, `@antweft.export` functions), where a kept GIL could deadlock.
+pub fn release_gil_everywhere(modules: &mut [Module]) {
     let release = |f: &mut Function| {
         if f.gil_mark.is_none() {
             f.gil = Gil::Release;
@@ -725,7 +734,6 @@ pub fn release_gil_for_kept_callbacks(modules: &mut [Module]) -> bool {
             }
         }
     }
-    true
 }
 
 /// A doc comment's lines as a docstring: common indentation and trailing blank lines removed,

@@ -19,6 +19,7 @@ mod c;
 pub mod core;
 mod deps;
 mod errors;
+mod exports;
 pub mod go;
 pub mod lock;
 pub mod pydeps;
@@ -191,7 +192,15 @@ pub fn build(
     let cgo = modules.iter().any(|m| {
         m.lang == Lang::Go && std::fs::read_to_string(root.join(&m.path)).is_ok_and(|t| go::uses_cgo(&t))
     });
-    let native = core::NativeCore::plan(root, modules, &py_dir, &rust_abi, cgo)?;
+    // Python functions native code calls by name (`@antweft.export`).
+    let py_exports = antweft_core::exports::scan(root).map_err(|e| {
+        BuildError::new(
+            e.message,
+            format!("{}:{}", antweft_core::project::display(&e.file), e.line),
+            "fix the function, or remove `@antweft.export` from it",
+        )
+    })?;
+    let native = core::NativeCore::plan(root, modules, &py_dir, &rust_abi, cgo, !py_exports.is_empty())?;
     let mut keep = native.as_ref().map(core::NativeCore::files).unwrap_or_default();
     if modules.iter().any(|m| m.lang == Lang::Go) {
         keep.push(go::library_name(&go::library_stem(root, modules)));
@@ -227,6 +236,11 @@ pub fn build(
     };
     let (rust, c, go) = (of(Lang::Rust), of(Lang::C), of(Lang::Go));
     let warm = start_warm_up(tc, log);
+    // The exported Python functions' library, before anything that links it.
+    if let Some(n) = native.as_ref().filter(|_| !py_exports.is_empty()) {
+        warm.wait()?;
+        exports::build(&py_exports, n, py, tc, &build_dir)?;
+    }
     // The three languages build at the same time; each one's progress lines come
     // back whole through a channel, and its results are merged in the order Rust, C, Go.
     let parts: Vec<Result<Built, BuildError>> = std::thread::scope(|scope| {

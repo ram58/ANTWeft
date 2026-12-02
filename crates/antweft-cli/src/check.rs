@@ -37,6 +37,8 @@ pub(crate) struct Output {
     pub pending: Vec<Pending>,
     pub notes: Vec<Note>,
     pub errors: Vec<ParseError>,
+    /// Python functions native code calls by name (`@antweft.export`).
+    pub exports: Vec<antweft_core::exports::PyExport>,
 }
 
 pub fn run(path: &Path, json: bool) -> ExitCode {
@@ -95,12 +97,18 @@ pub(crate) fn scan(root: &Path, cc: &dyn Fn() -> Result<CCompiler, BuildError>) 
         location: project::display(root),
         next: "check that the folder exists and you can read it".into(),
     })?;
+    let exports = antweft_core::exports::scan(root).map_err(|e| Report {
+        what: e.message,
+        location: format!("{}:{}", project::display(&e.file), e.line),
+        next: "fix the function, or remove `@antweft.export` from it".into(),
+    })?;
     let mut out = Output {
         root: root.to_path_buf(),
         modules: Vec::new(),
         pending: Vec::new(),
         notes: found.notes,
         errors: Vec::new(),
+        exports,
     };
     let compiler: OnceCell<Result<CCompiler, BuildError>> = OnceCell::new();
     for file in found.files {
@@ -146,56 +154,12 @@ pub(crate) fn scan(root: &Path, cc: &dyn Fn() -> Result<CCompiler, BuildError>) 
                         .as_deref()
                         .and_then(|pre| antweft_scan_c::c_type_named(pre, name, long))
                 };
-                match antweft_scan_go::scan_with(&file.module, &file.path, &source, &lookup) {
-                    Ok(mut m) => {
-                        // A module folder: its root package is every .go file there.
-                        if let Some(g) = &file.go_mod {
+                // A module folder: its root package is every .go file there, scanned together so a
+                // type's methods and constructor may be in any of them.
+                if let Some(g) = &file.go_mod {
+                    match scan_go_package(root, &file.module, &g.dir, &file.path, &lookup) {
+                        Ok(mut m) => {
                             m.go_mod = Some(g.clone());
-                            mark_file(&mut m, &file.path);
-                            let mut others: Vec<PathBuf> = std::fs::read_dir(root.join(&g.dir))
-                                .map(|d| d.flatten().map(|e| e.path()).collect())
-                                .unwrap_or_default();
-                            others.sort();
-                            for p in others {
-                                let name = p.file_name().unwrap_or_default().to_string_lossy().into_owned();
-                                let rel = g.dir.join(&name);
-                                if !name.ends_with(".go") || name.ends_with("_test.go") || rel == file.path {
-                                    continue;
-                                }
-                                let Ok(text) = std::fs::read_to_string(&p) else {
-                                    continue;
-                                };
-                                match antweft_scan_go::scan_with(&file.module, &rel, &text, &lookup) {
-                                    Ok(mut more) => {
-                                        mark_file(&mut more, &rel);
-                                        if more.go_package != m.go_package {
-                                            out.errors.push(error(
-                                                1,
-                                                1,
-                                                format!(
-                                                    "`{}` is package `{}`, but the module's other files are package `{}`",
-                                                    project::display(&rel),
-                                                    more.go_package.clone().unwrap_or_default(),
-                                                    m.go_package.clone().unwrap_or_default()
-                                                ),
-                                                None,
-                                            ));
-                                            continue;
-                                        }
-                                        m.functions.extend(more.functions);
-                                        m.classes.extend(more.classes);
-                                        m.skipped.extend(more.skipped);
-                                    }
-                                    Err(e) => out.errors.push(ParseError {
-                                        path: rel.clone(),
-                                        lang: Lang::Go,
-                                        line: e.line,
-                                        column: e.column,
-                                        message: e.message,
-                                        details: None,
-                                    }),
-                                }
-                            }
                             if m.go_package.as_deref() == Some("main") {
                                 out.notes.push(project::Note {
                                     path: g.dir.clone(),
@@ -205,9 +169,14 @@ pub(crate) fn scan(root: &Path, cc: &dyn Fn() -> Result<CCompiler, BuildError>) 
                                 });
                                 continue;
                             }
+                            out.modules.push(m);
                         }
-                        out.modules.push(m);
+                        Err(e) => out.errors.push(e),
                     }
+                    continue;
+                }
+                match antweft_scan_go::scan_with(&file.module, &file.path, &source, &lookup) {
+                    Ok(m) => out.modules.push(m),
                     Err(e) => out.errors.push(error(e.line, e.column, e.message, None)),
                 }
             }
@@ -247,7 +216,12 @@ pub(crate) fn scan(root: &Path, cc: &dyn Fn() -> Result<CCompiler, BuildError>) 
         }
     }
     apply_function_settings(&mut out.modules)?;
-    antweft_core::release_gil_for_kept_callbacks(&mut out.modules);
+    if out.exports.is_empty() {
+        antweft_core::release_gil_for_kept_callbacks(&mut out.modules);
+    } else {
+        // Native code may call the exported Python functions from its own threads.
+        antweft_core::release_gil_everywhere(&mut out.modules);
+    }
     Ok(out)
 }
 
@@ -446,6 +420,14 @@ fn parse_error_report(e: &ParseError) -> Report {
 
 fn print_human(out: &Output) {
     let total = out.modules.len() + out.pending.len() + out.errors.len();
+    for e in &out.exports {
+        println!(
+            "{}:{} → native code can call {} (@antweft.export)",
+            project::display(&e.file),
+            e.line,
+            e.signature()
+        );
+    }
     if total == 0 && out.notes.is_empty() {
         println!("No .rs or .c files found in {}.", project::display(&out.root));
         println!("Put a Rust or C file next to your Python code, e.g. fast.rs, then run this again.");
@@ -641,13 +623,93 @@ fn plural<'a>(n: usize, one: &'a str, many: &'a str) -> &'a str {
     if n == 1 { one } else { many }
 }
 
-/// Record `file` on everything a scan of it found (a module spanning several files).
-fn mark_file(m: &mut antweft_core::Module, file: &Path) {
+/// A Go module folder's root package: every non-test `.go` file in `dir`, scanned as one text
+/// (Go's grammar takes several `package` and `import` clauses), so a type's methods may be in
+/// any file. Lines are mapped back to their own files.
+fn scan_go_package(
+    root: &Path,
+    module: &str,
+    dir: &Path,
+    first: &Path,
+    lookup: antweft_scan_go::CTypeLookup,
+) -> Result<antweft_core::Module, ParseError> {
+    let mut files: Vec<PathBuf> = std::fs::read_dir(root.join(dir))
+        .map(|d| {
+            d.flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .filter(|n| n.ends_with(".go") && !n.ends_with("_test.go"))
+                .map(|n| dir.join(n))
+                .collect()
+        })
+        .unwrap_or_default();
+    files.sort();
+    let package_of = |text: &str| {
+        text.lines()
+            .map(str::trim)
+            .find_map(|l| l.strip_prefix("package "))
+            .map(|p| p.split_whitespace().next().unwrap_or("").to_string())
+    };
+    let err = |path: &Path, line: usize, column: usize, message: String| ParseError {
+        path: path.to_path_buf(),
+        lang: Lang::Go,
+        line,
+        column,
+        message,
+        details: None,
+    };
+    let mut combined = String::new();
+    // (first line in `combined`, file)
+    let mut spans: Vec<(usize, PathBuf)> = Vec::new();
+    let mut package: Option<(String, PathBuf)> = None;
+    for rel in &files {
+        let text = std::fs::read_to_string(root.join(rel))
+            .map_err(|e| err(rel, 0, 0, format!("couldn't read the file: {e}")))?;
+        let p = package_of(&text).unwrap_or_default();
+        match &package {
+            None => package = Some((p, rel.clone())),
+            Some((q, other)) if *q != p => {
+                return Err(err(
+                    rel,
+                    1,
+                    1,
+                    format!(
+                        "`{}` is package `{p}`, but `{}` is package `{q}`; a module folder's files are one package",
+                        project::display(rel),
+                        project::display(other)
+                    ),
+                ));
+            }
+            Some(_) => {}
+        }
+        spans.push((combined.lines().count() + 1, rel.clone()));
+        combined.push_str(&text);
+        if !text.ends_with('\n') {
+            combined.push('\n');
+        }
+    }
+    let locate = |line: usize| -> (PathBuf, usize) {
+        spans
+            .iter()
+            .rev()
+            .find(|(start, _)| line >= *start)
+            .map_or((first.to_path_buf(), line), |(start, f)| {
+                (f.clone(), line - start + 1)
+            })
+    };
+    let mut m = antweft_scan_go::scan_with(module, first, &combined, lookup).map_err(|e| {
+        let (f, l) = locate(e.line);
+        err(&f, l, e.column, e.message)
+    })?;
+    let fix = |file: &mut Option<PathBuf>, line: &mut usize| {
+        let (f, l) = locate(*line);
+        *file = Some(f);
+        *line = l;
+    };
     for f in &mut m.functions {
-        f.file = Some(file.to_path_buf());
+        fix(&mut f.file, &mut f.line);
     }
     for c in &mut m.classes {
-        c.file = Some(file.to_path_buf());
+        fix(&mut c.file, &mut c.line);
         for x in c
             .methods
             .iter_mut()
@@ -655,10 +717,11 @@ fn mark_file(m: &mut antweft_core::Module, file: &Path) {
             .chain(c.constructor.iter_mut())
             .chain(c.statics.iter_mut())
         {
-            x.file = Some(file.to_path_buf());
+            fix(&mut x.file, &mut x.line);
         }
     }
-    for s in &mut m.skipped {
-        s.file = Some(file.to_path_buf());
+    for sk in &mut m.skipped {
+        fix(&mut sk.file, &mut sk.line);
     }
+    Ok(m)
 }

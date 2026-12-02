@@ -364,26 +364,52 @@ pub(crate) fn extension_failure(output: &str, module: &Module, what: &str) -> Bu
 /// A module that was built but won't load: a symbol the user's code uses but nothing defines
 /// is theirs to fix; anything else is Antweft's bug.
 pub(crate) fn import_failure(output: &str, module: &Module, all: &[Module]) -> BuildError {
+    if let Some(e) = undefined_symbol_error(output, module, all) {
+        return e;
+    }
+    BuildError::bug(
+        format!("the built module `{}` doesn't load", module.name),
+        format!("importing `{}`", module.name),
+        output,
+    )
+}
+
+/// The first symbol a linker or loader couldn't find, in the forms lld (`undefined symbol: x`),
+/// Apple's ld (`"_x", referenced from`), GNU ld (``undefined reference to `x'``) and the macOS
+/// loader (`symbol not found in flat namespace '_x'`) print it.
+pub(crate) fn undefined_symbol(output: &str) -> Option<String> {
     let plain = crate::strip_ansi(output);
-    let symbol = plain
+    let after = plain
         .split("undefined symbol: ")
         .nth(1)
         .or_else(|| plain.split("symbol not found in flat namespace '").nth(1))
-        .map(|s| {
-            s.split(|c: char| c == '\'' || c.is_whitespace())
-                .next()
-                .unwrap_or("")
-                .trim_start_matches('_')
-                .to_string()
-        })
-        .filter(|s| !s.is_empty());
-    if let Some(sym) = symbol {
+        .or_else(|| plain.split("undefined reference to `").nth(1))
+        .or_else(|| {
+            plain
+                .lines()
+                .find(|l| l.contains("\", referenced from"))
+                .and_then(|l| l.split('"').nth(1))
+        })?;
+    let sym = after
+        .split(|c: char| c == '\'' || c == '"' || c.is_whitespace())
+        .next()
+        .unwrap_or("")
+        .trim_start_matches('_')
+        .to_string();
+    (!sym.is_empty()).then_some(sym)
+}
+
+/// A symbol `module` uses that nothing defines, as the user's error to fix; `None` when the
+/// output names no such symbol.
+pub(crate) fn undefined_symbol_error(output: &str, module: &Module, all: &[Module]) -> Option<BuildError> {
+    let sym = undefined_symbol(output)?;
+    {
         // Defined in another of the project's files? Each file is its own module for now.
         if let Some(other) = all
             .iter()
             .find(|o| o.name != module.name && o.functions.iter().any(|f| f.name == sym))
         {
-            return BuildError::new(
+            return Some(BuildError::new(
                 format!(
                     "`{}` uses `{sym}`, which is in `{}`, but Antweft didn't see the call (a call \
                      behind a macro or a function pointer isn't seen)",
@@ -397,20 +423,17 @@ pub(crate) fn import_failure(output: &str, module: &Module, all: &[Module]) -> B
                     display(&module.path),
                     display(&other.path)
                 ),
-            );
+            ));
         }
-        return BuildError::new(
+        Some(BuildError::new(
             format!("`{}` uses `{sym}`, but nothing defines it", display(&module.path)),
             display(&module.path),
-            "define it, or if it comes from a library, link it into the module yourself for now \
-             (linking extra libraries arrives later)",
-        );
+            format!(
+                "define it; if it's a Python function, mark it `@antweft.export` (`def {sym}(...)` with \
+                 typed parameters); if it comes from a library, link it into the module yourself for now"
+            ),
+        ))
     }
-    BuildError::bug(
-        format!("the built module `{}` doesn't load", module.name),
-        format!("importing `{}`", module.name),
-        output,
-    )
 }
 
 #[cfg(test)]

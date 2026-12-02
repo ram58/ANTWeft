@@ -36,6 +36,9 @@ pub fn lib_name(module: &str) -> String {
     }
 }
 
+/// The library of `@antweft.export` functions, which native code calls by name.
+pub const EXPORTS_LIB: &str = "antweft_exports";
+
 /// The library's file name on this platform.
 pub fn lib_file(name: &str) -> String {
     if cfg!(windows) {
@@ -79,6 +82,7 @@ impl NativeCore {
         dir: &Path,
         rust_abi: &[(String, antweft_scan_rust::CAbi)],
         cgo: bool,
+        exports: bool,
     ) -> Result<Option<NativeCore>, BuildError> {
         let has_c = modules.iter().any(|m| m.lang == Lang::C);
         let c_uses = c_uses(root, modules)?;
@@ -92,13 +96,20 @@ impl NativeCore {
         let has_cpp = modules
             .iter()
             .any(|m| m.lang == Lang::C && crate::c::is_cpp(&m.path));
-        if !((has_c && (imports_c || cgo || !c_uses.is_empty() || has_cpp)) || !exporters.is_empty()) {
+        if !((has_c && (imports_c || cgo || !c_uses.is_empty() || has_cpp))
+            || !exporters.is_empty()
+            || exports)
+        {
             return Ok(None);
         }
         let mut core = NativeCore {
             dir: dir.to_path_buf(),
             ..NativeCore::default()
         };
+        // The `@antweft.export` functions' library comes first: every other library may use it.
+        if exports {
+            core.c_libs.push((String::new(), EXPORTS_LIB.to_string()));
+        }
         for m in c_build_order(modules, &c_uses, root)? {
             core.c_libs.push((m.name.clone(), lib_name(&m.name)));
         }

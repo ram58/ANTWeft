@@ -1,11 +1,28 @@
-"""Antweft's Python runtime: the exceptions that native code raises in Python.
+"""Antweft's Python runtime: the exceptions that native code raises in Python, and
+``export`` for Python functions native code calls.
 
 Generated extension modules import this package and raise these classes, so user code can
 catch them by name, e.g. ``except antweft.RustPanic``.
 """
 
 __version__ = "0.1.0.dev0"
-__all__ = ["AntweftError", "GoPanic", "NativeError", "RustPanic", "library"]
+__all__ = ["AntweftError", "GoPanic", "NativeError", "RustPanic", "export", "library"]
+
+# Functions marked @export, by name, for the native side to find.
+_exports = {}
+
+
+def export(fn):
+    """Make ``fn`` callable from Rust, C and Go by its name.
+
+    The native side declares it as a C function (``extern "C" { fn scale(x: f64) -> f64; }``, a C
+    prototype, a cgo prototype) and calls it, from any thread. Parameters and results are
+    ``int``, ``float``, ``bool`` and ``str``; Antweft reads the annotations when it builds. The
+    module defining it must be imported before native code calls it. An exception it raises is
+    reported as unraisable, and the native caller gets zero (or NULL).
+    """
+    _exports[fn.__name__] = fn
+    return fn
 
 
 def library(name):

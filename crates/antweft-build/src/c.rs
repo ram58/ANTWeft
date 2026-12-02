@@ -270,6 +270,10 @@ pub(crate) fn build_c(
                 if let Some((_, used)) = n.c_uses.iter().find(|(mm, _)| *mm == m.name) {
                     lib_extra.extend(n.link_flags(used.iter().map(String::as_str)));
                 }
+                // The `@antweft.export` Python functions it may call.
+                if n.c_names().any(|l| l == crate::core::EXPORTS_LIB) {
+                    lib_extra.extend(n.link_flags([crate::core::EXPORTS_LIB]));
+                }
                 shared_library(tc, &obj, &n.path(name), name, &lib_extra, &build_dir, m)?;
                 extra.extend(n.link_flags([name.as_str()]));
                 Vec::new()
@@ -415,6 +419,10 @@ fn shared_library(
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
         );
+        // A function it calls that nothing defines: the user's to fix, named.
+        if let Some(e) = crate::errors::undefined_symbol_error(&output, m, &[]) {
+            return Err(e);
+        }
         let f = m.path.display().to_string();
         let mut err = BuildError::new(
             format!(
