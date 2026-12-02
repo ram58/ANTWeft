@@ -1,0 +1,322 @@
+//! The Wasm target: each Rust file as a Wasm component, with a Python module of the same
+//! name that calls it through wasmtime. C and Go aren't built as Wasm yet.
+//!
+//! ```text
+//! .antweft/wasm/       the cargo workspace: the user's crates and the generated guest crates
+//! .antweft/wasm-py/    the components (<module>.wasm), their Python modules, Antweft's runtime
+//! ```
+
+use crate::{BuildError, Log, RUNTIME_PY, WASM_PY, errors, write_if_changed};
+use antweft_core::{Lang, Module};
+use antweft_gen::Names;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+pub const TARGET: &str = "wasm32-wasip2";
+
+/// The wasmtime the Python modules call components with.
+pub const WASMTIME_VERSION: &str = "51.0.0";
+
+/// Every wheel of wasmtime 51.0.0 on PyPI and its sha256 (from PyPI). pip runs in
+/// hash-checking mode with these, so it refuses any other file, as for zig.
+const WASMTIME_WHEELS: [(&str, &str); 11] = [
+    (
+        "android_26_arm64_v8a",
+        "ae46ab75887a5671698116de1cd1996d3a4cdce2a10dcceb412581c9269d083e",
+    ),
+    (
+        "android_26_x86_64",
+        "3064481dd2e8ab6c7363ce667827f9f891397f448e4e10c9347393fe80fbb768",
+    ),
+    (
+        "any",
+        "e33711a78d289f98cb2302d494eed1f3498585dbdb8c6d86dbfe0c99b6b4bd4c",
+    ),
+    (
+        "macosx_10_13_x86_64",
+        "caa082345cef1a9d70d493a105f620e3c881b9e9a515b153b1d4a5e5bc14e5aa",
+    ),
+    (
+        "macosx_11_0_arm64",
+        "ace48412f269c8f29eb9f160b5259c7895720f986f99a8e84a625bba2d457913",
+    ),
+    (
+        "manylinux1_x86_64",
+        "cb4a48bae3de3c0ca99a67e05debbe4bfe48bea7f25ac71ee42fb3fd681ef93c",
+    ),
+    (
+        "manylinux2014_aarch64",
+        "4c1ea115c98b1b0fe6dca5f7feb72691ec570fd153a6f9402920233118cacadb",
+    ),
+    (
+        "musllinux_1_2_aarch64",
+        "e830918bde48ba39c514de5e8fe4662ce2810ac9d82dc421daaf550fe7a7dd54",
+    ),
+    (
+        "musllinux_1_2_x86_64",
+        "86f7e0d10facc02230a91531ecf09705a0ef81ef17cc96f5880d0655b9e95621",
+    ),
+    (
+        "win_amd64",
+        "ee0f1c5da515e1b8caaeb755102421a610704777830771d06290fb1e37a9cc49",
+    ),
+    (
+        "win_arm64",
+        "7f5e0f67a886fcf5d5bc218ae7052b34ee52c688d5db11dd5f0fa2d5e39c79fd",
+    ),
+];
+
+/// Where Antweft keeps its own copy of wasmtime.
+pub fn wasmtime_dir() -> PathBuf {
+    crate::zig::cache_dir().join(format!("wasmtime-{WASMTIME_VERSION}"))
+}
+
+/// Where the Python modules find wasmtime: `Some(None)` when the program's Python has it,
+/// `Some(Some(dir))` for Antweft's copy, `None` when neither does.
+pub fn wasmtime_found(py: &crate::python::Python) -> Option<Option<PathBuf>> {
+    let own = Command::new(&py.executable)
+        .args(["-c", "import wasmtime.component"])
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if own {
+        return Some(None);
+    }
+    let dir = wasmtime_dir();
+    dir.join("wasmtime")
+        .join("__init__.py")
+        .is_file()
+        .then_some(Some(dir))
+}
+
+/// The error that asks to download wasmtime (the CLI offers it, like zig).
+pub fn wasmtime_missing() -> BuildError {
+    let mut e = BuildError::new(
+        "Wasm builds need the `wasmtime` Python package, which isn't installed",
+        "running a Wasm build",
+        format!(
+            "run this again and say yes to download wasmtime {WASMTIME_VERSION} into Antweft's cache \
+             (or pass --yes), or `pip install wasmtime=={WASMTIME_VERSION}` into your Python"
+        ),
+    );
+    e.fix = Some(crate::Fix::DownloadWasmtime);
+    e
+}
+
+/// Download wasmtime into Antweft's cache with the program's pip, hash-checked. The caller
+/// has asked the user first.
+pub fn download_wasmtime(py: &crate::python::Python, log: Log) -> Result<PathBuf, BuildError> {
+    let dir = wasmtime_dir();
+    log(&format!(
+        "Downloading wasmtime {WASMTIME_VERSION} into Antweft's cache..."
+    ));
+    let mut reqs = format!("wasmtime=={WASMTIME_VERSION}");
+    for (_, hash) in WASMTIME_WHEELS {
+        reqs.push_str(&format!(" \\\n    --hash=sha256:{hash}"));
+    }
+    let file = crate::zig::cache_dir().join(format!("wasmtime-{WASMTIME_VERSION}-hashes.txt"));
+    std::fs::create_dir_all(crate::zig::cache_dir())
+        .and_then(|()| std::fs::write(&file, reqs + "\n"))
+        .map_err(|e| BuildError::io(e, &file))?;
+    let out = Command::new(&py.executable)
+        .args([
+            "-m",
+            "pip",
+            "install",
+            "--quiet",
+            "--disable-pip-version-check",
+            "--no-deps",
+        ])
+        .args([
+            "--only-binary",
+            ":all:",
+            "--require-hashes",
+            "--upgrade",
+            "--target",
+        ])
+        .arg(&dir)
+        .arg("-r")
+        .arg(&file)
+        .output()
+        .map_err(|e| {
+            BuildError::new(
+                format!("couldn't run pip: {e}"),
+                "downloading wasmtime",
+                "install pip for this Python",
+            )
+        })?;
+    let _ = std::fs::remove_file(&file);
+    if !out.status.success() {
+        let mut e = BuildError::new(
+            "downloading wasmtime failed",
+            "downloading wasmtime",
+            "check your internet connection, then run this again",
+        );
+        e.details = Some(String::from_utf8_lossy(&out.stderr).into_owned());
+        return Err(e);
+    }
+    Ok(dir)
+}
+
+/// What a Wasm build produced.
+#[derive(Debug, Default)]
+pub struct BuiltWasm {
+    /// The folder to put on Python's import path.
+    pub py_dir: PathBuf,
+    /// `(module, function, reason)` for functions the Wasm build leaves out.
+    pub left_out: Vec<(String, String, String)>,
+}
+
+/// Is Rust's `wasm32-wasip2` target installed? Else the exact command that installs it.
+fn require_target() -> Result<(), BuildError> {
+    let installed = Command::new("rustup")
+        .args(["target", "list", "--installed"])
+        .output()
+        .map(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .any(|l| l.trim() == TARGET)
+        })
+        .unwrap_or(false);
+    if installed {
+        return Ok(());
+    }
+    Err(BuildError::new(
+        format!("Rust's `{TARGET}` target isn't installed; Wasm builds need it"),
+        "building for Wasm",
+        format!("run `rustup target add {TARGET}`, then run this again"),
+    ))
+}
+
+/// Build every module as a Wasm component, with its Python module.
+pub fn build_wasm(root: &Path, modules: &[Module], color: bool, log: Log) -> Result<BuiltWasm, BuildError> {
+    if let Some(m) = modules.iter().find(|m| m.lang != Lang::Rust) {
+        let p = m.path.display().to_string();
+        return Err(BuildError::new(
+            format!("`{p}` can't be built for Wasm yet: Wasm builds take Rust files for now"),
+            p,
+            "run without `--wasm`, or move this code to a Rust file",
+        ));
+    }
+    require_target()?;
+    let out = root.join(".antweft");
+    let ws = out.join("wasm");
+    let py_dir = out.join("wasm-py");
+    for d in [&ws, &py_dir] {
+        std::fs::create_dir_all(d).map_err(|e| BuildError::io(e, d))?;
+    }
+    write_if_changed(&out.join(".gitignore"), "# Generated by Antweft.\n*\n")?;
+    write_if_changed(&py_dir.join("antweft").join("__init__.py"), RUNTIME_PY)?;
+    write_if_changed(&py_dir.join("antweft").join("_wasm.py"), WASM_PY)?;
+
+    let mut built = BuiltWasm {
+        py_dir: py_dir.clone(),
+        ..BuiltWasm::default()
+    };
+    let mut members = Vec::new();
+    let mut jobs = Vec::new();
+    for m in modules {
+        let names = Names::new(&m.name).expect("checked by the caller");
+        for f in &m.functions {
+            if let Some(why) = antweft_gen::not_built_yet(f).or_else(|| antweft_gen::not_in_wasm(f)) {
+                built.left_out.push((m.name.clone(), f.name.clone(), why));
+            }
+        }
+        if let Some(c) = &m.cargo {
+            return Err(BuildError::new(
+                format!(
+                    "`{}` is a crate folder; Wasm builds take single .rs files for now",
+                    c.dir.display()
+                ),
+                c.dir.display().to_string(),
+                "build it natively (without --wasm)",
+            ));
+        }
+        let user_dir = format!("user-{}", m.name);
+        let guest_dir = format!("guest-{}", m.name);
+        let source = root.join(&m.path);
+        write_if_changed(
+            &ws.join(&user_dir).join("Cargo.toml"),
+            &antweft_gen::user_crate_manifest(
+                &names,
+                &source,
+                false,
+                crate::deps::rust_dependencies(root, m)?.as_deref(),
+            ),
+        )?;
+        let (manifest, lib) = antweft_gen::wasm_guest(&names, m, &user_dir);
+        write_if_changed(&ws.join(&guest_dir).join("Cargo.toml"), &manifest)?;
+        write_if_changed(&ws.join(&guest_dir).join("lib.rs"), &lib)?;
+        write_if_changed(
+            &ws.join(&guest_dir).join("world.wit"),
+            &antweft_gen::wit_world(&names, m),
+        )?;
+        members.push(user_dir);
+        members.push(guest_dir);
+        jobs.push((m, names));
+    }
+    write_if_changed(&ws.join("Cargo.toml"), &antweft_gen::workspace_manifest(&members))?;
+    write_if_changed(
+        &ws.join(".cargo").join("config.toml"),
+        &antweft_gen::cargo_config(root, &[]),
+    )?;
+
+    let target_dir = ws.join("target");
+    if !target_dir.join(TARGET).join("release").is_dir() {
+        log("Building for Wasm for the first time; later runs reuse it.");
+    }
+    // Not `--offline`: the guest crates fetch `wit-bindgen` from crates.io the first time.
+    let output = Command::new("cargo")
+        .arg("build")
+        .arg("--release")
+        .arg("--quiet")
+        .arg(if color {
+            "--message-format=json-diagnostic-rendered-ansi"
+        } else {
+            "--message-format=json"
+        })
+        .args(["--color", if color { "always" } else { "never" }])
+        .arg("--manifest-path")
+        .arg(ws.join("Cargo.toml"))
+        .args(["--target", TARGET])
+        .arg("--target-dir")
+        .arg(&target_dir)
+        .current_dir(&ws)
+        .output()
+        .map_err(|e| {
+            BuildError::new(
+                format!("couldn't start cargo: {e}"),
+                "building for Wasm",
+                "install Rust from https://rustup.rs, open a new terminal, then run this again",
+            )
+        })?;
+    let parsed = errors::parse_cargo(
+        &String::from_utf8_lossy(&output.stdout),
+        &String::from_utf8_lossy(&output.stderr),
+    );
+    if !output.status.success() {
+        return Err(errors::cargo_failure(&parsed, modules, &ws, "antweft_wasm_"));
+    }
+    for (m, names) in jobs {
+        let wasm = target_dir
+            .join(TARGET)
+            .join("release")
+            .join(format!("antweft_wasm_{}.wasm", names.module.replace('-', "_")));
+        let dest = py_dir.join(format!("{}.wasm", m.name));
+        std::fs::copy(&wasm, &dest).map_err(|e| BuildError::io(e, &wasm))?;
+        write_if_changed(
+            &py_dir.join(format!("{}.py", m.name)),
+            &antweft_gen::wasm_python(&names, m),
+        )?;
+    }
+    if !modules.is_empty() {
+        log(&format!(
+            "Built {} for Wasm.",
+            modules
+                .iter()
+                .map(|m| m.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    Ok(built)
+}

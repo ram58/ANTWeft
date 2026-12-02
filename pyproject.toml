@@ -1,0 +1,37 @@
+# The antweft wheel: the Rust binary plus the small Python runtime package, built with maturin
+# the way ruff and uv ship.
+[build-system]
+requires = ["maturin>=1.9,<2"]
+build-backend = "maturin"
+
+[project]
+name = "antweft"
+description = "Put Python, Rust and C files in one folder and run them as one program"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "PolyForm-Noncommercial-1.0.0"
+license-files = ["LICENSE.md", "COMMERCIAL-LICENSE.md"]
+keywords = ["rust", "c", "ffi", "extension", "build"]
+classifiers = [
+    "Development Status :: 2 - Pre-Alpha",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Programming Language :: C",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Rust",
+    "Topic :: Software Development :: Build Tools",
+]
+dynamic = ["version"]
+
+[project.urls]
+Repository = "https://github.com/ram58/ANTWeft"
+Issues = "https://github.com/ram58/ANTWeft/issues"
+
+[tool.maturin]
+# The `antweft` command is the binary; `import antweft` is the runtime package.
+bindings = "bin"
+manifest-path = "crates/antweft-cli/Cargo.toml"
+python-source = "python"
+python-packages = ["antweft"]
+include = [{ path = "LICENSE-*", format = "sdist" }]
+strip = true

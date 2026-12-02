@@ -1,0 +1,23 @@
+array: 7.0 True
+read-only view: 7.0 True
+ctypes: 6.0 True
+empty: 0 True []
+ints: 2 65536
+owned: 1099511627778 0.75
+nested: [3.0, 3.0, 9.0]
+lists still copy: 3.5 9
+big writable copied: 49995000.0 True
+big read-only shared: 49995000.0 True
+released: 10001
+misaligned: 7.0 True
+TypeError: total() argument 'xs' is a buffer of float32 ('f'); it needs float64 ('d')
+TypeError: total() argument 'xs' is a buffer of int64 ('q'); it needs float64 ('d')
+TypeError: sum_i32() argument 'xs' is a buffer of int16 ('h'); it needs int32 ('i')
+TypeError: sum_u16() argument 'xs' is a buffer of int16 ('h'); it needs uint16 ('H')
+TypeError: total() argument 'xs' is a buffer that isn't contiguous; it needs contiguous float64 (e.g. numpy.ascontiguousarray)
+TypeError: total() argument 'xs' is a 2-dimensional buffer; it needs one dimension of float64 ('d')
+TypeError: total() argument 'xs' is a buffer of float64 in the other byte order ('>d'); it needs the machine's ('d')
+TypeError: total() argument 'xs' must be a list of float, not bytes
+TypeError: total() argument 'xs' must be a list of float, not bytearray
+TypeError: row_sums() argument 'm[1]' is a buffer of float32 ('f'); it needs float64 ('d')
+still works: 7.0

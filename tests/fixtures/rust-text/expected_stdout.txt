@@ -1,0 +1,21 @@
+héllo, wörld ✓ ABC 5
+1.0 b'\x89PNG'
+6 195 243
+b'cba' b'' 'héllo,  ✓'
+300000 100000 25500000
+0.75 None café
+NativeError: expected a/b, got "3:4"
+NativeError: bad numerator: invalid float literal
+NativeError: number too large to fit in target type
+NativeError: invalid utf-8 sequence of 1 bytes from index 0
+RustPanic: boom: bad input (text.rs:51)
+boom: bad input text.rs 51 True
+RustPanic: index out of bounds: the len is 3 but the index is 10 (text.rs:55)
+still works after panics: héllo, again ✓
+TypeError: greet() argument 'name' must be str, not bytes
+TypeError: checksum() argument 'data' must be bytes-like (bytes, bytearray, memoryview), not str
+TypeError: checksum() argument 'data' must be bytes-like (bytes, bytearray, memoryview), not int
+UnicodeEncodeError: 'utf-8' codec can't encode character '\ud800' in position 0: surrogates not allowed
+AttributeError: text.words isn't available from Python: parameter `v`: `(String, i64)`; tuples aren't carried (text.rs:58); run `antweft check` for details
+AttributeError: module 'text' has no attribute 'nope'
+True False

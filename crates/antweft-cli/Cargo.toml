@@ -1,0 +1,32 @@
+[package]
+name = "antweft-cli"
+description = "The antweft command: put Python, Rust and C in one folder and run them as one program"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[[bin]]
+name = "antweft"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+antweft-build.workspace = true
+antweft-core.workspace = true
+antweft-gen.workspace = true
+antweft-scan-c.workspace = true
+antweft-scan-go.workspace = true
+antweft-scan-rust.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+toml.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

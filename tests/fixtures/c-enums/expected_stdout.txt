@@ -1,0 +1,10 @@
+[<Color.RED: 0>, <Color.GREEN: 5>, <Color.BLUE: 6>] [<sign.MINUS: -1>, <sign.ZERO: 0>, <sign.PLUS: 1>]
+<Color.GREEN: 5> True 6 0
+<sign.MINUS: -1> ZERO 1 -1
+2 0
+ValueError: next() argument 'c': 1 is not a valid Color
+TypeError: next() argument 'c' must be Color, not NoneType
+ValueError: flip() argument 's': 2 is not a valid sign
+ValueError: count_red() argument 'cs[1]': 9 is not a valid Color
+ValueError: colors.broken returned 7, which isn't a valid Color
+still works: RED

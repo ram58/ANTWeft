@@ -1,0 +1,6 @@
+# Same Rust as the M0 and M1 spikes, so local runs and CI build identically.
+[toolchain]
+channel = "1.100.1"
+components = ["rustfmt", "clippy"]
+# Wasm builds (M6): `antweft run --wasm` compiles Rust for this target.
+targets = ["wasm32-wasip2"]

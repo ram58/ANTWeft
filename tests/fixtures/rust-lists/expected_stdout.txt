@@ -1,0 +1,25 @@
+7.0 1.0 -0.0
+500500 0 6
+[0, 2, 4, 6] [] [-256, 254] [False, True]
+['HÉLLO', 'WÖRLD ✓'] a-b-c 
+[2, 3, 0] [b'abc', b'def', b'g']
+[[1, 4], [2, 5], [3, 6]] []
+7 [[[0.5, 0.5], [0.5, 0.5]]]
+[1.5, 2.0] []
+12497500.0 100000 9999900000
+NativeError: "x": invalid float literal
+RustPanic: index out of bounds: the len is 2 but the index is 5 (lists.rs:57)
+TypeError: sum_list() argument 'v[1]' must be int, not str
+TypeError: sum_list() argument 'v' must be a list of int, not str
+TypeError: sum_list() argument 'v' must be a list of int, not int
+TypeError: total() argument 'xs[1]' must be float, not NoneType
+OverflowError: sum_list() argument 'v[0]' must fit in i64 (-9223372036854775808 to 9223372036854775807)
+OverflowError: small() argument 'v[1]' must fit in i8 (-128 to 127)
+OverflowError: evens() argument 'n' must fit in u64 (0 to 18446744073709551615)
+TypeError: flags() argument 'v[1]' must be bool, not int
+TypeError: shout_all() argument 'words[1]' must be str, not bytes
+TypeError: lengths() argument 'blobs[1]' must be bytes-like (bytes, bytearray, memoryview), not str
+TypeError: transpose() argument 'rows[1][1]' must be int, not str
+TypeError: transpose() argument 'rows[1]' must be a list of int, not int
+TypeError: depth3() argument 'x[0][0][1]' must be str, not int
+still works: 6

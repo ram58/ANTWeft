@@ -1,0 +1,28 @@
+15 16 16 counter-10 1.0
+mine 0 42 3
+20 24 4
+14 10
+Counter 5 None
+14
+1 3 ['apple', 'pear'] Inventory
+del frees: 1 True
+with frees: 2
+close twice, then del: 3
+threads: 160000
+closed while running, freed yet: 0
+freed after it returned: 1
+NativeError: not a number: invalid digit found in string
+NativeError: 14 is over 0
+RustPanic: index out of bounds: the len is 0 but the index is 14 (store.rs:68)
+after a panic: 14
+ValueError: this Counter is closed
+ValueError: total() argument 'b' is a closed Counter
+ValueError: Counter.absorb() got the same Counter twice, and changes one of them; pass a different Counter
+ValueError: transfer() got the same Counter twice, and changes one of them; pass a different Counter
+TypeError: total() argument 'b' must be Counter, not int
+TypeError: Counter.absorb() argument 'other' must be Counter, not store.Inventory
+TypeError: Counter() argument 'start' must be int, not str
+TypeError: cannot create 'store.Inventory' instances
+AttributeError: 'store.Counter' object has no attribute 'consume'
+same object read twice is fine: 28
+still works: 7

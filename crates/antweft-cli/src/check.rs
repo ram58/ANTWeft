@@ -1,0 +1,624 @@
+//! `antweft check`: show every export Antweft finds, its types, and anything skipped and why.
+
+use crate::report::Report;
+use antweft_build::BuildError;
+use antweft_build::toolchain::{self, CCompiler};
+use antweft_core::project::{self, Note};
+use antweft_core::{Definition, Lang, Module};
+use serde::Serialize;
+use std::cell::OnceCell;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+#[derive(Serialize)]
+pub(crate) struct Pending {
+    pub path: PathBuf,
+    pub module: String,
+    lang: Lang,
+    pub reason: String,
+}
+
+#[derive(Serialize)]
+pub(crate) struct ParseError {
+    pub path: PathBuf,
+    lang: Lang,
+    line: usize,
+    column: usize,
+    message: String,
+    /// The compiler's own output, e.g. a C preprocessor error, shown before the summary.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    details: Option<String>,
+}
+
+#[derive(Serialize)]
+pub(crate) struct Output {
+    root: PathBuf,
+    pub modules: Vec<Module>,
+    pub pending: Vec<Pending>,
+    pub notes: Vec<Note>,
+    pub errors: Vec<ParseError>,
+}
+
+pub fn run(path: &Path, json: bool) -> ExitCode {
+    // `antweft check main.py` scans the folder main.py is in.
+    let root = if path.is_file() {
+        path.parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."))
+    } else {
+        path
+    };
+    if !root.is_dir() {
+        eprintln!(
+            "{}",
+            Report {
+                what: format!("there's no folder at `{}`", project::display(path)),
+                location: "antweft check".into(),
+                next:
+                    "pass the folder that holds your .py, .rs and .c files, or run it from inside that folder"
+                        .into(),
+            }
+        );
+        return ExitCode::FAILURE;
+    }
+    let out = match scan(root, &|| toolchain::c_compiler(None).map(|(cc, _)| cc)) {
+        Ok(out) => out,
+        Err(report) => {
+            eprintln!("{report}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&out).expect("check output serializes")
+        );
+    } else {
+        print_human(&out);
+    }
+    for e in &out.errors {
+        print_parse_error(e);
+    }
+    if out.errors.is_empty() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
+/// Find and scan every source file under `root`. `cc` finds the C compiler, which C files need
+/// for preprocessing; it's only called when there are C files.
+pub(crate) fn scan(root: &Path, cc: &dyn Fn() -> Result<CCompiler, BuildError>) -> Result<Output, Report> {
+    let found = project::discover(root).map_err(|e| Report {
+        what: format!("couldn't read the folder: {e}"),
+        location: project::display(root),
+        next: "check that the folder exists and you can read it".into(),
+    })?;
+    let mut out = Output {
+        root: root.to_path_buf(),
+        modules: Vec::new(),
+        pending: Vec::new(),
+        notes: found.notes,
+        errors: Vec::new(),
+    };
+    let compiler: OnceCell<Result<CCompiler, BuildError>> = OnceCell::new();
+    for file in found.files {
+        let error = |line, column, message: String, details| ParseError {
+            path: file.path.clone(),
+            lang: file.lang,
+            line,
+            column,
+            message,
+            details,
+        };
+        let source = match std::fs::read_to_string(root.join(&file.path)) {
+            Ok(s) => s,
+            Err(e) => {
+                out.errors
+                    .push(error(0, 0, format!("couldn't read the file: {e}"), None));
+                continue;
+            }
+        };
+        match file.lang {
+            Lang::Rust => match antweft_scan_rust::scan(&file.module, &file.path, &source) {
+                Ok(mut m) => {
+                    m.cargo = file.cargo.clone();
+                    out.modules.push(m);
+                }
+                Err(e) => out.errors.push(error(e.line, e.column, e.message, None)),
+            },
+            Lang::Go => {
+                // A cgo file: its preamble's C types, for `//export` functions written with them
+                // . Without a C compiler, those functions are skipped.
+                let preamble = if antweft_build::go::uses_cgo(&source) {
+                    compiler
+                        .get_or_init(cc)
+                        .as_ref()
+                        .ok()
+                        .and_then(|cc| cgo_preamble_c(root, &file.path, &file.module, &source, cc))
+                } else {
+                    None
+                };
+                let long = antweft_build::long_bits();
+                let lookup = |name: &str| {
+                    preamble
+                        .as_deref()
+                        .and_then(|pre| antweft_scan_c::c_type_named(pre, name, long))
+                };
+                match antweft_scan_go::scan_with(&file.module, &file.path, &source, &lookup) {
+                    Ok(mut m) => {
+                        // A module folder: its root package is every .go file there.
+                        if let Some(g) = &file.go_mod {
+                            m.go_mod = Some(g.clone());
+                            mark_file(&mut m, &file.path);
+                            let mut others: Vec<PathBuf> = std::fs::read_dir(root.join(&g.dir))
+                                .map(|d| d.flatten().map(|e| e.path()).collect())
+                                .unwrap_or_default();
+                            others.sort();
+                            for p in others {
+                                let name = p.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                                let rel = g.dir.join(&name);
+                                if !name.ends_with(".go") || name.ends_with("_test.go") || rel == file.path {
+                                    continue;
+                                }
+                                let Ok(text) = std::fs::read_to_string(&p) else {
+                                    continue;
+                                };
+                                match antweft_scan_go::scan_with(&file.module, &rel, &text, &lookup) {
+                                    Ok(mut more) => {
+                                        mark_file(&mut more, &rel);
+                                        if more.go_package != m.go_package {
+                                            out.errors.push(error(
+                                                1,
+                                                1,
+                                                format!(
+                                                    "`{}` is package `{}`, but the module's other files are package `{}`",
+                                                    project::display(&rel),
+                                                    more.go_package.clone().unwrap_or_default(),
+                                                    m.go_package.clone().unwrap_or_default()
+                                                ),
+                                                None,
+                                            ));
+                                            continue;
+                                        }
+                                        m.functions.extend(more.functions);
+                                        m.classes.extend(more.classes);
+                                        m.skipped.extend(more.skipped);
+                                    }
+                                    Err(e) => out.errors.push(ParseError {
+                                        path: rel.clone(),
+                                        lang: Lang::Go,
+                                        line: e.line,
+                                        column: e.column,
+                                        message: e.message,
+                                        details: None,
+                                    }),
+                                }
+                            }
+                            if m.go_package.as_deref() == Some("main") {
+                                out.notes.push(project::Note {
+                                    path: g.dir.clone(),
+                                    message: "is a Go `package main` module, which can't be imported; make its root \
+                                              package a library"
+                                        .into(),
+                                });
+                                continue;
+                            }
+                        }
+                        out.modules.push(m);
+                    }
+                    Err(e) => out.errors.push(error(e.line, e.column, e.message, None)),
+                }
+            }
+            Lang::C => {
+                let cc = match compiler.get_or_init(cc) {
+                    Ok(cc) => cc,
+                    Err(e) => {
+                        out.pending.push(Pending {
+                            path: file.path.clone(),
+                            module: file.module.clone(),
+                            lang: Lang::C,
+                            reason: format!("needs a C compiler to scan: {}; {}", e.what, e.next),
+                        });
+                        continue;
+                    }
+                };
+                if antweft_build::is_cpp(&file.path) {
+                    match scan_cpp(root, &file.path, &file.module, cc) {
+                        Ok(Some(m)) => out.modules.push(m),
+                        Ok(None) => out.notes.push(Note {
+                            path: file.path.clone(),
+                            message: format!(
+                                "is C++ with no header next to it, so Antweft can't see its API; add `{}` \
+                                 declaring the functions Python calls inside `extern \"C\"`",
+                                project::display(&file.path.with_extension("hpp"))
+                            ),
+                        }),
+                        Err(e) => out.errors.push(error(0, 0, e.what, e.details)),
+                    }
+                    continue;
+                }
+                match scan_c(root, &file.path, &file.module, &source, cc) {
+                    Ok(m) => out.modules.push(m),
+                    Err(e) => out.errors.push(error(0, 0, e.what, e.details)),
+                }
+            }
+        }
+    }
+    antweft_core::release_gil_for_kept_callbacks(&mut out.modules);
+    Ok(out)
+}
+
+/// A cgo file's preamble, preprocessed with its own folder on the include path; `None` if it
+/// can't be (the build then reports the C error against the file).
+fn cgo_preamble_c(
+    root: &Path,
+    path: &Path,
+    module: &str,
+    source: &str,
+    cc: &antweft_build::toolchain::CCompiler,
+) -> Option<String> {
+    let dir = root.join(".antweft").join("build");
+    std::fs::create_dir_all(&dir).ok()?;
+    let file = dir.join(format!("{module}.cgo-preamble.c"));
+    std::fs::write(&file, antweft_build::go::cgo_preamble(source)).ok()?;
+    let user_dir = root.join(path).parent()?.to_path_buf();
+    let shims = antweft_build::c_shims(root).ok()?;
+    antweft_build::preprocess_with(cc, root, &file, &[&user_dir, &shims]).ok()
+}
+
+/// A C++ file's module: the `extern "C"` API its header declares, read
+/// as C (C++ forms of the C headers come from Antweft's stand-ins), plus an honest skip for each
+/// C++ class. `None` when there's no header.
+fn scan_cpp(root: &Path, path: &Path, module: &str, cc: &CCompiler) -> Result<Option<Module>, BuildError> {
+    let Some(header) = antweft_build::cpp_header(root, path) else {
+        return Ok(None);
+    };
+    let shims = antweft_build::c_shims(root)?;
+    let pp = antweft_build::preprocess_with(cc, root, &header, &[&shims])?;
+    let own = antweft_scan_c::own_lines(&pp, |marker| antweft_build::same_file(root, marker, &header));
+    let original = std::fs::read_to_string(root.join(&header)).unwrap_or_default();
+    let api = antweft_scan_c::CFile {
+        own: &own,
+        original: &original,
+    };
+    let mut m = antweft_scan_c::scan_api(module, path, &api, antweft_build::long_bits());
+    for f in &mut m.functions {
+        f.file = Some(header.clone());
+    }
+    for s in &mut m.skipped {
+        s.file = Some(header.clone());
+    }
+    for c in &mut m.classes {
+        c.file = Some(header.clone());
+    }
+    // C++ classes aren't bound yet: say so, and how to expose one.
+    for (i, line) in original.lines().enumerate() {
+        let t = line.trim_start();
+        let Some(rest) = t.strip_prefix("class ").or_else(|| t.strip_prefix("struct ")) else {
+            continue;
+        };
+        if t.ends_with(';')
+            || !(t.contains('{')
+                || original
+                    .lines()
+                    .nth(i + 1)
+                    .is_some_and(|n| n.trim_start().starts_with('{')))
+        {
+            continue; // a forward declaration, or a C struct handled as C
+        }
+        let name: String = rest
+            .chars()
+            .take_while(|c| c.is_alphanumeric() || *c == '_')
+            .collect();
+        if name.is_empty() || !t.starts_with("class ") {
+            continue;
+        }
+        m.skipped.push(antweft_core::Skipped {
+            name: name.clone(),
+            file: Some(header.clone()),
+            line: i + 1,
+            reason: format!("`{name}` is a C++ class; Antweft binds C++ through `extern \"C\"` functions for now"),
+            hint: Some(format!(
+                "over an opaque `typedef struct {name} {name};`, declare `extern \"C\"` functions \
+                 `{prefix}_new(...)`, `{prefix}_free({name} *)` and methods like `{prefix}_size(const {name} *)`; \
+                 Antweft makes `{name}` a Python class",
+                prefix = name.to_lowercase()
+            )),
+        });
+    }
+    Ok(Some(m))
+}
+
+/// Preprocess a C file (and its `.h`, if there's one next to it) and scan it.
+fn scan_c(
+    root: &Path,
+    path: &Path,
+    module: &str,
+    source: &str,
+    cc: &CCompiler,
+) -> Result<Module, BuildError> {
+    let own = |rel: &Path| -> Result<String, BuildError> {
+        let pp = antweft_build::preprocess(cc, root, rel)?;
+        Ok(antweft_scan_c::own_lines(&pp, |marker| {
+            antweft_build::same_file(root, marker, rel)
+        }))
+    };
+    let c_own = own(path)?;
+    let header_path = path.with_extension("h");
+    let header = if root.join(&header_path).is_file() {
+        let original = std::fs::read_to_string(root.join(&header_path)).unwrap_or_default();
+        Some((own(&header_path)?, original))
+    } else {
+        None
+    };
+    let c = antweft_scan_c::CFile {
+        own: &c_own,
+        original: source,
+    };
+    let h = header
+        .as_ref()
+        .map(|(own, original)| antweft_scan_c::CFile { own, original });
+    Ok(antweft_scan_c::scan(
+        module,
+        path,
+        &c,
+        h.as_ref(),
+        antweft_build::long_bits(),
+    ))
+}
+
+/// Report a file that couldn't be scanned: the compiler's output first, then the summary.
+pub(crate) fn print_parse_error(e: &ParseError) {
+    if let Some(d) = &e.details {
+        eprintln!("{}\n", d.trim_end());
+    }
+    eprintln!("{}", parse_error_report(e));
+}
+
+fn parse_error_report(e: &ParseError) -> Report {
+    let file = project::display(&e.path);
+    match e.lang {
+        // An Antweft marker with a bad value isn't a Rust syntax error: say what to write.
+        Lang::Rust if e.message.starts_with("`antweft: ") => Report {
+            what: format!("`{file}`: {}", e.message),
+            location: format!("{file}:{}:{}", e.line, e.column),
+            next: "fix that comment, or remove it to use Antweft's default".into(),
+        },
+        Lang::Rust => Report {
+            what: format!("`{file}` isn't valid Rust: {}", e.message),
+            location: format!("{file}:{}:{}", e.line, e.column),
+            next: "fix the syntax there; `antweft run` will show the Rust compiler's full explanation".into(),
+        },
+        Lang::C => Report {
+            what: e.message.clone(),
+            location: file,
+            next: "fix the error shown above (often a missing #include), then run this again".into(),
+        },
+        Lang::Go => Report {
+            what: format!("`{file}` isn't valid Go: {}", e.message),
+            location: format!("{file}:{}:{}", e.line, e.column),
+            next: "fix the syntax there; `antweft run` will show the Go compiler's full explanation".into(),
+        },
+    }
+}
+
+fn print_human(out: &Output) {
+    let total = out.modules.len() + out.pending.len() + out.errors.len();
+    if total == 0 && out.notes.is_empty() {
+        println!("No .rs or .c files found in {}.", project::display(&out.root));
+        println!("Put a Rust or C file next to your Python code, e.g. fast.rs, then run this again.");
+        return;
+    }
+
+    let width = out
+        .modules
+        .iter()
+        .flat_map(|m| &m.functions)
+        .map(|f| f.python_signature().chars().count())
+        .max()
+        .unwrap_or(0)
+        .min(70);
+
+    for m in &out.modules {
+        println!("{} → import {}", project::display(&m.path), m.name);
+        if m.functions.is_empty() && m.skipped.is_empty() {
+            match m.lang {
+                Lang::Rust => println!("  (no `pub fn` found; only top-level `pub fn` items are exported)"),
+                Lang::C => println!("  (no functions found; `static` functions aren't exported)"),
+                Lang::Go => println!(
+                    "  (no exported functions found; Go exports names that start with a capital letter)"
+                ),
+            }
+        }
+        for f in &m.functions {
+            match antweft_gen::not_built_yet(f) {
+                None => println!("  ✓ {:<width$}   {}", f.python_signature(), f.gil_text()),
+                Some(why) => {
+                    println!("  · {:<width$}   not built yet", f.python_signature());
+                    println!("      {why}");
+                }
+            }
+            for w in &f.warnings {
+                println!("      warning ({}:{}): {w}", m.where_is(f.file.as_ref()), f.line);
+            }
+        }
+        // Classes: the constructor's signature, then each method and static function.
+        for c in &m.classes {
+            let init = c.constructor.as_ref().map_or_else(
+                || "  (made by functions; no constructor)".to_string(),
+                |f| {
+                    f.python_signature()
+                        .replacen(&format!("{}(", f.name), "(", 1)
+                        .split(" -> ")
+                        .next()
+                        .unwrap_or("")
+                        .to_string()
+                },
+            );
+            println!(
+                "  class {}{init}   ({}:{})",
+                c.name,
+                m.where_is(c.file.as_ref()),
+                c.line
+            );
+            let rows = c
+                .statics
+                .iter()
+                .map(|f| (format!("static {}", f.python_signature()), f))
+                .chain(c.methods.iter().map(|me| {
+                    let how = if me.receiver == antweft_core::Receiver::Mut {
+                        "changes it"
+                    } else {
+                        "reads it"
+                    };
+                    (
+                        format!("{} ({how})", me.function.python_signature()),
+                        &me.function,
+                    )
+                }));
+            for (shown, f) in rows {
+                match antweft_gen::not_built_yet(f) {
+                    None => println!("    ✓ {shown}   {}", f.gil_text()),
+                    Some(why) => println!("    · {shown}   not built yet: {why}"),
+                }
+            }
+        }
+        for d in m.definitions() {
+            let file = project::display(&m.path);
+            match d {
+                Definition::Record(r) => {
+                    let fields: Vec<String> = r
+                        .fields
+                        .iter()
+                        .map(|f| {
+                            let opt = if r.union { " | None" } else { "" };
+                            format!("{}: {}{opt}", f.name, f.ty.python())
+                        })
+                        .collect();
+                    let kind = if r.union { "union" } else { "record" };
+                    println!("  {kind} {}({})   ({file}:{})", r.name, fields.join(", "), r.line);
+                }
+                Definition::Enum(e) => {
+                    let values: Vec<String> = e
+                        .variants
+                        .iter()
+                        .map(|v| format!("{} = {}", v.name, v.value))
+                        .collect();
+                    println!("  enum {}: {}   ({file}:{})", e.name, values.join(", "), e.line);
+                }
+            }
+        }
+        for s in &m.skipped {
+            println!(
+                "  ✗ {}   skipped ({}:{})",
+                s.name,
+                m.where_is(s.file.as_ref()),
+                s.line
+            );
+            println!("      {}", s.reason);
+            if let Some(h) = &s.hint {
+                println!("      hint: {h}");
+            }
+        }
+        println!();
+    }
+    for p in &out.pending {
+        println!("{} → import {}", project::display(&p.path), p.module);
+        println!("  · {}", p.reason);
+        println!();
+    }
+    for e in &out.errors {
+        println!("{} → not scanned", project::display(&e.path));
+        match e.lang {
+            Lang::Rust => println!("  ✗ isn't valid Rust (line {}); see the error below", e.line),
+            Lang::C => println!("  ✗ couldn't be preprocessed; see the error below"),
+            Lang::Go => println!("  ✗ isn't valid Go (line {}); see the error below", e.line),
+        }
+        println!();
+    }
+    if !out.notes.is_empty() {
+        println!("Notes");
+        for n in &out.notes {
+            let path = project::display(&n.path);
+            let path = if path.is_empty() { ".".to_string() } else { path };
+            println!("  {path}: {}", n.message);
+        }
+        println!();
+    }
+
+    let later: usize = out
+        .modules
+        .iter()
+        .flat_map(|m| &m.functions)
+        .filter(|f| antweft_gen::not_built_yet(f).is_some())
+        .count();
+    let ready: usize = out.modules.iter().map(|m| m.functions.len()).sum::<usize>() - later;
+    let skipped: usize = out.modules.iter().map(|m| m.skipped.len()).sum();
+    let count = |lang| out.modules.iter().filter(|m| m.lang == lang).count();
+    let (rust, c, go) = (count(Lang::Rust), count(Lang::C), count(Lang::Go));
+    let mut parts = Vec::new();
+    if rust > 0 || (c == 0 && go == 0) {
+        parts.push(format!("{rust} {}", plural(rust, "Rust module", "Rust modules")));
+    }
+    if c > 0 {
+        parts.push(format!("{c} {}", plural(c, "C module", "C modules")));
+    }
+    if go > 0 {
+        parts.push(format!("{go} {}", plural(go, "Go module", "Go modules")));
+    }
+    let mut summary = format!(
+        "{}, {ready} {} ready, {skipped} skipped",
+        parts.join(", "),
+        plural(ready, "function", "functions"),
+    );
+    let classes: usize = out.modules.iter().map(|m| m.classes.len()).sum();
+    if classes > 0 {
+        summary += &format!(" · {classes} {}", plural(classes, "class", "classes"));
+    }
+    if later > 0 {
+        summary += &format!(" · {later} not built yet");
+    }
+    if !out.pending.is_empty() {
+        summary += &format!(
+            " · {} {} not scanned",
+            out.pending.len(),
+            plural(out.pending.len(), "C file", "C files")
+        );
+    }
+    if !out.errors.is_empty() {
+        summary += &format!(
+            " · {} {} couldn't be parsed",
+            out.errors.len(),
+            plural(out.errors.len(), "file", "files")
+        );
+    }
+    println!("{summary}");
+}
+
+fn plural<'a>(n: usize, one: &'a str, many: &'a str) -> &'a str {
+    if n == 1 { one } else { many }
+}
+
+/// Record `file` on everything a scan of it found (a module spanning several files).
+fn mark_file(m: &mut antweft_core::Module, file: &Path) {
+    for f in &mut m.functions {
+        f.file = Some(file.to_path_buf());
+    }
+    for c in &mut m.classes {
+        c.file = Some(file.to_path_buf());
+        for x in c
+            .methods
+            .iter_mut()
+            .map(|x| &mut x.function)
+            .chain(c.constructor.iter_mut())
+            .chain(c.statics.iter_mut())
+        {
+            x.file = Some(file.to_path_buf());
+        }
+    }
+    for s in &mut m.skipped {
+        s.file = Some(file.to_path_buf());
+    }
+}

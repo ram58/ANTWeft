@@ -1,0 +1,839 @@
+//! Rust, C and Go together: the shared native core, the cross-language scenarios, records,
+//! unions, out-parameters, packages and Wasm.
+mod common;
+use common::*;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+// --- four languages in one process --------------------------------------------
+
+/// The stress program for 20 seconds: Python, Rust, C and Go together, 8 threads,
+/// every answer checked, no lost update, memory flat. (The gate runs it for an hour.)
+#[test]
+fn four_languages_run_together() {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/gate/stress");
+    let dir = temp_project("stress", &[]);
+    std::fs::create_dir_all(&dir).unwrap();
+    for f in ["rs.rs", "cc.c", "gg.go", "main.py"] {
+        std::fs::copy(src.join(f), dir.join(f)).unwrap();
+    }
+    let (code, text) = run_in(&dir, &["run", "main.py", "20"], &[]);
+    assert_eq!(code, Some(0), "{text}");
+    assert!(text.contains("PASS"), "{text}");
+}
+
+/// after a change to one `.c` file only C is rebuilt. Neither `cargo build` nor
+/// `go build` runs: Rust's stamp and Go's library are left untouched.
+#[test]
+fn a_c_change_rebuilds_only_c() {
+    let dir = temp_project(
+        "only-c",
+        &[
+            (
+                "main.py",
+                "import fast, mathx, gox\nprint(fast.add(1, 2), mathx.twice(3), gox.Neg(4))\n",
+            ),
+            ("fast.rs", "pub fn add(a: i64, b: i64) -> i64 { a + b }\n"),
+            ("mathx.c", "int twice(int x) { return x * 2; }\n"),
+            ("gox.go", "package gox\n\nfunc Neg(x int64) int64 { return -x }\n"),
+        ],
+    );
+    let (code, text) = run_in(&dir, &["run", "main.py"], &[]);
+    assert!(code == Some(0) && text.lines().any(|l| l == "3 6 -4"), "{text}");
+    let stamp = dir.join(".antweft/rust/antweft-stamp.json");
+    let modified = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).unwrap();
+    // The project's Go library: `libantweft_go_<tag>` (not the `.h` Go writes beside it).
+    let go_lib = std::fs::read_dir(dir.join(".antweft/py"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| {
+            let n = p.file_name().unwrap().to_string_lossy().into_owned();
+            n.contains("antweft_go_") && [".so", ".dylib", ".dll"].iter().any(|x| n.ends_with(x))
+        })
+        .expect("the Go library");
+    let (rust_before, go_before) = (modified(&stamp), modified(&go_lib));
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    std::fs::write(dir.join("mathx.c"), "int twice(int x) { return x * 20; }\n").unwrap();
+    let (code, text) = run_in(&dir, &["run", "main.py"], &[]);
+    assert!(code == Some(0) && text.lines().any(|l| l == "3 60 -4"), "{text}");
+    assert!(!text.contains("Building the Go code"), "{text}");
+    assert_eq!(modified(&stamp), rust_before, "cargo ran: {text}");
+    assert_eq!(modified(&go_lib), go_before, "go build ran: {text}");
+}
+
+/// `antweft package` makes a wheel that installs into a fresh virtual environment
+/// with no compilers on PATH, and runs the program exactly as `antweft run` does. Its RECORD
+/// hashes check out, and on macOS the tag matches what the binaries need.
+#[test]
+fn package_makes_a_wheel_that_runs_without_compilers() {
+    let dir = temp_project(
+        "package",
+        &[
+            (
+                "main.py",
+                "import fast, mathx, gox\nprint(fast.add(1, 2), mathx.twice(3), gox.Neg(4))\n",
+            ),
+            (
+                "fast.rs",
+                "/// Adds.\npub fn add(a: i64, b: i64) -> i64 { a + b }\n",
+            ),
+            ("mathx.c", "int twice(int x) { return x * 2; }\n"),
+            ("gox.go", "package gox\n\nfunc Neg(x int64) int64 { return -x }\n"),
+            ("helpers/__init__.py", ""),
+            (
+                "pyproject.toml",
+                "[project]\nname = \"demo-app\"\nversion = \"1.2.0\"\n",
+            ),
+        ],
+    );
+    let (code, ran) = run_in(&dir, &["run", "main.py"], &[]);
+    assert!(code == Some(0) && ran.lines().any(|l| l == "3 6 -4"), "{ran}");
+    let (code, text) = run_in(&dir, &["package"], &[]);
+    assert_eq!(code, Some(0), "{text}");
+    let wheel = project_wheel(&dir.join("dist")).unwrap_or_else(|| panic!("no wheel: {text}"));
+    let name = wheel.file_name().unwrap().to_string_lossy().into_owned();
+    assert!(name.starts_with("demo_app-1.2.0-cp3"), "{name}");
+    assert!(!name.contains("universal2"), "{name}");
+
+    let py = std::env::var_os("ANTWEFT_PYTHON").map_or_else(python_path, PathBuf::from);
+    let venv = dir.join("venv-check");
+    let ok = Command::new(&py)
+        .args(["-m", "venv"])
+        .arg(&venv)
+        .status()
+        .unwrap();
+    assert!(ok.success());
+    let bin = venv.join(if cfg!(windows) { "Scripts" } else { "bin" });
+    let vpy = bin.join(if cfg!(windows) { "python.exe" } else { "python" });
+    // Nothing but the venv on PATH: no Rust, Go, zig or C compiler.
+    let path = bin.clone().into_os_string();
+    let out = Command::new(&vpy)
+        .args(["-m", "pip", "install", "-q", "--no-index", "--find-links"])
+        .arg(dir.join("dist"))
+        .arg(&wheel)
+        .env("PATH", &path)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    let empty = dir.join("empty-dir");
+    std::fs::create_dir_all(&empty).unwrap();
+    let check = r#"
+import base64, hashlib, importlib.metadata as md, shutil, sys
+for tool in ("cargo", "rustc", "go", "zig", "cc", "gcc", "clang"):
+    assert shutil.which(tool) is None, tool
+dist = md.distribution("demo-app")
+for f in dist.files:
+    if f.hash:
+        data = f.locate().read_bytes()
+        got = base64.urlsafe_b64encode(hashlib.sha256(data).digest()).rstrip(b"=").decode()
+        assert got == f.hash.value, f
+import fast
+assert fast.add.__doc__ == "add(a: int, b: int) -> int\n\nAdds.", fast.add.__doc__
+print("record ok")
+"#;
+    let out = Command::new(&vpy)
+        .args(["-c", check])
+        .current_dir(&empty)
+        .env("PATH", &path)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}{}", stdout(&out), stderr(&out));
+    let out = Command::new(&vpy)
+        .args(["-m", "main"])
+        .current_dir(&empty)
+        .env("PATH", &path)
+        .output()
+        .unwrap();
+    assert_eq!(stdout(&out), "3 6 -4\n", "{}", stderr(&out));
+    // The next run builds for this machine again (the package build isn't recorded as fresh).
+    let (code, ran) = run_in(&dir, &["run", "main.py"], &[]);
+    assert!(code == Some(0) && ran.lines().any(|l| l == "3 6 -4"), "{ran}");
+}
+
+/// a Go file using cgo builds, with a header from its own folder, and a
+/// broken C part is reported against the user's files, never as Antweft's bug.
+#[test]
+fn cgo_files_build_and_their_errors_are_the_users() {
+    let go = "package gox\n\n/*\n#cgo CFLAGS: -I.\n#include \"helper.h\"\n*/\nimport \"C\"\n\n\
+              func Double(x int64) int64 { return int64(C.twice(C.int(x))) }\n\n\
+              func Raw(x C.int) C.int { return x }\n";
+    let dir = temp_project(
+        "cgo",
+        &[
+            ("main.py", "import gox\nprint(gox.Double(21))\n"),
+            ("gox.go", go),
+            ("helper.h", "static inline int twice(int x) { return 2 * x; }\n"),
+        ],
+    );
+    let (code, text) = run_in(&dir, &["run", "main.py"], &[]);
+    assert!(code == Some(0) && text.lines().any(|l| l == "42"), "{text}");
+    let (_, check) = run_in(&dir, &["check"], &[]);
+    assert!(check.contains("`C.int` is a cgo type"), "{check}");
+
+    std::fs::write(
+        dir.join("helper.h"),
+        "static inline int twice(int x) { return 2 * x }\n",
+    )
+    .unwrap();
+    let (code, text) = run_in(&dir, &["run", "main.py"], &[]);
+    assert_eq!(code, Some(1), "{text}");
+    assert!(text.contains("helper.h:1:"), "the header's own line: {text}");
+    assert!(
+        text.contains("error: `gox.go` doesn't build: its C part (cgo) failed"),
+        "{text}"
+    );
+    assert!(!text.contains("bug in Antweft"), "{text}");
+    assert!(names_a_hidden_path(&text).is_none(), "{text}");
+}
+
+/// code written for Rust 2021 gets a hint naming the edition marker, and
+/// builds with it; a bad edition value is reported at its line.
+#[test]
+fn a_rust_file_can_choose_its_edition() {
+    let old = "extern \"C\" {\n    fn abs(x: i32) -> i32;\n}\n\n\
+               pub fn absolute(x: i32) -> i32 {\n    unsafe { abs(x) }\n}\n";
+    let dir = temp_project(
+        "edition",
+        &[
+            ("main.py", "import old\nprint(old.absolute(-5))\n"),
+            ("old.rs", old),
+        ],
+    );
+    let (code, text) = run_in(&dir, &["run", "main.py"], &[]);
+    assert_eq!(code, Some(1), "{text}");
+    assert!(text.contains("`// antweft: edition = \"2021\"`"), "{text}");
+
+    std::fs::write(
+        dir.join("old.rs"),
+        format!("// antweft: edition = \"2021\"\n{old}"),
+    )
+    .unwrap();
+    let (code, text) = run_in(&dir, &["run", "main.py"], &[]);
+    assert!(code == Some(0) && text.lines().any(|l| l == "5"), "{text}");
+
+    std::fs::write(
+        dir.join("old.rs"),
+        format!("// antweft: edition = \"2022\"\n{old}"),
+    )
+    .unwrap();
+    let (code, text) = run_in(&dir, &["run", "main.py"], &[]);
+    assert_eq!(code, Some(1), "{text}");
+    assert!(
+        text.contains("old.rs:1:1") && text.contains("must be one of 2015, 2018, 2021, 2024"),
+        "{text}"
+    );
+}
+
+/// (C core, Rust and Go calling it, Go calling
+/// Rust, Python loading all three with ctypes), kept in tests/gate/cross-language-1. One C counter
+/// everywhere (no split brain), 3,201 callbacks, the exact byte count.
+#[test]
+fn the_problem_test_runs_with_one_shared_c_core() {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/gate/cross-language-1");
+    let dir = temp_project("problem", &[]);
+    std::fs::create_dir_all(&dir).unwrap();
+    for f in [
+        "core_ring.c",
+        "core_ring.h",
+        "ingest_worker.go",
+        "libanalyzer.rs",
+        "main.py",
+    ] {
+        std::fs::copy(src.join(f), dir.join(f)).unwrap();
+    }
+    std::fs::write(
+        dir.join("probe.py"),
+        "import ctypes, antweft, core_ring, libanalyzer\n\
+         c = ctypes.CDLL(antweft.library('core_ring'))\n\
+         c.core_get_global_counter.restype = ctypes.c_uint64\n\
+         core_ring.core_process_chunk(b'x' * 1000, 1)\n\
+         print('one counter:', c.core_get_global_counter() == core_ring.core_get_global_counter() \
+         == libanalyzer.rust_read_c_global_counter() == 1000)\n",
+    )
+    .unwrap();
+    let (code, text) = run_in(&dir, &["run", "main.py"], &[]);
+    assert_eq!(code, Some(0), "{text}");
+    assert!(
+        text.contains("Alerts=3201 | Shared C Atomic Bytes=419,561,472"),
+        "{text}"
+    );
+    assert!(!text.contains("SPLIT-BRAIN"), "{text}");
+    let (code, text) = run_in(&dir, &["run", "probe.py"], &[]);
+    assert!(code == Some(0) && text.contains("one counter: True"), "{text}");
+    // Editing main.py rebuilds nothing native.
+    std::fs::write(
+        dir.join("main.py"),
+        std::fs::read_to_string(dir.join("main.py")).unwrap() + "#\n",
+    )
+    .unwrap();
+    let (code, text) = run_in(&dir, &["run", "main.py"], &[]);
+    assert!(code == Some(0) && !text.contains("Built"), "{text}");
+}
+
+/// a Rust pointer and the `usize` after it are one Python parameter: bytes
+/// for `u8`, a list for numbers; C's type names (`c_uint`) are understood; a lone raw pointer is
+/// still skipped with a reason.
+#[test]
+fn rust_pointer_and_length_pairs_are_bytes_and_lists() {
+    let rs = "// antweft: edition = \"2021\"\nuse std::os::raw::c_uint;\n\n\
+              #[no_mangle]\npub extern \"C\" fn raw_sum(data: *const u8, len: usize, scale: c_uint) -> u64 {\n\
+              \x20   if data.is_null() { return 0; }\n\
+              \x20   let s = unsafe { std::slice::from_raw_parts(data, len) };\n\
+              \x20   s.iter().map(|&b| b as u64).sum::<u64>() * scale as u64\n}\n\n\
+              pub fn safe_sum(data: &[u8], scale: u32) -> u64 { data.iter().map(|&b| b as u64).sum::<u64>() * scale as u64 }\n\n\
+              pub fn raw_mean(xs: *const f64, n: usize) -> f64 {\n\
+              \x20   if n == 0 { return 0.0; }\n\
+              \x20   let s = unsafe { std::slice::from_raw_parts(xs, n) };\n\
+              \x20   s.iter().sum::<f64>() / n as f64\n}\n\n\
+              pub fn lone(p: *const u8) -> u8 { unsafe { *p } }\n";
+    let py = "import inspect, raw\ndata = bytes(range(200))\n\
+              print(raw.raw_sum(data, 3) == raw.safe_sum(data, 3), raw.raw_sum(b'', 3), raw.raw_sum(bytearray(b'\\x01\\x02'), 2))\n\
+              print(raw.raw_mean([1.0, 2.0, 6.0]), raw.raw_mean([]), inspect.signature(raw.raw_sum))\n";
+    let dir = temp_project("raw-pairs", &[("main.py", py), ("raw.rs", rs)]);
+    let (code, text) = run_in(&dir, &["run", "main.py"], &[]);
+    assert_eq!(code, Some(0), "{text}");
+    assert!(text.contains("True 0 6\n3.0 0.0 (data, scale)"), "{text}");
+    let (_, check) = run_in(&dir, &["check"], &[]);
+    assert!(
+        check.contains("lone   skipped") && check.contains("raw pointers aren't carried"),
+        "{check}"
+    );
+}
+
+/// (tests/gate/cross-language-2):
+/// pointer+length pairs, context-free and kept callbacks, Go `//export`s with cgo types, and
+/// 6,400 concurrent calls with callbacks from Go's threads, all on one shared C core.
+#[test]
+fn the_second_problem_test_passes_all_four_stages() {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/gate/cross-language-2");
+    let dir = temp_project("cross-language-2", &[]);
+    std::fs::create_dir_all(&dir).unwrap();
+    for f in [
+        "core_ring.c",
+        "core_ring.h",
+        "ingest_worker.go",
+        "libanalyzer.rs",
+        "main.py",
+    ] {
+        std::fs::copy(src.join(f), dir.join(f)).unwrap();
+    }
+    let (code, text) = run_in(&dir, &["run", "main.py"], &[]);
+    assert_eq!(code, Some(0), "{text}");
+    assert!(text.contains("=== ALL 4 STAGES PASSED"), "{text}");
+    assert!(
+        text.contains("PASS: 6,553,600 bytes verified identically"),
+        "{text}"
+    );
+    let (_, check) = run_in(&dir, &["check"], &[]);
+    assert!(
+        check.contains(
+            "rust_analyze_buffer(data: bytes, threshold: float, cb: Callable[[int, float, str], None] | None)"
+        ),
+        "{check}"
+    );
+    assert!(
+        check.contains("GoConcurrentIngest(payload: bytes, workers: int, iterations: int"),
+        "{check}"
+    );
+}
+
+/// a C callback without a context, called for one call or kept by C
+/// (it's stored in a global), fired later from a C thread, replaced, cleared with None; an
+/// exception in a kept one goes to sys.unraisablehook; 64 callbacks at once is the limit.
+#[test]
+fn plain_c_callbacks_work_for_a_call_or_until_replaced() {
+    let c = "#include <stdint.h>\n#include <stddef.h>\n#ifdef _WIN32\n#include <windows.h>\n#else\n#include <pthread.h>\n#endif\n\n\
+             typedef void (*hook_fn)(uint32_t id, double v, const char *tag);\n\
+             typedef int32_t (*map_fn)(int32_t x);\n\
+             static hook_fn g_hook = NULL;\n\n\
+             int32_t set_hook(hook_fn h) { g_hook = h; return h != NULL; }\n\
+             int32_t fire(uint32_t id, double v) { if (!g_hook) return 0; g_hook(id, v, \"fired\"); return 1; }\n\
+             #ifdef _WIN32\n\
+             static DWORD WINAPI fire_thread(LPVOID arg) { (void)arg; fire(7, 0.5); return 0; }\n\
+             int32_t fire_from_thread(void) { HANDLE t = CreateThread(NULL, 0, fire_thread, NULL, 0, NULL); if (!t) return -1; WaitForSingleObject(t, INFINITE); CloseHandle(t); return 1; }\n\
+             #else\n\
+             static void *fire_thread(void *arg) { (void)arg; fire(7, 0.5); return NULL; }\n\
+             int32_t fire_from_thread(void) { pthread_t t; if (pthread_create(&t, NULL, fire_thread, NULL)) return -1; pthread_join(t, NULL); return 1; }\n\
+             #endif\n\
+             int64_t sum_mapped(const int32_t *xs, size_t n, map_fn f) { int64_t s = 0; for (size_t i = 0; i < n; i++) s += f ? f(xs[i]) : xs[i]; return s; }\n";
+    let py = "import sys, hooks\n\
+              seen = []\n\
+              print('kept:', hooks.set_hook(lambda i, v, tag: seen.append((i, v, tag))))\n\
+              print(hooks.fire(1, 2.5), hooks.fire_from_thread(), seen)\n\
+              seen2 = []\n\
+              hooks.set_hook(lambda i, v, tag: seen2.append(i))\n\
+              hooks.fire(3, 0.0)\n\
+              print('replaced:', seen2, len(seen))\n\
+              print('cleared:', hooks.set_hook(None), hooks.fire(9, 0.0), seen2)\n\
+              print('bare:', hooks.sum_mapped([1, 2, 3], lambda x: x * 10), hooks.sum_mapped([1, 2, 3], None))\n\
+              try:\n    hooks.sum_mapped([1, 2], lambda x: 1 // 0)\nexcept ZeroDivisionError:\n    print('bare raises')\n\
+              caught = []\n\
+              sys.unraisablehook = lambda u: caught.append(type(u.exc_value).__name__)\n\
+              hooks.set_hook(lambda i, v, tag: 1 // 0)\n\
+              print('kept raises later:', hooks.fire(1, 1.0), caught)\n\
+              hooks.set_hook(None)\n\
+              def deep(x, depth=[0]):\n    depth[0] += 1\n    return hooks.sum_mapped([x], deep) if depth[0] < 70 else x\n\
+              try:\n    hooks.sum_mapped([1], deep)\nexcept RuntimeError as e:\n    print('pool:', '64 calls are already using a callback' in str(e))\n";
+    let dir = temp_project("bare-callbacks", &[("main.py", py), ("hooks.c", c)]);
+    let (code, text) = run_in(&dir, &["run", "main.py"], &[]);
+    assert_eq!(code, Some(0), "{text}");
+    let want = "kept: 1\n1 1 [(1, 2.5, 'fired'), (7, 0.5, 'fired')]\nreplaced: [3] 2\ncleared: 0 0 [3]\n\
+                bare: 60 6\nbare raises\nkept raises later: 1 ['ZeroDivisionError']\npool: True\n";
+    assert!(text.contains(want), "{text}");
+}
+
+/// packaging follow-up: two projects with Go code, packaged and installed into one venv, both
+/// run; each finds its own Go library; uninstalling one leaves the other working.
+#[test]
+fn two_packaged_projects_live_side_by_side() {
+    let make = |name: &str, go: &str, call: &str| {
+        let dir = temp_project(
+            name,
+            &[
+                (
+                    "pyproject.toml",
+                    &format!("[project]\nname = \"{name}\"\nversion = \"1.0.0\"\n"),
+                ),
+                (&format!("{name}_go.go"), go),
+                (
+                    &format!("{name}_main.py"),
+                    &format!(
+                        "import antweft, os, {name}_go\nprint({name}_go.{call}, os.path.basename(antweft.library('{name}_go')).removeprefix('lib').startswith('antweft_go_'))\n"
+                    ),
+                ),
+            ],
+        );
+        let (code, text) = run_in(&dir, &["package"], &[]);
+        assert_eq!(code, Some(0), "{text}");
+        dir
+    };
+    let a = make(
+        "alpha",
+        "package alpha\n\nfunc Twice(x int64) int64 { return 2 * x }\n",
+        "Twice(21)",
+    );
+    let b = make(
+        "beta",
+        "package beta\n\nfunc Neg(x int64) int64 { return -x }\n",
+        "Neg(5)",
+    );
+    let venv = a.join("venv-both");
+    let py = std::env::var_os("ANTWEFT_PYTHON").map_or_else(python_path, PathBuf::from);
+    assert!(
+        Command::new(&py)
+            .args(["-m", "venv"])
+            .arg(&venv)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let vpy = venv.join(if cfg!(windows) {
+        "Scripts/python.exe"
+    } else {
+        "bin/python"
+    });
+    for d in [&a, &b] {
+        let out = Command::new(&vpy)
+            .args(["-m", "pip", "install", "-q", "--no-index", "--find-links"])
+            .arg(d.join("dist"))
+            .arg(project_wheel(&d.join("dist")).unwrap())
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", stderr(&out));
+    }
+    let empty = a.join("empty-dir");
+    std::fs::create_dir_all(&empty).unwrap();
+    let run = |m: &str| {
+        let out = Command::new(&vpy)
+            .args(["-m", m])
+            .current_dir(&empty)
+            .output()
+            .unwrap();
+        (out.status.success(), stdout(&out), stderr(&out))
+    };
+    assert_eq!(run("alpha_main").1, "42 True\n", "{:?}", run("alpha_main"));
+    assert_eq!(run("beta_main").1, "-5 True\n", "{:?}", run("beta_main"));
+    let out = Command::new(&vpy)
+        .args(["-m", "pip", "uninstall", "-y", "-q", "alpha"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(
+        run("beta_main").1,
+        "-5 True\n",
+        "beta still works: {:?}",
+        run("beta_main")
+    );
+}
+
+/// Doc comments become docstrings, after the signature, in all three languages, and the stubs
+/// hold them too; a function without one is unchanged.
+#[test]
+fn doc_comments_become_docstrings() {
+    let rs = "/// Adds two numbers.\n///\n/// Second paragraph.\npub fn add(a: i64, b: i64) -> i64 { a + b }\n\npub fn bare(a: i64) -> i64 { a }\n";
+    let c = "#include <stdint.h>\n/**\n * Doubles x.\n * Uses \"quotes\" and a backslash \\\\ safely.\n */\nint32_t twice(int32_t x) { return x * 2; }\n\n\
+             // Triples x.\n// antweft: keep-gil\nint32_t thrice(int32_t x) { return x * 3; }\n";
+    let go = "package gox\n\n// Neg negates x.\nfunc Neg(x int64) int64 { return -x }\n";
+    let py = "import fast, mathx, gox\nfor f in (fast.add, fast.bare, mathx.twice, mathx.thrice, gox.Neg):\n    print(repr(f.__doc__))\n";
+    let dir = temp_project(
+        "docs",
+        &[("main.py", py), ("fast.rs", rs), ("mathx.c", c), ("gox.go", go)],
+    );
+    let (code, text) = run_in(&dir, &["run", "main.py"], &[]);
+    assert_eq!(code, Some(0), "{text}");
+    for want in [
+        "'add(a: int, b: int) -> int\\n\\nAdds two numbers.\\n\\nSecond paragraph.'",
+        "'bare(a: int) -> int'",
+        "'twice(x: int) -> int\\n\\nDoubles x.\\nUses \"quotes\" and a backslash \\\\\\\\ safely.'",
+        "'thrice(x: int) -> int\\n\\nTriples x.'",
+        "'Neg(x: int) -> int\\n\\nNeg negates x.'",
+    ] {
+        assert!(text.contains(want), "{want} in {text}");
+    }
+    let stub = std::fs::read_to_string(dir.join("typings/fast.pyi")).unwrap();
+    assert!(
+        stub.contains("\"\"\"Adds two numbers.\n\n    Second paragraph.\n\n    Defined in fast.rs:4.\"\"\""),
+        "{stub}"
+    );
+}
+
+/// one example (tests/gate/wasm) prints the same output natively and as a Wasm
+/// component; wasmtime comes from Antweft's cache (--yes); a C file is refused with a reason.
+#[test]
+fn the_wasm_example_matches_the_native_one() {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/gate/wasm");
+    let dir = temp_project("wasm", &[]);
+    std::fs::create_dir_all(&dir).unwrap();
+    for f in ["fast.rs", "main.py"] {
+        std::fs::copy(src.join(f), dir.join(f)).unwrap();
+    }
+    let output = |args: &[&str]| {
+        let _machine = shared_machine();
+        let out = Command::new(env!("CARGO_BIN_EXE_antweft"))
+            .args(args)
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        (out.status.code(), stdout(&out), stderr(&out))
+    };
+    let (code, native, err) = output(&["run", "main.py"]);
+    assert_eq!(code, Some(0), "{err}");
+    let (code, wasm, err) = output(&["run", "--wasm", "--yes", "main.py"]);
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(wasm, native, "Wasm and native differ: {err}");
+    assert!(native.contains("pick panicked\nafter the panic 2"), "{native}");
+
+    std::fs::write(dir.join("mathx.c"), "int twice(int x) { return x * 2; }\n").unwrap();
+    let (code, _, err) = output(&["run", "--wasm", "--yes", "main.py"]);
+    assert_eq!(code, Some(1), "{err}");
+    assert!(
+        err.contains("`mathx.c` can't be built for Wasm yet: Wasm builds take Rust files for now"),
+        "{err}"
+    );
+}
+
+/// (tests/gate/cross-language-3): stages 1 to 4 pass;
+/// stage 5 stops only on its own arithmetic (it expects 3 chunks per Go iteration, the code makes
+/// 4), with Python and Rust agreeing on 5,242,880 bytes; with that number corrected, all 5 pass.
+#[test]
+fn the_third_problem_test_passes_with_its_total_corrected() {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/gate/cross-language-3");
+    let dir = temp_project("cross-language-3", &[]);
+    std::fs::create_dir_all(&dir).unwrap();
+    for f in [
+        "core_ring.c",
+        "core_ring.h",
+        "ingest_worker.go",
+        "libanalyzer.rs",
+        "main.py",
+    ] {
+        std::fs::copy(src.join(f), dir.join(f)).unwrap();
+    }
+    let (code, text) = run_in(&dir, &["run", "main.py"], &[]);
+    assert_eq!(code, Some(1), "{text}");
+    for stage in ["[1/5] PASS", "[2/5] PASS", "[3/5] PASS", "[4/5] PASS"] {
+        assert!(text.contains(stage), "{stage}: {text}");
+    }
+    assert!(
+        text.contains("Mismatch: expected=3932160, c=5242880, r=5242880"),
+        "{text}"
+    );
+    let (_, check) = run_in(&dir, &["check"], &[]);
+    assert!(check.contains("12 functions ready, 1 skipped"), "{check}");
+
+    let py = std::fs::read_to_string(dir.join("main.py")).unwrap();
+    let fixed = py.replacen(
+        "expected_bytes = 4 * 16 * 40 * 3 * 512",
+        "expected_bytes = 4 * 16 * 40 * 4 * 512",
+        1,
+    );
+    assert_ne!(py, fixed, "the expected total moved in main.py");
+    std::fs::write(dir.join("main.py"), fixed).unwrap();
+    let (code, text) = run_in(&dir, &["run", "main.py"], &[]);
+    assert_eq!(code, Some(0), "{text}");
+    assert!(
+        text.contains("=== ALL 5 STAGES OF PROBLEM-V3 PASSED ==="),
+        "{text}"
+    );
+}
+
+/// , passes all 6 stages; `check`
+/// gives honest reasons for the union and the function-pointer struct.
+#[test]
+fn the_fourth_problem_test_passes_all_six_stages() {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/gate/cross-language-4");
+    let dir = temp_project("cross-language-4", &[]);
+    std::fs::create_dir_all(&dir).unwrap();
+    for f in [
+        "lob_engine.c",
+        "lob_engine.h",
+        "risk_matcher.rs",
+        "fix_gateway.go",
+        "main.py",
+    ] {
+        std::fs::copy(src.join(f), dir.join(f)).unwrap();
+    }
+    let (code, text) = run_in(&dir, &["run", "main.py"], &[]);
+    assert_eq!(code, Some(0), "{text}");
+    for stage in 1..=6 {
+        assert!(
+            text.contains(&format!("[{stage}/6] PASS")),
+            "stage {stage}: {text}"
+        );
+    }
+    assert!(
+        text.contains("[1/6] PASS: Nested OrderBookSnapshot(mid=10001.0, bid0=10000, ask7=10009)"),
+        "{text}"
+    );
+    let (_, check) = run_in(&dir, &["check"], &[]);
+    assert!(check.contains("14 functions ready, 1 skipped"), "{check}");
+    assert!(
+        check.contains("lob_submit_order(req: OrderRequest) -> int"),
+        "{check}"
+    );
+    assert!(
+        check.contains(
+            "union OrderPayload(limit: OrderPayload_limit | None, market: OrderPayload_market | None)"
+        ),
+        "{check}"
+    );
+    assert!(
+        check.contains("lob_get_snapshot() -> tuple[int, OrderBookSnapshot]"),
+        "{check}"
+    );
+    assert!(
+        check.contains("lob_format_audit_line(order_id: int) -> tuple[int, str]"),
+        "{check}"
+    );
+    assert!(
+        check.contains("holds function pointers (`submit`, `executed_volume`)"),
+        "{check}"
+    );
+}
+
+/// C unions: from C every member is read from the same bytes, and the
+/// bytes go back unchanged; from Python exactly one member is set. Inline member structs get
+/// names of their own.
+#[test]
+fn c_unions_cross_both_ways() {
+    let c = "#include <stdint.h>\n\
+             typedef union { int32_t i; float f; uint8_t b[4]; } Word;\n\
+             typedef struct { int32_t kind; union { int64_t n; struct { int32_t lo; int32_t hi; } pair; } v; } Tagged;\n\
+             Word from_int(int32_t x) { Word w; w.i = x; return w; }\n\
+             float as_float(Word w) { return w.f; }\n\
+             int32_t as_int(Word w) { return w.i; }\n\
+             int64_t total(Tagged t) { return t.kind == 0 ? t.v.n : (int64_t)t.v.pair.lo + t.v.pair.hi; }\n";
+    let py = "import dataclasses, words\nfrom words import Word, Tagged, Tagged_v, Tagged_v_pair\n\
+              w = words.from_int(0x3f800000)\nprint(w.i, w.f, w.b)\n\
+              print(words.as_float(w), words.as_int(Word(f=1.0)), words.as_int(Word(b=[1, 0, 0, 0])))\n\
+              print(words.total(Tagged(kind=0, v=Tagged_v(n=7))), words.total(Tagged(kind=1, v=Tagged_v(pair=Tagged_v_pair(lo=2, hi=3)))))\n\
+              for bad in (Word(), dataclasses.replace(w, i=5)):\n    try:\n        words.as_int(bad)\n    except TypeError as e:\n        print('TypeError', e)\n";
+    let dir = temp_project("unions", &[("main.py", py), ("words.c", c)]);
+    let (code, text) = run_in(&dir, &["run", "main.py"], &[]);
+    assert_eq!(code, Some(0), "{text}");
+    let le = cfg!(target_endian = "little");
+    let bytes = if le { "[0, 0, 128, 63]" } else { "[63, 128, 0, 0]" };
+    let want = format!(
+        "1065353216 1.0 {bytes}\n1.0 1065353216 {}\n7 5\n\
+         TypeError as_int() argument 'w' is the union Word: set exactly one of i, f, b, not 0\n\
+         TypeError as_int() argument 'w' is the union Word: set exactly one of i, f, b, not 3\n",
+        if le { 1 } else { 16777216 }
+    );
+    assert!(text.contains(&want), "{text}");
+    let stub = std::fs::read_to_string(dir.join("typings/words.pyi")).unwrap();
+    assert!(stub.contains("    f: float | None = None"), "{stub}");
+}
+
+/// fixed-size array fields in C structs are lists of exactly
+/// N items both ways; a trailing `char *out, size_t cap` is filled by Antweft and returned.
+#[test]
+fn c_array_fields_and_text_out_buffers() {
+    let c = "#include <stdint.h>\n#include <stdio.h>\n#include <string.h>\n\
+             #define N 3\n\
+             typedef struct { int32_t x; int32_t y; } Pt;\n\
+             typedef struct { uint8_t tag[4]; Pt pts[N]; double w; } Shape;\n\
+             Shape make(int32_t k) { Shape s; memset(&s, 0, sizeof s); memcpy(s.tag, \"abc\", 4);\n\
+               for (int i = 0; i < N; i++) { s.pts[i].x = k + i; s.pts[i].y = -i; } s.w = 1.5; return s; }\n\
+             int64_t total(Shape s) { int64_t t = 0; for (int i = 0; i < N; i++) t += s.pts[i].x * 10 + s.pts[i].y; return t + s.tag[0]; }\n\
+             int32_t describe(int32_t k, char *out_text, size_t out_cap) { return snprintf(out_text, out_cap, \"k=%d\", k); }\n\
+             void fill(char *out, size_t cap) { memset(out, 'z', cap); }\n";
+    let py = "import shapes\n\
+              s = shapes.make(5)\nprint(s.tag, [(p.x, p.y) for p in s.pts], s.w)\n\
+              print(shapes.total(s))\n\
+              print(shapes.total(shapes.Shape(tag=[1, 0, 0, 0], pts=[shapes.Pt(x=1, y=0)] * 3, w=0.0)))\n\
+              try:\n    shapes.total(shapes.Shape(tag=[1, 2], pts=s.pts, w=0.0))\nexcept TypeError as e:\n    print('TypeError', e)\n\
+              print(shapes.describe(42))\n\
+              print(len(shapes.fill()))\n";
+    let dir = temp_project("array-fields", &[("main.py", py), ("shapes.c", c)]);
+    let (code, text) = run_in(&dir, &["run", "main.py"], &[]);
+    assert_eq!(code, Some(0), "{text}");
+    let want = "[97, 98, 99, 0] [(5, 0), (6, -1), (7, -2)] 1.5\n\
+                 274\n31\n\
+                 TypeError total() argument 's.tag' must have 4 items, not 2\n\
+                 (4, 'k=42')\n4095\n";
+    assert!(text.contains(want), "{text}");
+}
+
+/// trailing C struct out-parameters come back after the result;
+/// a returned byte buffer is copied into bytes and freed by the library's own destructor (which
+/// Python doesn't see), with none left over after 20,000 calls.
+#[test]
+fn c_out_parameters_and_owned_buffers() {
+    let c = "#include <stdint.h>\n#include <stddef.h>\n#include <stdlib.h>\n#include <string.h>\n\
+             typedef struct { uint64_t id; uint32_t crc; uint32_t len; double risk; } Meta;\n\
+             typedef struct { int32_t a, b; } Pair;\n\
+             static int64_t g_live = 0;\n\
+             int process(const uint8_t *buf, size_t len, Meta *out) {\n\
+             \x20   if (!buf || !out || !len) return -1;\n\
+             \x20   out->id = 7; out->crc = 0xABCDu; out->len = (uint32_t)len; out->risk = 0.25;\n\
+             \x20   return 0;\n}\n\
+             void split(int32_t x, Pair *out_lo, Pair *out_hi) { out_lo->a = x; out_lo->b = x + 1; out_hi->a = x * 10; out_hi->b = x * 20; }\n\
+             void grow(Pair *p) { p->a += 1; }\n\
+             void fire(Meta m, const char *tag) { (void)m; (void)tag; }\n\
+             uint8_t *make(const uint8_t *buf, size_t len, size_t *out_len) {\n\
+             \x20   if (!buf || !len) return NULL;\n\
+             \x20   uint8_t *p = malloc(len + 4);\n\
+             \x20   memcpy(p, \"AWV3\", 4); memcpy(p + 4, buf, len);\n\
+             \x20   *out_len = len + 4; g_live++;\n\
+             \x20   return p;\n}\n\
+             void buf_free(uint8_t *ptr) { if (ptr) g_live--; free(ptr); }\n\
+             int64_t live(void) { return g_live; }\n";
+    let py = "import inspect, outs\n\
+              rc, m = outs.process(b'hello')\nprint(rc, m)\nprint(outs.split(3))\nouts.fire(m, 'x')\n\
+              print(inspect.signature(outs.process))\n\
+              print(outs.make(b'hi'), outs.make(b''), hasattr(outs, 'buf_free'))\n\
+              for _ in range(20000): outs.make(b'x' * 1000)\nprint('live', outs.live())\n";
+    let dir = temp_project("out-params", &[("main.py", py), ("outs.c", c)]);
+    let (code, text) = run_in(&dir, &["run", "main.py"], &[]);
+    assert_eq!(code, Some(0), "{text}");
+    let want = "0 Meta(id=7, crc=43981, len=5, risk=0.25)\n(Pair(a=3, b=4), Pair(a=30, b=60))\n(buf)\n\
+                b'AWV3hi' None False\nlive 0\n";
+    assert!(text.contains(want), "{text}");
+    let stub = std::fs::read_to_string(dir.join("typings/outs.pyi")).unwrap();
+    assert!(
+        stub.contains("def process(buf: Buffer) -> tuple[int, Meta]:"),
+        "{stub}"
+    );
+    // A struct pointer not named as an output may be read too: skipped, never handed zeroes.
+    let (_, check) = run_in(&dir, &["check"], &[]);
+    assert!(
+        check.contains("parameter `p` is `Pair *`, a struct the function may read and change"),
+        "{check}"
+    );
+}
+
+/// a Rust `*mut T` with a destructor is an object Python holds; the
+/// destructor closes it once (twice and None do nothing); forgotten ones are freed when collected.
+#[test]
+fn rust_raw_pointer_objects_are_freed_once() {
+    let rs = "// antweft: edition = \"2021\"\nuse std::sync::atomic::{AtomicI64, Ordering};\n\
+              static LIVE: AtomicI64 = AtomicI64::new(0);\n\n#[repr(C)]\npub struct Report {\n    pub id: u64,\n}\n\n\
+              #[no_mangle]\npub extern \"C\" fn make_report(data: *const u8, len: usize) -> *mut Report {\n\
+              \x20   if data.is_null() || len == 0 { return std::ptr::null_mut(); }\n\
+              \x20   LIVE.fetch_add(1, Ordering::SeqCst);\n\
+              \x20   Box::into_raw(Box::new(Report { id: len as u64 }))\n}\n\n\
+              #[no_mangle]\npub extern \"C\" fn free_report(ptr: *mut Report) {\n\
+              \x20   if !ptr.is_null() {\n        LIVE.fetch_sub(1, Ordering::SeqCst);\n        unsafe { drop(Box::from_raw(ptr)) };\n    }\n}\n\n\
+              pub fn live() -> i64 { LIVE.load(Ordering::SeqCst) }\n";
+    let py = "import gc, rep\nr = rep.make_report(b'hello')\nprint(type(r).__name__, rep.live())\n\
+              rep.free_report(r); rep.free_report(r); rep.free_report(None)\nprint('after', rep.live(), rep.make_report(b''))\n\
+              for _ in range(20000): rep.make_report(b'xyz')\ngc.collect(); print('forgotten', rep.live())\n\
+              try:\n    rep.free_report(5)\nexcept TypeError as e:\n    print('TypeError')\n";
+    let dir = temp_project("raw-objects", &[("main.py", py), ("rep.rs", rs)]);
+    let (code, text) = run_in(&dir, &["run", "main.py"], &[]);
+    assert_eq!(code, Some(0), "{text}");
+    assert!(
+        text.contains("Report 1\nafter 0 None\nforgotten 0\nTypeError\n"),
+        "{text}"
+    );
+}
+
+/// (C++20 core, Rust, Go), passes
+/// all 7 stages; `check` shows the output arrays as lists and skips the C++ class with a reason.
+#[test]
+fn the_fifth_problem_test_passes_all_seven_stages() {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/gate/cross-language-5");
+    let dir = temp_project("cross-language-5", &[]);
+    std::fs::create_dir_all(&dir).unwrap();
+    for f in [
+        "vector_core.cpp",
+        "vector_core.hpp",
+        "hnsw_index.rs",
+        "shard_router.go",
+        "main.py",
+    ] {
+        std::fs::copy(src.join(f), dir.join(f)).unwrap();
+    }
+    let (code, text) = run_in(&dir, &["run", "main.py"], &[]);
+    assert_eq!(code, Some(0), "{text}");
+    for stage in [1, 3, 4, 5, 6, 7] {
+        assert!(
+            text.contains(&format!("[{stage}/7] PASS")),
+            "stage {stage}: {text}"
+        );
+    }
+    assert!(
+        text.contains("=== ALL 7 STAGES OF PROBLEM-V5 PASSED ==="),
+        "{text}"
+    );
+    let (_, check) = run_in(&dir, &["check"], &[]);
+    assert!(
+        check.contains(
+            "on_progress: Callable[[int, int, str], None] | None) -> tuple[int, list[int], list[float]]"
+        ),
+        "{check}"
+    );
+    assert!(check.contains("`VectorIndex` is a C++ class"), "{check}");
+    assert!(
+        check.contains("GoDistributedSearch(query: list[float]"),
+        "{check}"
+    );
+}
+
+/// Output arrays in a C file: anywhere in the signature, trimmed to the count the
+/// function returns; a negative count gives empty lists.
+#[test]
+fn c_output_arrays_come_back_as_lists() {
+    let c = "#include <stdint.h>\n#include <stddef.h>\n\
+             int32_t squares(int32_t n, int64_t *out_sq, double *out_half, size_t out_cap, int32_t bias) {\n\
+               if (n < 0) return -1;\n\
+               if ((size_t)n > out_cap) n = (int32_t)out_cap;\n\
+               for (int32_t i = 0; i < n; i++) { out_sq[i] = (int64_t)i * i + bias; out_half[i] = i / 2.0; }\n\
+               return n;\n}\n";
+    let dir = temp_project(
+        "out-arrays",
+        &[
+            ("arr.c", c),
+            (
+                "main.py",
+                "import arr\nprint(arr.squares(4, 10))\nprint(arr.squares(-3, 0))\nrc, a, b = arr.squares(5000, 0)\nprint(rc, len(a), a[-1])\n",
+            ),
+        ],
+    );
+    let (code, text) = run_in(&dir, &["run", "main.py"], &[]);
+    assert_eq!(code, Some(0), "{text}");
+    assert!(
+        text.contains("(4, [10, 11, 14, 19], [0.0, 0.5, 1.0, 1.5])\n(-1, [], [])\n4096 4096 16769025\n"),
+        "{text}"
+    );
+}

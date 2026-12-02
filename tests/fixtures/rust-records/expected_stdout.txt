@@ -1,0 +1,35 @@
+Point(x=3.0, y=4.0) True True True
+True ['x', 'y'] ('x', 'y')
+True shapes Point
+{'x': 3.0, 'y': 4.0} (3.0, 4.0) Point(x=3.0, y=0.0)
+matched 3.0 4.0
+Point(x=3.0, y=4.0) True True
+5.0 5.0 Point(x=1.0, y=2.0)
+[Point(x=0.0, y=-0.0), Point(x=1.0, y=-1.0), Point(x=2.0, y=-2.0)] 6.0 0.0
+Point(x=1.0, y=2.0) None
+-1.0 10.0
+Point(x=1.5, y=-2.0)
+Shape(label='sq', kind=<Kind.Closed: 3>, points=[Point(x=0.0, y=0.0), Point(x=2.0, y=0.0), Point(x=2.0, y=2.0), Point(x=0.0, y=2.0)], tags=[Tag(name='square', weight=9), Tag(name='flat', weight=None)], origin=None, data=b'\x01\x02\x03', id=-7, visible=True)
+Kind True <class 'list'> Tag b'\x01\x02\x03'
+sq 4 pts=8 tags=[square:9,flat:-] origin=none data=[1, 2, 3] id=-7 visible=true kind=3
+moved Point(x=1.0, y=1.0) sq None
+mine 1 pts=2 tags=[a:-,b:255] origin=(5, 6) data=[120, 121] id=300 visible=false kind=0
+True True
+['s0', 's1', 's2'] Point(x=2.0, y=2.0) 100000
+FrozenInstanceError: cannot assign to field 'x'
+FrozenInstanceError: cannot delete field 'x'
+TypeError: Point() argument 'x' must be float, not str
+TypeError: Point.__init__() missing 1 required positional argument: 'y'
+TypeError: unhashable type: 'list'
+OverflowError: Shape() argument 'id' must fit in i16 (-32768 to 32767)
+TypeError: norm() argument 'p' must be Point, not tuple
+TypeError: norm() argument 'p' must be Point, not Tag
+TypeError: sum_x() argument 'ps[1]' must be Point, not NoneType
+TypeError: describe() argument 's.points[1]' must be Point, not str
+TypeError: describe() argument 's.tags[0].weight' must be int, not str
+ValueError: describe() argument 's.kind': 2 is not a valid Kind
+TypeError: describe() argument 's.label' must be str, not NoneType
+OverflowError: describe() argument 's.tags[0].weight' must fit in u8 (0 to 255)
+NativeError: expected x,y
+collected: True
+still works: 13.0

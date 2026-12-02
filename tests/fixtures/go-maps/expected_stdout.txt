@@ -1,0 +1,7 @@
+{'a': 2, 'b': 1, 'c': 1} 42 0
+['a', 'b'] [1, 3] set
+True False {}
+HI {'a': 10}
+TypeError: Total() argument 'm.values()[0]' must be int, not NoneType
+TypeError: Has() argument 's' must be set or frozenset, not list
+still works: 2

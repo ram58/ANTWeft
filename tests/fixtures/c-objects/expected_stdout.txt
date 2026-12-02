@@ -1,0 +1,14 @@
+1 2 3 7.0 3
+5 6 237.0
+7 6 Buffer
+6.5 None
+live: 3
+after del: 2
+after with: 2
+ValueError: this Buffer is closed
+ValueError: Buffer.absorb() got the same Buffer twice, and changes one of them; pass a different Buffer
+TypeError: Buffer.push() argument 'x' must be float, not str
+TypeError: total() argument 'b' must be Buffer, not int
+AttributeError: module 'buffer' has no attribute 'buffer_free'
+AttributeError: buffer.buffer_shared isn't available from Python: returns `const Buffer *`, which may belong to something else rather than to the caller (buffer.c:85); run `antweft check` for details
+still works: 1

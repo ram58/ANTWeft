@@ -1,0 +1,17 @@
+[package]
+name = "pyo3_reference"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+# The comparison point: a hand-written PyO3 extension, built by maturin.
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+# Check the current PyO3 release before relying on this version.
+pyo3 = "0.27"
+
+[profile.release]
+lto = true
+codegen-units = 1

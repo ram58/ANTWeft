@@ -1,0 +1,13 @@
+60
+4 ['the', 'quick', 'brown', 'fox']
+7.0
+<Mood.LOUD: 1>
+Pt(x=2.0, y=4.0)
+True False
+332833500 332833500
+raised Boom: no twos (2) | Python called for [1, 2]
+from a C thread: ZeroDivisionError
+TypeError: fold() callback result 'f()' must be float, not str
+ValueError: flip() callback result 'f()': 7 is not a valid Mood
+-5 still works
+True False

@@ -1,0 +1,11 @@
+7.0 0.0 1.0
+32 2
+[0.0, 2.0, 4.0, 6.0] [] [9, 65025] [2, 3, 5, 7, 11] []
+12497500.0 9999900000.0
+NativeError: arrays.broken returned NULL with a length of 3
+TypeError: total() argument 'xs[1]' must be float, not str
+TypeError: total() argument 'xs' must be a list of float, not str
+OverflowError: dot() argument 'a[1]' must fit in i32 (-2147483648 to 2147483647)
+OverflowError: squares() argument 'xs[0]' must fit in u16 (0 to 65535)
+TypeError: count_true() argument 'flags[1]' must be bool, not int
+still works: 1.0

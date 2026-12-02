@@ -1,0 +1,33 @@
+[<Color.Red: 0>, <Color.Green: 5>, <Color.Blue: 6>] [<Sign.Minus: -1>, <Sign.Zero: 0>, <Sign.Plus: 1>]
+kinds Color True True
+<Color.Green: 5> <Color.Blue: 6> <Color.Red: 0>
+True True <Sign.Zero: 0>
+6 0 Plus
+2 [<Color.Blue: 6>, <Color.Red: 0>]
+5 None 0 7 0
+hello stranger | hello ada | None OK
+hello None
+-1 3 5 0
+0.0 4.0 0.0
+['a', 'b', 'c'] None
+[1, 3] [] ['#0', None, '#2', None, '#4']
+[<Color.Green: 5>, None, <Color.Blue: 6>] <Color.Green: 5> None
+<Color.Red: 0> None
+yes no unknown 255 999
+40000 40000
+ValueError: next() argument 'c': 7 is not a valid Color
+ValueError: next() argument 'c': -1 is not a valid Color
+TypeError: next() argument 'c' must be Color, not str
+TypeError: next() argument 'c' must be Color, not bool
+TypeError: next() argument 'c' must be Color, not float
+TypeError: next() argument 'c' must be Color, not Sign
+ValueError: count_red() argument 'cs[1]': 3 is not a valid Color
+ValueError: colors() argument 'xs[1]': 1 is not a valid Color
+TypeError: or_zero() argument 'x' must be int, not str
+OverflowError: small() argument 'x' must fit in u8 (0 to 255)
+TypeError: greet() argument 'name' must be str, not int
+TypeError: size() argument 'b' must be bytes-like (bytes, bytearray, memoryview), not str
+TypeError: present() argument 'xs[1]' must be int, not str
+TypeError: flag() argument 'b' must be bool, not int
+NativeError: unknown colour "mauve"
+still works: Green

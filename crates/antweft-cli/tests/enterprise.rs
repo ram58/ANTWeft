@@ -1,0 +1,721 @@
+//! Dependencies, the lockfile, SBOM, eject, the sanitizer, fuzzing, crate and module folders,
+//! and C files calling each other.
+mod common;
+use common::*;
+use std::path::Path;
+use std::process::Command;
+
+// --- Dependencies named in the files -------------------------------------------
+
+const DATA_RS: &str = "//! JSON helpers.
+//!
+//! ```cargo
+//! [dependencies]
+//! serde = { version = \"1\", features = [\"derive\"] }
+//! serde_json = \"1\"
+//! helper = { path = \"helper\" }
+//! ```
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Serialize, Deserialize)]
+struct Point { x: i64, y: i64 }
+
+pub fn to_json(x: i64, y: i64) -> String {
+    serde_json::to_string(&Point { x, y }).unwrap()
+}
+
+pub fn sum_json(text: &str) -> Result<i64, String> {
+    let p: Point = serde_json::from_str(text).map_err(|e| e.to_string())?;
+    Ok(p.x + p.y)
+}
+
+pub fn tripled(x: i64) -> i64 { helper::triple(x) }
+";
+
+#[test]
+fn rust_files_name_their_dependencies_in_a_cargo_block() {
+    if !network("rust_files_name_their_dependencies_in_a_cargo_block") {
+        return;
+    }
+    let dir = temp_project(
+        "rust-deps",
+        &[
+            ("data.rs", DATA_RS),
+            (
+                "helper/Cargo.toml",
+                "[package]\nname = \"helper\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            ),
+            ("helper/src/lib.rs", "pub fn triple(x: i64) -> i64 { x * 3 }\n"),
+            (
+                "main.py",
+                "import data\nprint(data.to_json(1, 2), data.sum_json('{\"x\": 40, \"y\": 2}'), data.tripled(14))\n\
+                 try:\n    data.sum_json('nope')\nexcept Exception as e:\n    print(type(e).__name__)\n",
+            ),
+        ],
+    );
+    let python = python_path();
+    let py = python.to_str().unwrap();
+    let (code, text) = run_in(&dir, &["run", "main.py"], &[("ANTWEFT_PYTHON", py)]);
+    assert_eq!(code, Some(0), "{text}");
+    assert!(
+        text.replace("\r\n", "\n")
+            .contains("{\"x\":1,\"y\":2} 42 42\nNativeError\n"),
+        "{text}"
+    );
+    // The helper crate folder is a module of its own too: `import helper` works.
+    assert!(text.contains("Built data, helper"), "{text}");
+
+    // A warm run needs no toolchain and no network.
+    let empty = dir.join("empty-path");
+    std::fs::create_dir_all(&empty).unwrap();
+    let (code, text) = run_in(
+        &dir,
+        &["run", "main.py"],
+        &[("ANTWEFT_PYTHON", py), ("PATH", empty.to_str().unwrap())],
+    );
+    assert_eq!(code, Some(0), "the warm run needed a toolchain: {text}");
+
+    // A crate that doesn't exist: cargo's message, then Antweft's, naming the file.
+    std::fs::write(
+        dir.join("data.rs"),
+        DATA_RS.replace("serde_json = ", "serde_jsonn = "),
+    )
+    .unwrap();
+    let (code, text) = run_in(&dir, &["run", "main.py"], &[("ANTWEFT_PYTHON", py)]);
+    assert_eq!(code, Some(1), "{text}");
+    assert!(text.contains("no matching package named `serde_jsonn`"), "{text}");
+    assert!(text.contains("couldn't be resolved\n  where: data.rs"), "{text}");
+    assert!(names_a_hidden_path(&text).is_none(), "{text}");
+}
+
+#[test]
+fn cargo_block_mistakes_point_at_the_line() {
+    let cases = [
+        // (what's wrong, the block's lines, expected message, expected line)
+        ("bad TOML", "//! serde = 1\"", "isn't valid TOML", 3),
+        (
+            "another table",
+            "//! serde = \"1\"\n//! [package]\n//! name = \"x\"",
+            "not [package]",
+            4,
+        ),
+        (
+            "workspace",
+            "//! serde = { workspace = true }",
+            "`workspace = true`",
+            2,
+        ),
+    ];
+    for (i, (what, body, message, line)) in cases.iter().enumerate() {
+        let rs = format!("//! ```cargo\n//! [dependencies]\n{body}\n//! ```\npub fn f() -> i64 {{ 1 }}\n");
+        let dir = temp_project(
+            &format!("cargo-block-{i}"),
+            &[("bad.rs", &rs), ("main.py", "import bad\n")],
+        );
+        let (code, text) = run_in(&dir, &["run", "main.py"], &[]);
+        assert_eq!(code, Some(1), "{what}: {text}");
+        assert!(text.contains(message), "{what}: {text}");
+        assert!(text.contains(&format!("where: bad.rs:{line}")), "{what}: {text}");
+    }
+    let dir = temp_project(
+        "cargo-block-open",
+        &[
+            (
+                "bad.rs",
+                "//! ```cargo\n//! [dependencies]\npub fn f() -> i64 { 1 }\n",
+            ),
+            ("main.py", "import bad\n"),
+        ],
+    );
+    let (code, text) = run_in(&dir, &["run", "main.py"], &[]);
+    assert_eq!(code, Some(1), "{text}");
+    assert!(
+        text.contains("no closing ``` line") && text.contains("where: bad.rs:1"),
+        "{text}"
+    );
+}
+
+const IDS_GO: &str = "// antweft: require github.com/google/uuid v1.6.0
+package ids
+
+import \"github.com/google/uuid\"
+
+func Version(s string) int {
+\tu, err := uuid.Parse(s)
+\tif err != nil {
+\t\treturn -1
+\t}
+\treturn int(u.Version())
+}
+";
+
+#[test]
+fn go_files_require_modules() {
+    if !network("go_files_require_modules") {
+        return;
+    }
+    let main = "import ids\nprint(ids.Version('6ba7b810-9dad-11d1-80b4-00c04fd430c8'), ids.Version('x'))\n";
+    let dir = temp_project("go-deps", &[("ids.go", IDS_GO), ("main.py", main)]);
+    let python = python_path();
+    let py = python.to_str().unwrap();
+    let env = [("ANTWEFT_PYTHON", py)];
+    let (code, text) = run_in(&dir, &["run", "main.py"], &env);
+    assert_eq!(code, Some(0), "{text}");
+    assert!(text.replace("\r\n", "\n").starts_with("1 -1\n"), "{text}");
+
+    // Go rewrites go.mod as it builds; that mustn't make every run rebuild.
+    let (code, text) = run_in(&dir, &["run", "main.py"], &env);
+    assert_eq!(code, Some(0), "{text}");
+    assert_eq!(
+        text.replace("\r\n", "\n"),
+        "1 -1\n",
+        "the second run rebuilt: {text}"
+    );
+
+    // An import no line requires still builds, with the line that pins it.
+    std::fs::write(dir.join("ids.go"), IDS_GO.split_once('\n').unwrap().1).unwrap();
+    let (code, text) = run_in(&dir, &["run", "main.py"], &env);
+    assert_eq!(code, Some(0), "{text}");
+    assert!(
+        text.contains("ids.go imports `github.com/google/uuid`")
+            && text.contains("// antweft: require github.com/google/uuid v"),
+        "{text}"
+    );
+
+    // A version that doesn't exist names the user's file, not the hidden copy.
+    std::fs::write(dir.join("ids.go"), IDS_GO.replace("v1.6.0", "v1.99.0")).unwrap();
+    let (code, text) = run_in(&dir, &["run", "main.py"], &env);
+    assert_eq!(code, Some(1), "{text}");
+    assert!(
+        text.contains("couldn't be found or downloaded\n  where: ids.go"),
+        "{text}"
+    );
+    assert!(names_a_hidden_path(&text).is_none(), "{text}");
+}
+
+#[test]
+fn go_require_mistakes_are_clear() {
+    let dir = temp_project(
+        "go-require-conflict",
+        &[
+            ("ids.go", IDS_GO),
+            (
+                "more.go",
+                "// antweft: require github.com/google/uuid v1.5.0\npackage more\n\nfunc One() int { return 1 }\n",
+            ),
+            ("main.py", "import more\n"),
+        ],
+    );
+    let (code, text) = run_in(&dir, &["run", "main.py"], &[]);
+    assert_eq!(code, Some(1), "{text}");
+    assert!(
+        text.contains("required at two versions: v1.6.0 (ids.go:1) and v1.5.0 (more.go:1)"),
+        "{text}"
+    );
+
+    std::fs::write(
+        dir.join("more.go"),
+        "// antweft: require github.com/google/uuid 1.5\npackage more\n",
+    )
+    .unwrap();
+    let (code, text) = run_in(&dir, &["run", "main.py"], &[]);
+    assert_eq!(code, Some(1), "{text}");
+    assert!(
+        text.contains("`1.5` isn't a Go module version") && text.contains("where: more.go:1"),
+        "{text}"
+    );
+}
+
+// --- antweft.lock ------------------------------------------------------------------
+
+/// A project naming dependencies gets `antweft.lock`; after `antweft clean` the rebuild uses the
+/// versions it records (even an older one); `--locked` refuses a missing lock or a different
+/// toolchain.
+#[test]
+fn the_lockfile_pins_dependencies_and_toolchains() {
+    if !network("the_lockfile_pins_dependencies_and_toolchains") {
+        return;
+    }
+    let rs = "//! ```cargo\n//! [dependencies]\n//! itoa = \"1\"\n//! ```\n\
+              pub fn fmt(x: i64) -> String { itoa::Buffer::new().format(x).to_string() }\n";
+    let dir = temp_project(
+        "lockfile",
+        &[("n.rs", rs), ("main.py", "import n\nprint(n.fmt(-42))\n")],
+    );
+    let (code, text) = run_in(&dir, &["run", "main.py"], &[]);
+    assert_eq!(code, Some(0), "{text}");
+    let lock_path = dir.join("antweft.lock");
+    let lock = std::fs::read_to_string(&lock_path).expect("antweft.lock written");
+    assert!(
+        lock.contains("name = \"itoa\"") && lock.contains("[toolchains]"),
+        "{lock}"
+    );
+
+    // Pin an older itoa in the lock; a clean rebuild must use it.
+    let start = lock.find("name = \"itoa\"").unwrap();
+    let block_end = start + lock[start..].find("[[package]]").unwrap_or(lock.len() - start);
+    let pinned = format!(
+        "{}name = \"itoa\"\nversion = \"1.0.9\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n\
+         checksum = \"af150ab688ff2122fcef229be89cb50dd66af9e01a4ff320cc137eecc9bacc38\"\n\n{}",
+        &lock[..start],
+        &lock[block_end..]
+    );
+    std::fs::write(&lock_path, &pinned).unwrap();
+    assert_eq!(run_in(&dir, &["clean", "."], &[]).0, Some(0));
+    let (code, text) = run_in(&dir, &["run", "--locked", "main.py"], &[]);
+    assert_eq!(code, Some(0), "{text}");
+    let cargo_lock = std::fs::read_to_string(dir.join(".antweft/rust/Cargo.lock")).unwrap();
+    assert!(
+        cargo_lock.contains("name = \"itoa\"\nversion = \"1.0.9\""),
+        "{cargo_lock}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&lock_path).unwrap(),
+        pinned,
+        "--locked never rewrites"
+    );
+
+    let wrong = pinned.replacen("[toolchains]\n", "[toolchains]\nrust = \"1.0.0\"\n", 1);
+    let wrong = if wrong.matches("rust = ").count() > 1 {
+        // The lock already had a rust line: replace it instead.
+        let i = pinned.find("\nrust = \"").unwrap() + 1;
+        let j = i + pinned[i..].find('\n').unwrap();
+        format!("{}rust = \"1.0.0\"{}", &pinned[..i], &pinned[j..])
+    } else {
+        wrong
+    };
+    std::fs::write(&lock_path, wrong).unwrap();
+    let (code, text) = run_in(&dir, &["run", "--locked", "main.py"], &[]);
+    assert_eq!(code, Some(1), "{text}");
+    assert!(text.contains("rust: locked 1.0.0, found"), "{text}");
+    std::fs::remove_file(&lock_path).unwrap();
+    let (code, text) = run_in(&dir, &["build", "--locked"], &[]);
+    assert_eq!(code, Some(1), "{text}");
+    assert!(text.contains("--locked, but there's no antweft.lock"), "{text}");
+}
+
+/// A project with no dependencies gets no lockfile.
+#[test]
+fn no_dependencies_no_lockfile() {
+    let dir = temp_project(
+        "no-lock",
+        &[
+            ("fast.rs", "pub fn one() -> i64 { 1 }\n"),
+            ("main.py", "import fast\nprint(fast.one())\n"),
+        ],
+    );
+    let (code, text) = run_in(&dir, &["run", "main.py"], &[]);
+    assert_eq!(code, Some(0), "{text}");
+    assert!(!dir.join("antweft.lock").exists());
+}
+
+// --- antweft sbom --------------------------------------------------------------------
+
+/// `antweft sbom` builds, then writes a CycloneDX 1.5 BOM listing the sources and the built
+/// modules with SHA-256 hashes, and the toolchains as excluded components.
+#[test]
+fn sbom_lists_sources_builds_and_toolchains() {
+    let dir = temp_project(
+        "sbom",
+        &[
+            ("fast.rs", "pub fn one() -> i64 { 1 }\n"),
+            ("main.py", "import fast\n"),
+        ],
+    );
+    let (code, text) = run_in(&dir, &["sbom"], &[]);
+    assert_eq!(code, Some(0), "{text}");
+    let bom: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("sbom.cdx.json")).unwrap()).unwrap();
+    assert_eq!(bom["bomFormat"], "CycloneDX");
+    assert_eq!(bom["specVersion"], "1.5");
+    assert!(bom["serialNumber"].as_str().unwrap().starts_with("urn:uuid:"));
+    let comps = bom["components"].as_array().unwrap();
+    let find = |name: &str| {
+        comps
+            .iter()
+            .find(|c| c["name"].as_str().is_some_and(|n| n.starts_with(name)))
+    };
+    let src = find("fast.rs").expect("the source file");
+    assert_eq!(src["hashes"][0]["alg"], "SHA-256");
+    assert_eq!(src["hashes"][0]["content"].as_str().unwrap().len(), 64);
+    assert!(find("fast.").is_some_and(|c| c["properties"][0]["value"] == "built" || c["name"] == "fast.rs"));
+    assert!(
+        comps.iter().any(|c| c["properties"][0]["value"] == "built"),
+        "{comps:?}"
+    );
+    let rust = find("rust").expect("the Rust toolchain");
+    assert_eq!(rust["scope"], "excluded");
+}
+
+// --- antweft eject -------------------------------------------------------------------
+
+/// `antweft eject` writes a standard package; `pip install` builds it with no Antweft binary
+/// involved, and the program prints exactly what it printed under `antweft run`.
+#[test]
+fn ejected_projects_build_and_run_without_antweft() {
+    if !network("ejected_projects_build_and_run_without_antweft") {
+        return;
+    }
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
+    let dir = temp_project(
+        "eject",
+        &[(
+            "main.py",
+            "import fast, mathx, basics\nprint(fast.add(40, 2), basics.Add(1, 2), basics.Runes('h\u{e9}llo'))\n\
+             try:\n    fast.add('x', 1)\nexcept TypeError as e:\n    print('TypeError', e)\n",
+        )],
+    );
+    std::fs::copy(src.join("rust-add/fast.rs"), dir.join("fast.rs")).unwrap();
+    std::fs::copy(src.join("c-add/mathx.c"), dir.join("mathx.c")).unwrap();
+    std::fs::copy(src.join("go-basics/basics.go"), dir.join("basics.go")).unwrap();
+    let (code, want) = run_in(&dir, &["run", "main.py"], &[]);
+    assert_eq!(code, Some(0), "{want}");
+    let want = want
+        .lines()
+        .filter(|l| !l.starts_with("Built ") && !l.starts_with("Building "))
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    let out = dir.join("out");
+    let (code, text) = run_in(&dir, &["eject", ".", "--out", out.to_str().unwrap()], &[]);
+    assert_eq!(code, Some(0), "{text}");
+    for f in [
+        "pyproject.toml",
+        "setup.py",
+        "rust/Cargo.toml",
+        "go/go.mod",
+        "ext/fast.c",
+        "src/fast.rs",
+        "antweft/__init__.py",
+    ] {
+        assert!(out.join(f).is_file(), "{f} missing");
+    }
+    let venv = dir.join("venv-eject");
+    let py = python_path();
+    assert!(
+        Command::new(&py)
+            .args(["-m", "venv"])
+            .arg(&venv)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let bin = venv.join(if cfg!(windows) { "Scripts" } else { "bin" });
+    let pip = Command::new(bin.join("python"))
+        .args(["-m", "pip", "install", "-q"])
+        .arg(&out)
+        .output()
+        .unwrap();
+    assert!(pip.status.success(), "{}", stderr(&pip));
+    let run_dir = dir.join("elsewhere");
+    std::fs::create_dir_all(&run_dir).unwrap();
+    std::fs::copy(dir.join("main.py"), run_dir.join("main.py")).unwrap();
+    let got = Command::new(bin.join("python"))
+        .arg("main.py")
+        .current_dir(&run_dir)
+        .env("PYTHONIOENCODING", "utf-8")
+        .output()
+        .unwrap();
+    assert!(got.status.success(), "{}", stderr(&got));
+    assert_eq!(stdout(&got).trim_end(), want.trim_end());
+
+    let (code, text) = run_in(&dir, &["eject", ".", "--out", out.to_str().unwrap()], &[]);
+    assert_eq!(code, Some(1), "{text}");
+    assert!(text.contains("already exists and isn't empty"), "{text}");
+}
+
+/// Projects using the shared C core are refused, with what to do instead.
+#[test]
+fn eject_refuses_the_shared_c_core_for_now() {
+    let dir = temp_project(
+        "eject-core",
+        &[
+            ("core.c", "int twice(int x) { return 2 * x; }\n"),
+            (
+                "use.rs",
+                "unsafe extern \"C\" { fn twice(x: i32) -> i32; }\npub fn four() -> i32 { unsafe { twice(2) } }\n",
+            ),
+            ("main.py", "import use\n"),
+        ],
+    );
+    let (code, text) = run_in(&dir, &["eject"], &[]);
+    assert_eq!(code, Some(1), "{text}");
+    assert!(
+        text.contains("shared C core, which eject doesn't support yet"),
+        "{text}"
+    );
+    assert!(
+        !dir.join("ejected").exists(),
+        "nothing half-written is left behind"
+    );
+}
+
+// --- --sanitize address ------------------------------------------------------------
+
+/// Under `--sanitize address`, a heap overflow in a C file is reported with its file and line
+/// and the program stops; correct code runs as usual. Linux: macOS needs a Python without the
+/// hardened runtime (python.org's has it), which the test machines don't all have.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_address_sanitizer_catches_a_c_overflow() {
+    let c = "#include <stdint.h>\n#include <stdlib.h>\n\
+             int64_t ok(int64_t n) { int64_t *a = malloc(n * sizeof *a); int64_t s = 0; for (int64_t i = 0; i < n; i++) { a[i] = i; s += a[i]; } free(a); return s; }\n\
+             int64_t overflow(int64_t n) { int64_t *a = malloc(n * sizeof *a); for (int64_t i = 0; i <= n; i++) a[i] = i; int64_t s = a[0]; free(a); return s; }\n";
+    let dir = temp_project(
+        "asan",
+        &[
+            ("bad.c", c),
+            (
+                "main.py",
+                "import bad, sys\nprint('ok', bad.ok(10), flush=True)\nbad.overflow(10)\nprint('not reached')\n",
+            ),
+        ],
+    );
+    let (code, text) = run_in(&dir, &["run", "--sanitize", "address", "main.py"], &[]);
+    assert_ne!(code, Some(0), "{text}");
+    assert!(text.contains("ok 45"), "{text}");
+    assert!(text.contains("AddressSanitizer: heap-buffer-overflow"), "{text}");
+    assert!(text.contains("bad.c:4") && text.contains("in overflow"), "{text}");
+    assert!(!text.contains("not reached"), "{text}");
+}
+
+/// A package is never built with a sanitizer.
+#[test]
+fn packages_refuse_the_sanitizer() {
+    let dir = temp_project("asan-package", &[("fast.rs", "pub fn one() -> i64 { 1 }\n")]);
+    let (code, text) = run_in(&dir, &["package", "--sanitize", "address"], &[]);
+    assert_eq!(code, Some(1), "{text}");
+    assert!(text.contains("can't be built with --sanitize"), "{text}");
+}
+
+// --- fuzzing the converters --------------------------------------------------------
+
+/// A short fuzz run (tests/gate/fuzz/fuzz.py) on one fixture per language: every call returns
+/// or raises an exception Antweft documents. The long run, under ASan, is a separate gate.
+#[test]
+fn fuzzed_calls_return_or_raise_cleanly() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests");
+    for fx in ["rust-records", "c-records", "go-types"] {
+        let dir = copy_fixture(&root.join("fixtures").join(fx), "fuzz");
+        std::fs::copy(root.join("gate/fuzz/fuzz.py"), dir.join("fuzz.py")).unwrap();
+        let (code, text) = run_in(&dir, &["build", "."], &[]);
+        assert_eq!(code, Some(0), "{fx}: {text}");
+        let (code, text) = run_in(&dir, &["run", "fuzz.py", "400", "3"], &[]);
+        assert_eq!(code, Some(0), "{fx}: {text}");
+        assert!(text.contains(", 0 failed"), "{fx}: {text}");
+    }
+}
+
+// --- crate folders ---------------------------------------------------------------------
+
+/// A folder with its own Cargo.toml is one module named after the folder, built from that
+/// manifest (its package name, edition and `mod` files); errors in it are the user's. A binary
+/// crate and a workspace folder get notes saying why they aren't modules.
+#[test]
+fn crate_folders_are_modules() {
+    let dir = temp_project(
+        "crate-folder",
+        &[
+            (
+                "textkit/Cargo.toml",
+                "[package]\nname = \"text-kit\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            ),
+            (
+                "textkit/src/lib.rs",
+                "mod util;\n/// Words in the text.\npub fn words(text: &str) -> usize { util::split(text).len() }\n",
+            ),
+            (
+                "textkit/src/util.rs",
+                "pub fn split(t: &str) -> Vec<&str> { t.split_whitespace().collect() }\n",
+            ),
+            (
+                "tool/Cargo.toml",
+                "[package]\nname = \"tool\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            ),
+            ("tool/src/main.rs", "fn main() {}\n"),
+            ("ws/Cargo.toml", "[workspace]\nmembers = []\n"),
+            (
+                "main.py",
+                "import textkit\nprint(textkit.words('a b  c'), textkit.words.__doc__.splitlines()[-1])\n",
+            ),
+        ],
+    );
+    let (code, text) = run_in(&dir, &["run", "main.py"], &[]);
+    assert_eq!(code, Some(0), "{text}");
+    assert!(text.starts_with("3 Words in the text.\n"), "{text}");
+    assert!(text.contains("tool: has a Cargo.toml but no library"), "{text}");
+    assert!(text.contains("ws: is a Cargo workspace"), "{text}");
+
+    std::fs::write(
+        dir.join("textkit/src/util.rs"),
+        "pub fn split(t: &str) -> Vec<&str> { t.split_whitespace().collect::<i32>() }\n",
+    )
+    .unwrap();
+    let (code, text) = run_in(&dir, &["run", "main.py"], &[]);
+    assert_eq!(code, Some(1), "{text}");
+    assert!(
+        text.contains("textkit/src/util.rs") || text.contains("textkit\\src\\util.rs"),
+        "{text}"
+    );
+    assert!(
+        text.contains("doesn't compile") && !text.contains("bug in Antweft"),
+        "{text}"
+    );
+    assert!(names_a_hidden_path(&text).is_none(), "{text}");
+}
+
+/// A folder with its own go.mod is one module: its root package's files together, built from
+/// its go.mod; each function's stub names its own file; an error in any of its files is the
+/// user's; `package main` gets a note.
+#[test]
+fn go_module_folders_are_modules() {
+    let dir = temp_project(
+        "go-module-folder",
+        &[
+            ("ledger/go.mod", "module example.com/ledger\n\ngo 1.22\n"),
+            (
+                "ledger/account.go",
+                "package ledger\n\n// Account holds a balance.\ntype Account struct{ total int64 }\n\n\
+                 // NewAccount starts at zero.\nfunc NewAccount() *Account { return &Account{} }\n\n\
+                 // Add adds and returns the total.\nfunc (a *Account) Add(x int64) int64 { a.total += x; return a.total }\n",
+            ),
+            (
+                "ledger/util.go",
+                "package ledger\n\n// Twice doubles.\nfunc Twice(x int64) int64 { return 2 * x }\n",
+            ),
+            ("ledger/util_test.go", "package ledger\n"),
+            ("server/go.mod", "module example.com/server\n\ngo 1.22\n"),
+            ("server/main.go", "package main\n\nfunc main() {}\n"),
+            (
+                "main.py",
+                "import ledger\na = ledger.Account()\nprint(a.Add(5), a.Add(2), ledger.Twice(21))\n",
+            ),
+        ],
+    );
+    let (code, text) = run_in(&dir, &["run", "main.py"], &[]);
+    assert_eq!(code, Some(0), "{text}");
+    assert!(text.starts_with("5 7 42\n"), "{text}");
+    assert!(text.contains("server: is a Go `package main` module"), "{text}");
+    assert!(
+        !text.contains("warning"),
+        "no unpinned-import warning for the module folder: {text}"
+    );
+    let stub = std::fs::read_to_string(dir.join("typings/ledger.pyi")).unwrap();
+    assert!(stub.contains("Defined in ledger/util.go:4"), "{stub}");
+
+    std::fs::write(
+        dir.join("ledger/util.go"),
+        "package ledger\n\nfunc Twice(x int64) int64 { return \"x\" }\n",
+    )
+    .unwrap();
+    let (code, text) = run_in(&dir, &["run", "main.py"], &[]);
+    assert_eq!(code, Some(1), "{text}");
+    assert!(text.contains("`ledger/util.go` doesn't compile"), "{text}");
+    assert!(names_a_hidden_path(&text).is_none(), "{text}");
+}
+
+// --- C files calling each other ------------------------------------------------------
+
+/// A C file calling another's function links to it through the shared C core: one copy of the
+/// called file's globals. A cycle is refused with what to do.
+#[test]
+fn c_files_call_each_other() {
+    let dir = temp_project(
+        "c-to-c",
+        &[
+            (
+                "mathy.c",
+                "#include <stdint.h>\nstatic int64_t calls;\nint64_t sq(int64_t x) { calls++; return x * x; }\nint64_t sq_calls(void) { return calls; }\n",
+            ),
+            (
+                "stats.c",
+                "#include <stdint.h>\nint64_t sq(int64_t x);\nint64_t sum_squares(int64_t n) { int64_t s = 0; for (int64_t i = 1; i <= n; i++) s += sq(i); return s; }\n",
+            ),
+            (
+                "main.py",
+                "import mathy, stats\nprint(stats.sum_squares(3), mathy.sq(4), mathy.sq_calls())\n",
+            ),
+        ],
+    );
+    let (code, text) = run_in(&dir, &["run", "main.py"], &[]);
+    assert_eq!(code, Some(0), "{text}");
+    assert!(
+        text.starts_with("14 16 4\n"),
+        "one copy of mathy's counter: {text}"
+    );
+
+    std::fs::write(
+        dir.join("mathy.c"),
+        "#include <stdint.h>\nint64_t sum_squares(int64_t n);\nint64_t sq(int64_t x) { return x * x + 0 * sum_squares(0); }\n",
+    )
+    .unwrap();
+    let (code, text) = run_in(&dir, &["run", "main.py"], &[]);
+    assert_eq!(code, Some(1), "{text}");
+    assert!(
+        text.contains("mathy.c and stats.c call each other's functions in a cycle"),
+        "{text}"
+    );
+}
+
+/// Audit: no references or buffers are lost on any path, errors included. Each
+/// function is called 2,000 times per argument set; `sys.getallocatedblocks()` must not grow.
+#[test]
+fn no_path_leaks_references_or_buffers() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests");
+    for fx in ["rust-records", "c-records", "go-maps"] {
+        let dir = copy_fixture(&root.join("fixtures").join(fx), "leaks");
+        for f in ["fuzz.py", "leakcheck.py"] {
+            std::fs::copy(root.join("gate/fuzz").join(f), dir.join(f)).unwrap();
+        }
+        let (code, text) = run_in(&dir, &["build", "."], &[]);
+        assert_eq!(code, Some(0), "{fx}: {text}");
+        let (code, text) = run_in(&dir, &["run", "leakcheck.py", "3"], &[]);
+        assert_eq!(code, Some(0), "{fx}: {text}");
+        assert!(text.contains(", 0 leaking"), "{fx}: {text}");
+    }
+}
+
+/// A C++ file needs a header for its `extern "C"` API; without one it gets a note, not a crash.
+#[test]
+fn cpp_without_a_header_gets_a_note() {
+    let dir = temp_project(
+        "cpp-no-header",
+        &[
+            ("lone.cpp", "extern \"C\" int one() { return 1; }\n"),
+            ("main.py", "print('ok')\n"),
+        ],
+    );
+    let (code, text) = run_in(&dir, &["check"], &[]);
+    assert!(
+        text.contains("lone.cpp: is C++ with no header next to it"),
+        "{code:?} {text}"
+    );
+}
+
+/// `--sanitize undefined` stops a signed overflow with its line (Linux; see the ASan test).
+#[cfg(target_os = "linux")]
+#[test]
+fn the_undefined_behaviour_sanitizer_catches_signed_overflow() {
+    let dir = temp_project(
+        "ubsan",
+        &[
+            (
+                "ub.c",
+                "#include <stdint.h>\nint32_t twice(int32_t x) { return x * 2; }\n",
+            ),
+            (
+                "main.py",
+                "import ub\nprint('ok', ub.twice(21), flush=True)\nub.twice(2147483647)\nprint('not reached')\n",
+            ),
+        ],
+    );
+    let (code, text) = run_in(&dir, &["run", "--sanitize", "address,undefined", "main.py"], &[]);
+    assert_ne!(code, Some(0), "{text}");
+    assert!(text.contains("ok 42"), "{text}");
+    assert!(
+        text.contains("ub.c:2") && text.contains("signed integer overflow"),
+        "{text}"
+    );
+    assert!(!text.contains("not reached"), "{text}");
+}

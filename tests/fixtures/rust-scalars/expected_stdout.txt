@@ -1,0 +1,25 @@
+42 42 42
+2147450751
+18446744069414650109
+7 15
+2.0 1.5 1.5
+True False
+42 None
+42
+(a, b)
+add(a: int, b: int) -> int
+OverflowError: small() argument 'a' must fit in i8 (-128 to 127)
+OverflowError: unsigned() argument 'a' must fit in u8 (0 to 255)
+OverflowError: unsigned() argument 'd' must fit in u64 (0 to 18446744073709551615)
+OverflowError: add() argument 'a' must fit in i64 (-9223372036854775808 to 9223372036854775807)
+TypeError: add() argument 'a' must be int, not str
+TypeError: add() argument 'a' must be int, not float
+TypeError: mean() argument 'a' must be float, not str
+TypeError: both() argument 'a' must be bool, not int
+TypeError: add() missing required argument 'b'
+TypeError: add() takes 2 arguments but 3 were given
+TypeError: add() got multiple values for argument 'a'
+TypeError: add() got an unexpected keyword argument 'c'
+TypeError: answer() takes 0 arguments but 1 was given
+RustPanic: attempt to divide by zero (nums.rs:38)
+still works after a panic: 42

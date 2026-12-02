@@ -1,0 +1,2 @@
+# Fixtures compare exact output, so keep their line endings the same on every OS.
+tests/fixtures/** text eol=lf

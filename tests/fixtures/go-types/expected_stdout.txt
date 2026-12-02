@@ -1,0 +1,18 @@
+[<Kind.Open: 0>, <Kind.Closed: 1>, <Kind.Dashed: 7>, <Kind.Back: -1>] Point(X=1.0, Y=2.0) 4.0 0.0
+[0, 2, 4, 6] [] ['HÉLLO', 'X'] []
+[[1, 4], [2, 5], [3, 6]] [b'abc', b'def', b'g']
+5 None 0 7
+hello stranger | hello ada
+<Kind.Closed: 1> True <Kind.Open: 0>
+Point(X=1.0, Y=2.0) [Point(X=0.0, Y=0.0), Point(X=1.0, Y=-1.0), Point(X=2.0, Y=-2.0)] None Point(X=0.0, Y=0.0)
+Shape(Label='sq', Kind=<Kind.Closed: 1>, Points=[Point(X=0.0, Y=0.0), Point(X=2.0, Y=0.0), Point(X=2.0, Y=2.0), Point(X=0.0, Y=2.0)], Tags=[Tag(Name='square', Weight=9), Tag(Name='flat', Weight=None)], Origin=None, Data=b'\x01\x02\x03', ID=-7, Shown=True)
+sq square:9 flat | mine t:3 origin
+['<Kind.Closed: 1>', '<Kind.Dashed: 7>', '<Kind.Open: 0>'] Point(X=3.0, Y=0.0)
+100000 2499950000
+NativeError: empty
+ValueError: Next() argument 'k': 3 is not a valid Kind
+TypeError: Total() argument 'xs[0]' must be float, not str
+TypeError: Mid() argument 'b' must be Point, not tuple
+TypeError: Describe() argument 's.Points[1]' must be Point, not str
+OverflowError: Describe() argument 's.Tags[0].Weight' must fit in u8 (0 to 255)
+still works: 3.0

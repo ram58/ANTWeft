@@ -1,0 +1,14 @@
+42 3 6 1.5
+False None 42
+5 5 3
+6 195 65 -1
+c-1.0 héllo, wörld here None
+None
+25500000 100000
+NativeError: textc.check_positive failed with status 7
+ValueError: count_chars() argument 's' contains a NUL character, which a C string can't hold
+OverflowError: small() argument 'a' must fit in i8 (-128 to 127)
+TypeError: checksum() argument 'data' must be bytes-like (bytes, bytearray, memoryview), not str
+TypeError: count_chars() argument 's' must be str, not bytes
+AttributeError: module 'textc' has no attribute 'helper'
+False

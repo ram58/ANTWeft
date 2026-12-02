@@ -1,0 +1,84 @@
+"""Antweft's Python runtime: the exceptions that native code raises in Python.
+
+Generated extension modules import this package and raise these classes, so user code can
+catch them by name, e.g. ``except antweft.RustPanic``.
+"""
+
+__version__ = "0.1.0.dev0"
+__all__ = ["AntweftError", "GoPanic", "NativeError", "RustPanic", "library"]
+
+
+def library(name):
+    """The path of a C-ABI library Antweft built, for ``ctypes.CDLL``.
+
+    ``name`` is a library name (``"core_ring"`` for ``core_ring.c`` or ``libcore_ring.c``) or a
+    module name (``"libanalyzer"`` for ``libanalyzer.rs``). A Go module's name gives the one
+    shared Go library, which holds every ``//export`` of the project's Go files.
+    """
+    import json
+    import os
+
+    pkg = os.path.dirname(os.path.abspath(__file__))
+    here = os.path.dirname(pkg)
+    # `antweft run` writes one map; each installed project wheel adds its own under _libraries/.
+    maps = [os.path.join(pkg, "_libraries.json")]
+    folder = os.path.join(pkg, "_libraries")
+    if os.path.isdir(folder):
+        maps += [os.path.join(folder, f) for f in sorted(os.listdir(folder)) if f.endswith(".json")]
+    known = {}
+    for path in maps:
+        try:
+            with open(path) as f:
+                known.update(json.load(f))
+        except (OSError, ValueError):
+            pass
+    if name in known:
+        # Always a file next to the modules: a map can't point anywhere else.
+        return os.path.join(here, os.path.basename(known[name]))
+    raise LookupError(
+        f"Antweft built no library called {name!r}"
+        + (f"; it built: {', '.join(sorted(known))}" if known else "")
+    )
+
+
+class AntweftError(Exception):
+    """Base class for every error that comes from Antweft or from native code."""
+
+
+class NativeError(AntweftError):
+    """Native code reported an error: a Rust ``Err(e)``, a Go ``error``, or a nonzero C status code."""
+
+
+class RustPanic(AntweftError):
+    """Rust code panicked. The panic was caught at the boundary (panics never cross the boundary) and never crossed it.
+
+    ``file`` and ``line`` say where in the user's Rust file the panic happened, when known.
+    """
+
+    def __init__(self, message, file=None, line=None):
+        super().__init__(message)
+        self.message = message
+        self.file = file
+        self.line = line
+
+    def __str__(self):
+        where = f" ({self.file}:{self.line})" if self.file and self.line else ""
+        return f"{self.message}{where}"
+
+
+class GoPanic(AntweftError):
+    """Go code panicked. The panic was recovered at the boundary (panics never cross the boundary) and never crossed it.
+
+    ``file`` and ``line`` say where in the user's Go file it happened, when known. A sibling of
+    ``RustPanic``, not a kind of it: ``except antweft.RustPanic`` doesn't catch Go panics.
+    """
+
+    def __init__(self, message, file=None, line=None):
+        super().__init__(message)
+        self.message = message
+        self.file = file
+        self.line = line
+
+    def __str__(self):
+        where = f" ({self.file}:{self.line})" if self.file and self.line else ""
+        return f"{self.message}{where}"

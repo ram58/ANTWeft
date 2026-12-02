@@ -1,0 +1,18 @@
+[10, 20, 30]
+['apple', 'avocado']
+6.5
+[0, 1, 2, 3]
+HELLO
+[<Mood.Loud: 1>, <Mood.Calm: 0>]
+Pt(x=2.0, y=4.0)
+[9, 4, 1]
+['got 4', None]
+b'ABC!'
+[0, 1, 4, 9, 16, 25, 36, 49, 64, 81, 100, 121]
+[5, 6, 7, 8] 2
+apply raised Boom: no sevens (7) | traceback reaches bad(): True
+par_apply raised Boom: no sevens (7) | traceback reaches bad(): True
+TypeError: apply() callback result 'f()' must be int, not str
+TypeError: apply() argument 'f' must be callable, not int
+[-2] still works
+False

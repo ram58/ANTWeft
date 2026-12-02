@@ -1,0 +1,10 @@
+.venv/
+__pycache__/
+*.pyc
+target/
+.antweft/
+.idea/
+.DS_Store
+spikes/*/ext/build/
+spikes/*/corpus/
+spikes/*/build/

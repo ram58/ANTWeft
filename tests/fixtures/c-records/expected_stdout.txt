@@ -1,0 +1,13 @@
+Point(x=3.0, y=4.0) weight ('lo', 'hi', 'weight', 'layer', 'filled')
+5.0 5.0 Point(x=1.0, y=3.0)
+6.0 box(lo=Point(x=0.0, y=0.0), hi=Point(x=2.0, y=3.0), weight=<Weight.THIN: 1>, layer=7, filled=False)
+box(lo=Point(x=-1.0, y=-1.0), hi=Point(x=3.0, y=4.0), weight=<Weight.THICK: 4>, layer=8, filled=True) True 7
+6.5 0.0
+Point(x=0.0, y=0.0) None Point(x=1.5, y=-2.0)
+True [Point(x=0.0, y=0.0), Point(x=1.0, y=2.0), Point(x=2.0, y=4.0)] []
+TypeError: norm() argument 'p' must be Point, not NoneType
+TypeError: area() argument 'b.hi' must be Point, not str
+ValueError: area() argument 'b.weight': 2 is not a valid Weight
+OverflowError: box() argument 'layer' must fit in u8 (0 to 255)
+TypeError: sum_x() argument 'pts[1]' must be Point, not tuple
+still works: 13.0

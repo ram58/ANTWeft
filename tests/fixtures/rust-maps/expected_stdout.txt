@@ -1,0 +1,15 @@
+{'a': 2, 'b': 1} 42 0
+{1: 'one', 2: 'two'} {'a': 3, 'b': 0}
+{1, 2, 3} ['b']
+2 [1.5]
+[{'i': 0, 'sq': 0}, {'i': 1, 'sq': 1}, {'i': 2, 'sq': 4}] {'yes': True} None {}
+{'pear': 11} ['fruit', 'restocked'] dict set
+1000
+TypeError: total() argument 'm' must be dict, not list
+TypeError: total() argument 'm.values()[0]' must be int, not str
+TypeError: total() argument 'm.keys()[0]' must be str, not int
+TypeError: unique() argument 'xs' must be a list of int, not set
+TypeError: common() argument 'a' must be set or frozenset, not list
+ValueError: colors() argument 'm.values()[0]': 5 is not a valid Color
+OverflowError: restock() argument 'inv.stock.values()[0]' must fit in u32 (0 to 4294967295)
+still works: 1

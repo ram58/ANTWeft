@@ -1,0 +1,103 @@
+# Changelog
+
+Antweft is pre-release (`0.1.0-dev`).
+
+## Unreleased
+
+### Licence
+- Antweft is now © 2026 RCT under the **PolyForm Noncommercial License 1.0.0**: free for personal and noncommercial
+  use; commercial use needs a licence from RCT (`COMMERCIAL-LICENSE.md`). Earlier versions were MIT OR Apache-2.0
+  and keep those terms.
+
+### C++, output arrays, UBSan
+- **C++ files** with an `extern "C"` API: compiled as C++20 into the shared core and callable from Python, C,
+  Rust and Go. C++ classes are skipped with how to expose them. C stand-ins let C++ headers be read as C.
+- **Output arrays:** `T *out_..., size_t ..._cap` come back as lists trimmed to the returned count.
+- Go `*C.float` (any C number) with a length is a list.
+- `--sanitize undefined` (UBSan), alone or with `address`.
+- `antweft package` writes a CycloneDX SBOM next to the wheel.
+- **Fixed:** a callback after output parameters was read from the wrong argument.
+
+### Lockfile, SBOM, eject, sanitizers and more
+- **`antweft.lock`** pins the crates and Go modules your files name, and records the toolchains; `--locked`
+  (or `ANTWEFT_LOCKED=1`) builds exactly that or fails.
+- **`antweft sbom`**: a CycloneDX 1.5 bill of materials (sources, built modules, crates, Go modules, toolchains).
+- **`antweft eject`**: a standard setuptools package that builds the same modules without Antweft.
+- **`--sanitize address`**: C files and all generated C glue under AddressSanitizer (Linux, macOS).
+- **Folders with their own `Cargo.toml` or `go.mod`** are modules, built from those manifests.
+- **C files can call each other's functions** (one shared library each, one copy of their globals).
+- **C unions** cross from Python; **fixed-size array fields** in C structs are lists; a trailing
+  `char *out, size_t cap` is returned as `str`.
+- A folder holding `.antweft-skip` isn't scanned (vendored or generated code).
+- Callbacks on the calling thread take the GIL faster.
+- **Fixes found on the way:**
+  - Go builds no longer fail in a repository git can't read.
+  - Windows DLLs export every C function and keep the import name they were linked with.
+  - rustup without a toolchain is reported as such.
+- **Quality gates:**
+  - converter fuzzing under ASan: 101,200 cases, 0 failures;
+  - reference and buffer leak checks on every path, including errors: 2.6 million calls, 0 leaks;
+  - dependency advisories (OSV) and licences checked.
+
+### Dependencies named in the file
+- **Rust:** a ```` ```cargo ```` block in a file's opening doc comment gives its `[dependencies]` (crates.io,
+  git, or a `path` relative to the file), for native and Wasm builds. Projects with no dependencies still
+  build offline.
+- **Go:** `// antweft: require <module> <version>` lines above `package` go into the generated `go.mod`. An
+  unrequired import builds with the newest version, and a warning prints the line that pins it.
+- Mistakes (bad TOML, other tables, conflicting Go versions, unknown crates or versions, no network) name the
+  file and line and say what to do.
+
+### The Wasm target
+- `antweft run --wasm` / `antweft build --wasm`: each Rust file builds as a Wasm component, and
+  Python gets a module with the same API as the native one. The gate example prints the same output both ways.
+- wasmtime is downloaded into Antweft's cache after asking, hash-checked against PyPI.
+- Not yet: C and Go files, classes, callbacks, dicts and sets (left out with reasons).
+
+### The shared native core
+- **Shared native core:** Rust and Go call the project's C files. Every language links one shared
+  library per C file, so C's globals exist once. Rust's `#[no_mangle] pub extern "C"` functions
+  become a C-ABI library. `antweft.library(name)` finds a library for `ctypes`.
+- **cgo:** files with `import "C"` build, including headers next to them. Their errors are reported
+  against your files, never as Antweft's bug. Go `//export` functions written with cgo types are
+  called through their C signatures.
+- **Rust:** `// antweft: edition = "2021"` chooses a file's edition, and the error suggests it.
+  `(*const T, usize)` pairs are `bytes` or lists. C type names (`c_uint`, ...) are understood.
+- **Plain C callbacks** (no `void *` context, or Rust's `extern "C" fn`) take a Python callable or `None`.
+  - **Kept:** a callback the C code stores in a global stays alive until it's replaced or cleared.
+  - **GIL:** projects with a kept callback release the GIL in every call, so a kept callback can't deadlock.
+
+### Build and ship
+- Rust, C and Go build in parallel, and every language's errors are shown.
+- Each language skips unchanged work, and Rust skips cargo entirely.
+- A warm rerun takes about 20 ms on macOS and 7 ms on Linux.
+- `antweft package` writes a wheel that installs with no compilers, built for a baseline CPU.
+  - On macOS it targets the Python's oldest macOS, and the tag is read from the binaries.
+  - The runtime is its own wheel, and each project's Go library has its own name, so wheels install
+    side by side.
+- macOS uses Apple's clang by default, with zig as the fallback.
+- Doc comments become docstrings and go into the stubs.
+
+### Both ways: callbacks
+- Callbacks from Rust, C and Go into Python, also from threads native code starts. A callback's
+  exception reaches the caller unchanged.
+- Free-threaded Python (3.14t): the GIL stays off. Writable buffers get a private copy whenever the
+  GIL can't protect them.
+
+### Go, and objects
+- Go files, merged into one Go runtime; classes in Rust, C and Go; dicts and sets.
+- A one-hour stress test runs Python, Rust, C and Go together.
+
+### Rich types
+- Lists, records, options, enums, `Result` errors and zero-copy numeric buffers.
+- `.pyi` stubs, and `antweft build`.
+
+### First call
+- `antweft run main.py` calls Rust and C with no configuration.
+- Compiler errors point at your own file.
+- `antweft check`, `doctor`, `clean` and `bug-report`.
+
+### Fixed along the way (selected)
+- Every build deleted the Go library, so any change rebuilt all Go code.
+- A `bytearray` passed with a callback could change during the call.
+- A kept C callback fired from a C thread during a GIL-holding call deadlocked.

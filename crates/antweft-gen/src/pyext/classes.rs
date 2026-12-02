@@ -1,0 +1,163 @@
+//! Native types with methods as Python classes, and docstrings.
+
+use super::*;
+
+/// The text signature CPython reads for `help()` and `inspect.signature`.
+/// A class's wrappers, method table and type spec.
+pub(super) fn class_code(
+    names: &Names,
+    c: &antweft_core::Class,
+    path: &str,
+    lang: Lang,
+    go_symbols: &mut Vec<String>,
+) -> String {
+    let go = lang == Lang::Go;
+    // Rust and Go call shims (linked, or looked up in the Go library); C calls the function.
+    let emit = |f: &Function, callee: &Callee| {
+        if lang == Lang::C {
+            wrapper_c(names, f, path, callee)
+        } else {
+            wrapper(names, f, path, go, callee)
+        }
+    };
+    let n = &c.name;
+    let mut s = String::new();
+    let mut table = String::new();
+    let built = |f: &&Function| crate::not_built_yet(f).is_none();
+    let ctor = c.constructor.as_ref().filter(built);
+    if let Some(f) = ctor {
+        s.push('\n');
+        // Errors name the call as written: `Counter(...)`, not `Counter.new(...)`.
+        let mut callee = Callee::of_class(names, n, f, None);
+        callee.shown = n.clone();
+        if go {
+            go_symbols.push(callee.symbol.clone());
+        }
+        s.push_str(&emit(f, &callee));
+        let _ = writeln!(
+            s,
+            "static PyObject *aw_new_{n}(PyTypeObject *t, PyObject *args, PyObject *kw) {{\n    (void)t;\n    return aw_call_kw(w_{n}__{}, args, kw);\n}}",
+            f.name
+        );
+    }
+    for f in c.statics.iter().filter(built) {
+        s.push('\n');
+        let callee = Callee::of_class(names, n, f, None);
+        if go {
+            go_symbols.push(callee.symbol.clone());
+        }
+        s.push_str(&emit(f, &callee));
+        let _ = writeln!(
+            table,
+            "    {{{}, (PyCFunction)(void (*)(void))w_{n}__{}, METH_FASTCALL | METH_KEYWORDS | METH_STATIC, {}}},",
+            c_str(&f.name),
+            f.name,
+            c_str(&member_doc(f, false))
+        );
+    }
+    for m in c.methods.iter().filter(|m| built(&&m.function)) {
+        let f = &m.function;
+        let mutable = m.receiver == antweft_core::Receiver::Mut;
+        s.push('\n');
+        let callee = Callee::of_class(names, n, f, Some(mutable));
+        if go {
+            go_symbols.push(callee.symbol.clone());
+        }
+        s.push_str(&emit(f, &callee));
+        let _ = writeln!(
+            table,
+            "    {{{}, (PyCFunction)(void (*)(void))w_{n}__{}, METH_FASTCALL | METH_KEYWORDS, {}}},",
+            c_str(&f.name),
+            f.name,
+            c_str(&member_doc(f, true))
+        );
+    }
+    let _ = write!(
+        s,
+        "\nstatic PyMethodDef aw_methods_{n}[] = {{\n{table}    \
+         {{\"close\", aw_obj_close, METH_NOARGS, \"Free the native object now. Calls after this raise ValueError.\"}},\n    \
+         {{\"__enter__\", aw_obj_enter, METH_NOARGS, NULL}},\n    \
+         {{\"__exit__\", (PyCFunction)(void (*)(void))aw_obj_exit, METH_FASTCALL, NULL}},\n    {{NULL, NULL, 0, NULL}},\n}};\n\
+         static PyMemberDef aw_members_{n}[] = {{\n    {{\"__weaklistoffset__\", Py_T_PYSSIZET, offsetof(aw_object, weak), Py_READONLY, NULL}},\n    {{NULL, 0, 0, 0, NULL}},\n}};\n\
+         static PyType_Slot aw_slots_{n}[] = {{{{Py_tp_dealloc, aw_obj_dealloc}}, {{Py_tp_methods, aw_methods_{n}}}, {{Py_tp_members, aw_members_{n}}}, {}{{Py_tp_doc, (void *){}}}, {{0, NULL}}}};\n\
+         static PyType_Spec aw_spec_{n} = {{{}, sizeof(aw_object), 0, Py_TPFLAGS_DEFAULT{}, aw_slots_{n}}};\n",
+        if ctor.is_some() {
+            format!("{{Py_tp_new, aw_new_{n}}}, ")
+        } else {
+            String::new()
+        },
+        c_str(&format!(
+            "A {n} from {path}:{}. Free it with close() or a `with` block, or let it be collected.",
+            c.line
+        )),
+        c_str(&format!("{}.{n}", names.module)),
+        // No `new`: only functions make one, so `Inventory()` is a TypeError, not an empty object.
+        if ctor.is_some() {
+            ""
+        } else {
+            " | Py_TPFLAGS_DISALLOW_INSTANTIATION"
+        },
+    );
+    s
+}
+
+/// The user's C function that frees one object of the class (the scanner found it).
+pub(super) fn c_free_function(c: &antweft_core::Class) -> Option<String> {
+    c.drop.clone()
+}
+
+/// A method's or static function's docstring, with the signature `help()` shows.
+pub(super) fn member_doc(f: &Function, method: bool) -> String {
+    let params: Vec<&str> = f
+        .params
+        .iter()
+        .filter(|p| !p.out)
+        .map(|p| p.name.as_str())
+        .collect();
+    let sig = if method {
+        format!(
+            "($self{}{})",
+            if params.is_empty() { "" } else { ", " },
+            params.join(", ")
+        )
+    } else {
+        format!("({})", params.join(", "))
+    };
+    // The doc comment (Rust `///`, Go `//`, C's comment above it) follows the signature.
+    let text = f.doc.as_deref().map_or(String::new(), |d| format!("\n\n{d}"));
+    format!("{}{sig}\n--\n\n{}{text}", f.name, f.python_signature())
+}
+
+/// Module init code creating each class's type.
+pub(super) fn class_inits(module: &Module) -> String {
+    let mut s = String::new();
+    for c in &module.classes {
+        if module.lang == Lang::C && c_free_function(c).is_none() {
+            continue;
+        }
+        let n = &c.name;
+        let _ = writeln!(
+            s,
+            "    if (!(aw_cls_{n} = PyType_FromSpec(&aw_spec_{n})) || PyModule_AddObjectRef(m, {}, aw_cls_{n}) < 0) {{\n        Py_DECREF(m);\n        return NULL;\n    }}",
+            c_str(n)
+        );
+    }
+    s
+}
+
+pub(super) fn doc(f: &Function) -> String {
+    let params: Vec<&str> = f
+        .params
+        .iter()
+        .filter(|p| !p.out)
+        .map(|p| p.name.as_str())
+        .collect();
+    let sig = if params.is_empty() {
+        "($module)".to_string()
+    } else {
+        format!("($module, {})", params.join(", "))
+    };
+    // The doc comment (Rust `///`, Go `//`, C's comment above it) follows the signature.
+    let text = f.doc.as_deref().map_or(String::new(), |d| format!("\n\n{d}"));
+    format!("{}{sig}\n--\n\n{}{text}", f.name, f.python_signature())
+}

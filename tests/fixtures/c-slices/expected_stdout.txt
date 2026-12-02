@@ -1,0 +1,12 @@
+array: 7.0 True
+read-only view: 7.0 True
+ctypes: 6.0 True
+ints: 2 0.75
+lists still copy: 3.5 9
+big writable copied: 49995000.0 True
+big read-only shared: 49995000.0 True
+TypeError: total() argument 'xs' is a buffer of float32 ('f'); it needs float64 ('d')
+TypeError: sum_i32() argument 'xs' is a buffer of uint32 ('I'); it needs int32 ('i')
+TypeError: total() argument 'xs' is a buffer that isn't contiguous; it needs contiguous float64 (e.g. numpy.ascontiguousarray)
+TypeError: total() argument 'xs' is a buffer of float64 in the other byte order ('>d'); it needs the machine's ('d')
+still works: 7.0

@@ -1,0 +1,17 @@
+15 12 12 [10, 5, -3] ada 1
+19 0 19 19
+Account ada' 19 cy None
+1 None
+1 2 Ledger
+threads: 160000
+closed while running, then it returned
+ValueError: this Account is closed
+NativeError: ada has only 19
+GoPanic: runtime error: index out of range [100] with length 3 (bank.go:63)
+after a panic: 19
+ValueError: Account.Absorb() got the same Account twice, and changes one of them; pass a different Account
+TypeError: Total() argument 'b' must be Account, not int
+TypeError: Account.Absorb() argument 'other' must be Account, not bank.Ledger
+TypeError: cannot create 'bank.Ledger' instances
+NativeError: no
+still works: 4

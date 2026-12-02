@@ -1,0 +1,15 @@
+42 0 127 18446744073709551615
+1.5 1.5 True 10
+HÉLLO! '' 294 0
+b'cba' b'yx' b''
+1 2 one two
+42 None None 42
+NativeError: not a number: "x"
+NativeError: check failed
+GoPanic: runtime error: index out of range [5] with length 3 (basics.go:59)
+OverflowError: Small() argument 'x' must fit in i8 (-128 to 127)
+TypeError: Shout() argument 's' must be str, not bytes
+TypeError: Not() argument 'b' must be bool, not int
+AttributeError: basics.Pair isn't available from Python: returns several values (`(int, int)`) (basics.go:67); run `antweft check` for details
+panic at basics.go 59
+still works: 3

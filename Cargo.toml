@@ -1,0 +1,43 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+# The M0/M1 spikes are standalone experiments with their own Cargo.toml files.
+exclude = ["tests/bench/pyo3ext"]
+
+[workspace.package]
+version = "0.1.0-dev"
+edition = "2024"
+rust-version = "1.100"
+license = "PolyForm-Noncommercial-1.0.0"
+repository = "https://github.com/ram58/ANTWeft"
+
+# Internal crates are added here as each step starts using them.
+[workspace.dependencies]
+antweft-core = { path = "crates/antweft-core" }
+antweft-scan-rust = { path = "crates/antweft-scan-rust" }
+antweft-gen = { path = "crates/antweft-gen" }
+antweft-scan-c = { path = "crates/antweft-scan-c" }
+antweft-scan-go = { path = "crates/antweft-scan-go" }
+antweft-build = { path = "crates/antweft-build" }
+clap = { version = "4", features = ["derive"] }
+proc-macro2 = { version = "1", features = ["span-locations"] }
+quote = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+syn = { version = "2", features = ["full"] }
+tree-sitter = "0.27"
+tree-sitter-c = "0.24"
+tree-sitter-go = "0.25"
+toml = "0.9"
+sha2 = "0.10"
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true

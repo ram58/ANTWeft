@@ -1,0 +1,510 @@
+# Antweft
+
+**Put Python, Rust, C, C++ and Go files in one folder, run one command, and they call each other as if they were one
+language.**
+
+```
+$ cat fast.rs
+pub fn add(a: i64, b: i64) -> i64 { a + b }
+$ cat main.py
+import fast
+print(fast.add(40, 2))
+$ antweft run main.py
+42
+```
+
+No bindings to write, no build files, no config. Antweft reads your function signatures, generates the glue, builds it,
+and runs your program. Calls run as fast as hand-written PyO3 (Rust) and cffi (C) bindings.
+
+> **Status: pre-release (`0.1.0-dev`).** Free for personal and noncommercial use; commercial use needs a licence
+> from RCT ([details](COMMERCIAL-LICENSE.md)).
+> - **Platforms:** Python calling Rust, C, C++ and Go works on macOS and Linux. Windows works for Rust and C; its
+>   latest Go and shared-library fixes are waiting for a CI run.
+> - **Not yet:** a PyPI release, so install from source or a wheel (below).
+> - **Records:** what's verified, and how, is in [Documents](#documents).
+
+**Contents:**
+1. [What you need](#1-what-you-need)
+2. [Install](#2-install)
+3. [Use it](#3-use-it)
+4. [Commands](#4-commands)
+5. [What you can write](#5-what-you-can-write)
+6. [Errors](#6-errors)
+7. [First run, by platform](#7-first-run-by-platform)
+8. [Where things go](#8-where-things-go)
+9. [Using Antweft in CI and production](#9-using-antweft-in-ci-and-production)
+10. [Settings](#10-settings)
+11. [Known limits](#11-known-limits)
+
+Then [Documents](#documents) · [For contributors](#for-contributors) · [License](#license)
+
+## 1. What you need
+
+| | macOS | Linux | Windows |
+| --- | --- | --- | --- |
+| Python 3.11 or newer, 64-bit | ✅ | ✅ Debian/Ubuntu also need `sudo apt install python3-venv python3-dev` | ✅ (from python.org, with "Add to PATH" ticked) |
+| Rust, for `.rs` files | [rustup.rs](https://rustup.rs), then open a new terminal | [rustup.rs](https://rustup.rs), then open a new terminal | [rustup.rs](https://rustup.rs), then open a new terminal |
+| A C compiler, for `.c` files (and the glue for every language) | Apple's: `xcode-select --install` | `sudo apt update && sudo apt install build-essential` (or your distro's `gcc`) | Not needed: Antweft downloads zig after asking |
+| A C++ compiler, for `.cpp` files | Comes with Apple's tools | `build-essential` includes `g++` | zig, as above |
+| Go 1.22 or newer, for `.go` files | [go.dev/dl](https://go.dev/dl) | [go.dev/dl](https://go.dev/dl) | [go.dev/dl](https://go.dev/dl) |
+
+You only need the toolchains for the languages you use. Antweft uses **zig** as its C and C++ compiler when there's
+no system one, and always on Windows. It asks before downloading it (about 100 MB, checked against its published
+checksums, into Antweft's own cache folder, not your Python environment). `antweft doctor` checks all of this and
+prints the exact fix for anything missing.
+
+## 2. Install
+
+Antweft isn't on PyPI yet, so you build it from source or install a wheel someone gave you. A virtual environment
+keeps things tidy:
+
+```sh
+python3 -m venv .venv              # Windows: python -m venv .venv
+source .venv/bin/activate          # Windows: .venv\Scripts\activate
+```
+
+**From a wheel file** (the easiest way, on any OS):
+
+```sh
+pip install antweft-0.1.0.dev0-py3-none-<your-platform>.whl
+```
+
+**From source:**
+
+```sh
+git clone https://github.com/ram58/ANTWeft.git      # if the repository is private, ask for access
+cd ANTWeft
+pip install maturin
+maturin build --release                             # builds the wheel into target/wheels/
+pip install --no-index --find-links target/wheels antweft   # works in every shell
+```
+
+> **Windows: building from source needs Microsoft's C++ tools.** Install
+> [Build Tools for Visual Studio](https://visualstudio.microsoft.com/visual-cpp-build-tools/) with the
+> **"Desktop development with C++"** workload first, or `maturin build` stops with `link.exe not found`. You don't
+> need them to *use* Antweft, only to build Antweft itself, so a wheel file avoids them entirely.
+
+Check that it worked:
+
+```sh
+antweft --version
+antweft doctor
+```
+
+## 3. Use it
+
+Put `.rs`, `.c`, `.cpp` and `.go` files next to your Python code. Each file becomes a module named after it:
+`fast.rs` is `import fast`, `img.c` is `import img`, `geo.go` is `import geo`. Then:
+
+```sh
+antweft run main.py
+```
+
+- **Builds:** the first run builds everything (a few seconds; see [First run](#7-first-run-by-platform)). Later runs
+  rebuild only what changed, and when nothing changed, start as fast as `python main.py`.
+- **Arguments:** those after the file go to your program: `antweft run main.py --input data.csv`. Antweft's own
+  options go before the file: `antweft run --yes main.py`.
+- **See what Python will see:** `antweft check` lists every function with its Python signature, and everything
+  skipped, with why.
+- **Folders:** a folder with its own `Cargo.toml` or `go.mod` is one module, built from that manifest (see
+  [Folders and dependencies](#folders-and-dependencies)).
+
+## 4. Commands
+
+| Command | What it does |
+| --- | --- |
+| `antweft run [--yes] [--wasm] main.py [args...]` | Builds what changed, then runs `main.py` with every native file importable. `--yes` downloads zig (or wasmtime) without asking, if it's needed. `--wasm` builds the Rust files as Wasm components instead; see [Running as Wasm](#running-as-wasm). |
+| `antweft build [folder] [--yes] [--wasm]` | Builds what changed and writes type stubs, without running anything: `run` minus Python. |
+| `antweft check [folder] [--json]` | Lists every function Python will see, with its signature, whether it releases the GIL, and every function skipped and why. Doesn't build anything. |
+| `antweft doctor [folder] [--yes]` | Checks Python, Rust, Go and the C compiler, and prints the exact fix for anything missing. With `--yes` it also downloads zig and prepares it, so the first run is fast. |
+| `antweft package [folder] [--out dir] [--yes]` | Makes `dist/<name>-<version>-<tags>.whl`, which anyone with the same Python version and platform can `pip install` with no Antweft and no compilers, plus `<wheel>.cdx.json`, its bill of materials. See [Sharing your project](#sharing-your-project). |
+| `antweft sbom [folder] [--out file]` | Builds, then writes `sbom.cdx.json`, a CycloneDX 1.5 bill of materials. See [Lockfile and SBOM](#lockfile-and-sbom). |
+| `antweft eject [folder] [--out dir]` | Writes a standard Python package (setup.py, Cargo workspace, Go module) that builds the same modules without Antweft. See [Leaving Antweft](#leaving-antweft-antweft-eject). |
+| `antweft clean [folder]` | Deletes the hidden `.antweft/` build folder. The next run rebuilds everything. |
+| `antweft bug-report [folder]` | Writes `antweft-bug-report.md` about an Antweft bug (versions, the last failure, the generated code) for you to read and attach to an issue. Nothing is uploaded. |
+
+Two flags work with any command:
+
+| Flag | What it does |
+| --- | --- |
+| `--locked` (or `ANTWEFT_LOCKED=1`) | Builds exactly what `antweft.lock` records, with the toolchains it records, or fails. For CI. |
+| `--sanitize address`, `--sanitize undefined`, `--sanitize address,undefined` | Builds C, C++ and all the generated glue with AddressSanitizer and/or UndefinedBehaviorSanitizer, and runs with their runtime. See [Finding memory errors](#finding-memory-errors---sanitize). |
+
+`antweft --help` and `antweft <command> --help` show the same, plus the [settings](#10-settings).
+
+## 5. What you can write
+
+### What each language exports
+
+- **Rust:** every top-level `pub fn` in the file.
+- **C:** every non-`static` function in the `.c` file. If there's a `.h` with the same name next to it, only the
+  functions declared in the `.h`.
+- **C++:** a `.cpp` (or `.cc`, `.cxx`) file with a header of the same stem (`.hpp`, `.hh`, `.h`).
+  - **What Python sees:** the functions the header declares inside `extern "C"`, read as C sees the header.
+  - **How it's built:** as C++20 (`// antweft: std = c++17` at the top changes that), always as a shared library
+    that C, Rust and Go files can call too.
+  - **Classes:** C++ classes aren't bound yet; `antweft check` says how to expose one through `extern "C"`
+    functions, which Antweft then turns into a Python class.
+  - **Headers read from C:** a header that includes `<cstdint>`-style headers outside `#ifdef __cplusplus` still
+    reads as C, from cgo too, because Antweft supplies C stand-ins for them.
+- **Go:** every exported (capitalised) top-level `func`, from any `package` name (even `main`).
+  - **One runtime:** all Go files in a project share one Go runtime.
+  - **Errors:** a returned `error` raises `antweft.NativeError`, and a panic raises `antweft.GoPanic` with the
+    line it came from.
+  - **Threads:** Go calls always let other Python threads run.
+  - **Memory:** strings and bytes are copied into Go memory, so Go code may keep them.
+
+### Types
+
+| Python | Rust | C / C++ (`extern "C"`) | Go |
+| --- | --- | --- | --- |
+| `int` | `i8` … `i64`, `u8` … `u64`, `usize`, `isize` | `int8_t` … `uint64_t`, `int`, `short`, `size_t`, `long` (with a warning: its size differs on Windows) | `int`…`int64`, `uint`…`uint64` |
+| `float` | `f32`, `f64` | `float`, `double` | `float32`, `float64` |
+| `bool` | `bool` | `bool` / `_Bool` | `bool` |
+| `str` | `&str`, `String` (both directions) | `const char *` (NUL-terminated), or `const char *s, size_t len` | `string` |
+| `bytes` | `&[u8]`, `Vec<u8>` (both directions) | `const uint8_t *data, size_t len` (also `const void *`, `unsigned char *`) | `[]byte` |
+| `list[T]` (any sequence in; a `list` out) | `Vec<T>`, `&[T]`, nested to any depth (`Vec<Vec<String>>`) | `const T *xs, size_t n` for a number type `T`; a returned `T *` with a last `size_t *out_len` parameter | slices |
+| `T \| None` | `Option<T>` (also `Option<&str>`, `Option<&[T]>`), both directions | a returned `char *` that may be `NULL` | pointers |
+| an `enum.IntEnum` (`fast.Color`) | a `pub enum` without data (`enum Color { Red, Green = 5 }`) | `enum` / `typedef enum` | `type X int` with constants |
+| a frozen dataclass (`fast.Point`) | a `pub struct` with named `pub` fields (by value, `&Point`, in lists and options) | `struct` / `typedef struct` of numbers, `bool`, enums, other structs, unions and fixed-size arrays (by value, `const Point *`, a returned `Point *` as `Point \| None`) | structs with exported fields |
+| `dict[K, V]` / `set[T]` | `HashMap`, `BTreeMap` / `HashSet`, `BTreeSet` | | `map[K]V` / `map[T]struct{}` |
+| a class (`fast.Counter`) | a `pub struct` with a private field and an `impl` with `pub fn`s; or a `*mut T` with an `extern "C"` free function | a type with `x_new(...)` and `x_free(T *)`, and `x_*` functions taking `T *` / `const T *` first | types with methods |
+| raises `antweft.NativeError` | `Result<T, E>` (the error's `Display` text becomes the message) | `int` return marked `/* antweft: status */` (nonzero raises) | `(T, error)` / `error` |
+| a callable | `impl Fn(..)`, `&dyn Fn(..)`, `F: Fn(..)`, `extern "C" fn(..)` | a function pointer, with or without `void *ctx` | `func(..)` |
+
+**Keyword arguments work:** `fast.add(a=1, b=2)`, and `help(fast.add)` shows the signature.
+
+### Data in more detail
+
+- **A C length** is recognised when the parameter after the pointer is an integer whose name reads like a length
+  (`len`, `size`, `count`, `n`, ...).
+- **Lists are copied** for the call, so tuples, `range` and other sequences work too.
+- **Big numeric data isn't copied.** A list of numbers also accepts a buffer (`array.array`, `memoryview`, a NumPy
+  array) holding exactly that type in one contiguous dimension (`float64` for `f64`/`double`), and native code reads
+  its memory directly.
+  - Any other buffer (say `float32` for `f64`, or a non-contiguous slice) raises `TypeError` naming both types; it is
+    never reinterpreted.
+  - A writable buffer of 16 KiB or more is copied first, so the GIL can be released safely.
+- **Enums** become `enum.IntEnum` classes in the module (`from fast import Color`).
+  - Arguments take a member, or a plain `int` equal to one of its values.
+  - Results are the class's own members, and a value outside the enum raises `ValueError`.
+- **Structs** become frozen dataclasses (`from fast import Point`): `Point(3.0, 4.0)`, `==`, `repr`, `hash`,
+  `dataclasses.replace`, pattern matching, `copy` and `pickle` all work.
+  - Errors name the exact field, e.g. `area() argument 'shape.points[2].x' must be float, not str`.
+  - **Fixed-size array fields** (`PriceLevel bids[8]`, `uint8_t tag[4]`) are lists of exactly that many items;
+    another length raises `TypeError`.
+  - **Unions** (`union { ... } payload`) are classes whose members are all `T | None`. From C, every member is read
+    from the same bytes, and the union goes back to C byte for byte. From Python, set exactly one member. A struct or
+    union defined inside a field is named after its place (`OrderPayload_limit`).
+- **Dicts and sets** cross as copies.
+
+### C outputs
+
+- **A `char *` return** is copied into a `str`, and `NULL` becomes `None`. Mark it `/* antweft: owned */` and
+  Antweft frees it after copying. A returned array is copied, and freed with `free()` when marked owned.
+- **Byte buffers with their destructor:** `uint8_t *f(..., size_t *out_len)` returns `bytes`. When the file has a
+  function that takes that pointer type and is named like a destructor (`*free*`, `*release*`, `*destroy*`), Antweft
+  calls it after copying, and hides it from Python.
+- **Out-parameters** are named as outputs (`out`, `out_...`, `..._out`, `result`) or marked `/* antweft: out */`.
+  Python doesn't pass them, and gets them back after the function's own result:
+  - a struct: `PacketMeta *out_meta` → `rc, meta = f(...)`;
+  - a text buffer: `char *out_buf, size_t out_cap` → `(rc, text)`, with a 4,096-byte buffer;
+  - number arrays: `int32_t *out_ids, float *out_scores, size_t out_cap` → `(n, ids, scores)`, with 4,096 items
+    each. The function's integer result says how many items it wrote, and a negative result gives empty lists.
+
+### Objects
+
+A type with methods stays on the native side, and Python holds it as a class.
+- **Rust:** `pub fn new(...) -> Self` is the constructor, `Counter(5)`. `&self` methods read the object and
+  `&mut self` methods change it; other `pub fn`s are static methods.
+  - A function returning `*mut T`, with an `extern "C"` function named like a destructor, gives an object that
+    destructor frees.
+- **Go:** `New<Type>` is the constructor; pointer-receiver methods change it, value-receiver methods read it.
+- **C:** `buffer_new` / `buffer_free` make and free it; `buffer_push(Buffer *b, ...)` becomes `b.push(...)`.
+- **Safety:** an object is freed exactly once, by `del`, `obj.close()` or a `with` block, and a call after that
+  raises `ValueError`. Two threads can't change one object at once. Passing the same object twice where one is
+  changed raises `ValueError` instead of deadlocking.
+
+### Callbacks
+
+A function can take a Python callable, `fast.apply(xs, lambda x: x * 2)`, and call it, also from threads it starts.
+- **For the call only:** Rust `impl Fn`, C function pointers with `void *ctx` (Python passes only the function) and
+  Go `func` parameters.
+- **Plain C callbacks** (no context, e.g. `typedef void (*hook)(int)`, or Rust's `extern "C" fn`) take a callable or
+  `None`. Up to 64 calls can use one at once.
+  - **Kept callbacks:** when C stores the callback in a global (`g_hook = h;`), Antweft keeps it alive until it's
+    replaced or cleared with `None`.
+  - **Calls return values:** callbacks returning `int32_t` (or any number) work.
+- **Exceptions come back unchanged.** If the callback raises, you get its own exception when the native function
+  returns. Rust stops right there. C and Go can't stop mid-function: the callback returns zero to them, Python isn't
+  called again, and their result is discarded.
+- **Threads:** a call taking a callback always lets other Python threads run.
+
+### The GIL
+
+- **Released when it pays:** other Python threads keep running while a call works on text, bytes or lists of 16 KiB or
+  more. Calls on numbers alone keep the GIL, because releasing it would cost more than the call.
+- **Your choice:** put `// antweft: release-gil` or `// antweft: keep-gil` above a function (`/* ... */` in C).
+  `antweft check` shows which applies.
+- **Free-threaded Python** (3.14t) works with the GIL off.
+
+### Markers you can write
+
+| Marker | Where | Effect |
+| --- | --- | --- |
+| `// antweft: skip` | above a function | hides it from Python |
+| `// antweft: release-gil` / `keep-gil` | above a function | chooses the GIL policy |
+| `// antweft: edition = "2021"` | first line of a `.rs` file | builds it as that Rust edition (Antweft suggests it when it sees errors only Rust 2024 raises) |
+| `// antweft: std = c++17` | first lines of a `.cpp` file | builds it as that C++ standard |
+| `//! ```cargo` block | opening doc comment of a `.rs` file | its `[dependencies]` |
+| `// antweft: require <module> <version>` | above `package` in a `.go` file | a Go module dependency |
+| `/* antweft: owned */`, `/* antweft: status */`, `/* antweft: out */` | above a C declaration | see [C outputs](#c-outputs) and the types table |
+
+### Folders and dependencies
+
+- **A Rust file's dependencies** go in a `cargo` block in its opening doc comment. Only `[dependencies]` is allowed,
+  and a `path` is relative to the file's folder:
+
+  ```rust
+  //! ```cargo
+  //! [dependencies]
+  //! serde = { version = "1", features = ["derive"] }
+  //! serde_json = "1"
+  //! ```
+  ```
+
+- **A Go file's dependencies** go on lines above `package`:
+
+  ```go
+  // antweft: require github.com/google/uuid v1.6.0
+  package ids
+  ```
+
+- **Downloads:** the first build fetches them (crates.io, the Go module proxy). Later builds reuse them offline, and a
+  project with no dependencies never goes online. A Go import with no `require` line still builds with the newest
+  version, and Antweft prints the line that pins it.
+- **A folder with its own `Cargo.toml`** and a library is one module, `import <folder name>`, built from that
+  manifest: its dependencies, edition and `mod` files. A binary crate, a workspace or a `cdylib`-only library gets a
+  note saying why it isn't a module.
+- **A folder with its own `go.mod`** is one module too: its root package (every non-test `.go` file there), built from
+  that `go.mod` with its dependencies.
+- **Leaving a folder out:** put an empty `.antweft-skip` file in it (vendored or generated code).
+
+### Code that calls across languages: the shared native core
+
+Rust, Go and C files can call the project's C and C++ files, Go can call Rust, and C files can call each other, all
+through the C ABI. Antweft sees this and links everything to **one copy** of each library, with no build files or
+environment variables:
+
+- **Rust** declares C functions in an `extern "C"` block. **Go** includes the C file's header and calls `C.name(...)`.
+  **C** just calls the other file's function.
+- **The libraries:** each C or C++ file involved is built as a shared library, `lib<name>` (a leading `lib` in the
+  file name is dropped), and its own Python module uses that same library. So a global counter in C is one counter
+  for Python, Rust and Go.
+- **Rust as a library:** a Rust file with `#[no_mangle] pub extern "C"` functions is also built as a library, which
+  Go, C or `ctypes` can call.
+- **Finding each other:** libraries find each other through their own folder (rpaths), so nothing needs
+  `LD_LIBRARY_PATH`. From `ctypes`: `ctypes.CDLL(antweft.library("core_ring"))`.
+- **Cycles:** two C files calling each other in a cycle are refused; move what they share into a third file.
+
+## 6. Errors
+
+- **Compiler errors** are shown exactly as rustc, the C/C++ compiler or Go wrote them, pointing at your file and line.
+- **A Rust panic** raises `antweft.RustPanic`, e.g. `RustPanic: index out of bounds (fast.rs:12)`, and the module keeps
+  working. **A Go panic** raises `antweft.GoPanic`.
+- **A crash in C code** (a segfault) can't be caught, but Antweft names the function before Python's crash report:
+  `antweft: the crash happened in native code, inside mathx.crash (mathx.c:2)`.
+- **Anything Antweft can't carry** is skipped with a reason: `antweft check` shows it, and using it from Python
+  raises an `AttributeError` that says why.
+- **If something fails inside Antweft's generated code**, that's Antweft's bug, not yours: it says so and asks you to
+  run `antweft bug-report`.
+
+## 7. First run, by platform
+
+| Platform | First build | What happens |
+| --- | --- | --- |
+| macOS | about 1–3 s | Uses Apple's clang (zig if Apple's command line tools aren't installed) |
+| Linux | about 1–3 s | Uses zig if it's installed, otherwise your system C compiler |
+| Linux without a C compiler | about 10–20 s | Asks to download zig, then builds |
+| Windows with Visual Studio or Build Tools | about 10 s, plus a zig download the first time | Uses Microsoft's linker and libraries through zig |
+| Windows without Visual Studio | **1–4 minutes, once per PC** | Asks to download zig, which then builds its Windows C runtime once. Needs `rustup target add x86_64-pc-windows-gnullvm` for `.rs` files; Antweft tells you if it's missing. Run `antweft doctor --yes` beforehand to get this out of the way. |
+
+Go adds a few seconds the first time (its runtime is built once per project).
+
+## 8. Where things go
+
+- **`.antweft/`** in your project folder holds everything Antweft generates and builds. It has its own `.gitignore`,
+  and `antweft clean` deletes it.
+- **`typings/<module>.pyi`** holds a type stub for each module, so your editor and type checker see the real
+  signatures, records and enums. Antweft never replaces a stub it didn't write.
+  - **VS Code (Pylance) and pyright** read `typings/` with no setup. To hide their one warning per import
+    (`could not be resolved from source`), add `reportMissingModuleSource = false` under `[tool.pyright]` in
+    `pyproject.toml`.
+  - **mypy** needs `MYPYPATH=typings` (or `mypy_path = "typings"` in its config).
+- **`antweft.lock`** sits next to your code when your files name dependencies. Commit it.
+- **Downloads** (zig, wasmtime) go to your user cache folder: `~/Library/Caches/antweft` (macOS), `~/.cache/antweft`
+  (Linux), `%LOCALAPPDATA%\antweft` (Windows).
+
+### Sharing your project
+
+`antweft package` builds your modules for other machines and writes a wheel:
+
+```sh
+antweft package
+pip install --find-links dist dist/demo_app-1.2.0-cp313-cp313-macosx_11_0_arm64.whl   # on any machine like it
+python -m main
+```
+
+- **Inside:** every built module and shared library, the `.pyi` stubs, and your folder's `.py` files.
+- **Beside it:**
+  - Antweft's small runtime is a second wheel, `antweft_runtime-<version>-py3-none-any.whl`, which the first depends
+    on (`--find-links dist` lets pip find it). Several Antweft-made wheels share it and install side by side.
+  - `<wheel>.cdx.json` is the wheel's CycloneDX bill of materials, with its SHA-256.
+- **Name and version** come from `pyproject.toml` (`[project]` `name` and `version`). Without them the wheel is named
+  after the folder, version `0.0.0`.
+- **For other machines:** C is compiled for the architecture's baseline CPU, not yours. On macOS the modules support
+  the same oldest macOS as your Python.
+- **One wheel per Python version and platform.** On Linux the tag is `linux_<arch>`: right for your own machines,
+  but PyPI needs `manylinux` wheels, which Antweft doesn't make yet.
+
+### Leaving Antweft: `antweft eject`
+
+`antweft eject` writes `ejected/`, a standard Python package that builds the same modules without Antweft. It
+contains:
+- a `pyproject.toml` and a `setup.py` that run cargo and go, then compile each extension with setuptools;
+- the generated Cargo workspace (with its `Cargo.lock`) and Go module;
+- a copy of your project in `src/`.
+
+`pip install ./ejected` builds and installs it, and the program prints the same as under `antweft run`.
+- **Its own folder:** `ejected/` has a `.antweft-skip` file, so Antweft doesn't scan it.
+- **Not yet supported:** projects whose files call each other through the shared native core, Wasm builds, and Bazel
+  or CMake output.
+
+### Running as Wasm
+
+`antweft run --wasm main.py` builds every `.rs` file as a Wasm component instead, and gives Python a module with the
+same name, functions, records and enums, so the same `main.py` runs either way.
+
+- **Needs:** Rust's `wasm32-wasip2` target (`rustup target add wasm32-wasip2`), and the `wasmtime` Python package,
+  which Antweft downloads into its cache after asking (hash-checked).
+- **Panics:** a panic raises `antweft.RustPanic`, and the component starts again fresh, losing its state (unlike
+  native code).
+- **Not yet:** C, C++ and Go files, classes, callbacks, dicts and sets, and crate folders.
+- **Speed:** a call into Wasm costs about 15 µs, against tens of nanoseconds natively, so batch the work.
+
+## 9. Using Antweft in CI and production
+
+### Lockfile and SBOM
+
+- **`antweft.lock`**: when your files name dependencies (a `cargo` block, an `antweft: require` line, a crate or
+  module folder), Antweft writes `antweft.lock` next to them. It records the exact crate and Go module versions
+  resolved, and the Rust, Go, Python and C compiler versions. **Commit it:** a fresh checkout, or a build after
+  `antweft clean`, uses those versions.
+- **`--locked`** (or `ANTWEFT_LOCKED=1`) in CI: the build uses exactly what the lock records, fails if a toolchain
+  differs, and never rewrites the lock.
+- **`antweft sbom`** writes `sbom.cdx.json`, a CycloneDX 1.5 software bill of materials, valid against the official
+  schema. It lists your source files and the built modules with SHA-256 hashes, every crate and Go module (with
+  package URLs, checksums, and licences where cargo knows them), and the toolchains. `antweft package` writes one
+  next to every wheel.
+
+### Finding memory errors: `--sanitize`
+
+`antweft run --sanitize address main.py` (or `undefined`, or `address,undefined`) builds your C and C++ files, and the
+generated C code around every Rust, C, C++ and Go module, with AddressSanitizer and/or UndefinedBehaviorSanitizer. It
+uses the system compiler (clang or gcc), then runs Python with the sanitizer's runtime. Out-of-bounds access, use after
+free, double free, signed overflow and other undefined behaviour stop the program with the file and line.
+
+- **Linux and macOS only.**
+- **Not instrumented:** Rust code itself (that needs nightly Rust), and cgo's C.
+- **macOS:** use a Python without the hardened runtime (uv's or Homebrew's; python.org's has it) and point
+  `ANTWEFT_PYTHON` at it. Antweft tells you if yours has it.
+
+### A CI job, in short
+
+```sh
+antweft run --locked main.py                       # exact dependency and toolchain versions, or fail
+antweft run --locked --sanitize address,undefined tests.py   # your test program under the sanitizers (Linux)
+antweft package --locked                           # wheel + <wheel>.cdx.json
+```
+
+## 10. Settings
+
+All optional, as environment variables:
+
+| Variable | Meaning |
+| --- | --- |
+| `ANTWEFT_PYTHON` | The Python to run your program with. Default: the active virtual environment, then `./.venv`, then `python3` (`python` on Windows). |
+| `ANTWEFT_CC` | `zig` or `system`: which C compiler to use on macOS and Linux. Default: Apple's clang on macOS, zig (if installed) on Linux. |
+| `CC`, `CXX` | The system C and C++ compilers, when `system` is used. |
+| `ANTWEFT_ZIG` | Path to a zig to use. |
+| `ANTWEFT_GO` | Path to a `go` to use. |
+| `ANTWEFT_WINDOWS_TOOLCHAIN` | `msvc` or `gnullvm`. Default: `msvc` if Visual Studio or Build Tools are found. |
+| `ANTWEFT_LOCKED` | `1`: the same as `--locked`. |
+| `ANTWEFT_CACHE_DIR` | Where Antweft keeps downloads. |
+| `RUSTFLAGS`, `CGO_CFLAGS`, `CGO_LDFLAGS`, `ASAN_OPTIONS`, `UBSAN_OPTIONS` | Passed on, added to Antweft's own. |
+
+## 11. Known limits
+
+- **File names:** a file whose name isn't a valid Python module name, is a Python keyword, or matches a standard
+  library module (`json.rs`, `math.c`) is skipped with a note and a suggested new name. So is a file hidden by a
+  `.py` file of the same name.
+- **C++:** only `extern "C"` functions are bound; classes need `extern "C"` wrappers for now. A C++ file needs a
+  header.
+- **Go module folders:** a type's methods must be in the same file as the type.
+- **Rust statics:** a Rust file that is both a Python module and a C-ABI library has two copies of its own statics
+  (C's globals are shared; Rust's aren't, yet).
+- **Crate folders:** their own `[profile]` and `[patch]` sections don't apply, and they can't be in the shared
+  native core or built for Wasm yet.
+- **Dependencies:** the exact versions live in `antweft.lock`. Without a lock, `antweft clean` forgets which versions
+  were picked (versions you wrote down are kept).
+- **Free-threaded Python** (3.14t): writable buffers (`bytearray`, a writable NumPy array) are copied for each call
+  instead of shared, so other threads can't change them mid-call.
+- **Packages:** wheels only, no single-file executable, and no `manylinux` wheels yet.
+- **Windows:** `--sanitize` isn't available. Callbacks cost more there (within 2.5x of PyO3, against 2x elsewhere).
+- **Memory on Linux with many threads:** glibc gives each thread its own memory pool and keeps memory freed there,
+  so a program whose native code keeps starting threads can grow without leaking. If yours does, start it with
+  `MALLOC_ARENA_MAX=2`; it's a standard glibc setting and costs little.
+
+## Documents
+
+| Document | What's in it |
+| --- | --- |
+| [`CHANGELOG.md`](CHANGELOG.md) | What changed, release by release |
+| [`SECURITY.md`](SECURITY.md) | How to report a problem, what Antweft does that matters for security, and how its own generated code is checked (fuzzing, sanitizers, leak checks, dependency audit) |
+| [`tests/gate/cross-language-1` … `-5`](tests/gate) | Cross-language programs (C, C++, Rust, Go, Python together) kept as regression tests |
+| [`tests/fixtures/README.md`](tests/fixtures/README.md) | The example projects every build is tested against |
+| [`LICENSE.md`](LICENSE.md), [`COMMERCIAL-LICENSE.md`](COMMERCIAL-LICENSE.md) | The licence (free for personal and noncommercial use) and how to get a commercial licence |
+
+## For contributors
+
+| Path | What it is |
+| --- | --- |
+| `crates/antweft-core` | The type core: one language-neutral description of every function; project discovery |
+| `crates/antweft-scan-rust`, `-scan-c`, `-scan-go` | Read each language's source into the type core |
+| `crates/antweft-gen` | Writes the glue: Rust shims, Go wrappers, the CPython extensions (`pyext/`), stubs, Wasm |
+| `crates/antweft-build` | Runs the toolchains: building, linking, the shared native core, the lock, sanitizers |
+| `crates/antweft-cli` | The `antweft` command; its tests are in `tests/` (`cli`, `languages`, `enterprise`) |
+| `python/antweft/` | The small Python runtime package (`RustPanic`, `NativeError`, `antweft.library`) |
+| `tests/fixtures/` | End-to-end example projects, one per language and feature |
+| `tests/gate/` | Gates: the 2-minute first call, memory, stress, stubs, fuzzing and leak checks, Wasm, the cross-language scenarios |
+| `tests/bench/` | Speed checks against PyO3 and cffi |
+
+```sh
+cargo test --workspace                                       # about 165 tests; Rust is pinned in rust-toolchain.toml
+python tests/gate/two_minutes.py target/wheels/<the .whl>     # a first call in under 2 minutes
+tests/gate/fuzz/run_all.sh target/debug/antweft              # every fixture fuzzed under ASan (Linux)
+antweft run tests/bench/speed/bench.py                       # speed against PyO3 (needs `pip install tests/bench/pyo3ext`)
+```
+
+The tests that need the network (crates.io, the Go proxy) skip themselves, saying so, when it isn't there.
+
+## License
+
+© 2026 RCT. Antweft is licensed under the [PolyForm Noncommercial License 1.0.0](LICENSE.md).
+
+- **Free** for personal use (study, hobby projects, research, experiments) and for the noncommercial organisations the
+  licence names: charities, schools and universities, public research, and government.
+- **Commercial use needs a separate licence from RCT**: use at or for a company, in paid work, or in a product or
+  service. See [COMMERCIAL-LICENSE.md](COMMERCIAL-LICENSE.md) for how to get one.
+
+Versions published before 2 December 2026 were under MIT OR Apache-2.0, and keep those terms.
