@@ -57,8 +57,15 @@ impl CCompiler {
                 let mut c = command.clone();
                 c.push("c++".into());
                 if let Some(t) = target {
+                    // zig's libc++ clashes with MSVC's own headers (`type_info`), so C++ builds
+                    // for MinGW, as cgo does. A C++ file is always its own DLL behind a C
+                    // interface, so its C++ runtime stays inside it.
+                    let t = match t.strip_suffix("-windows-msvc") {
+                        Some(arch) => format!("{arch}-windows-gnu"),
+                        None => t.clone(),
+                    };
                     c.push("-target".into());
-                    c.push(t.clone());
+                    c.push(t);
                 }
                 c.extend(flags.iter().cloned());
                 c
