@@ -49,7 +49,7 @@ pub fn copy_fixture(dir: &Path, tag: &str) -> PathBuf {
     dest
 }
 
-/// Builds and runs share the machine; the memory gate needs it alone with 60
+/// Builds and runs share the machine; the memory gate needs it alone (with 60
 /// builds alongside, RSS drifted past its limit with no leak, on Linux and macOS). Every run
 /// holds this shared; `lists_dont_leak` holds it exclusively.
 pub static MACHINE: std::sync::RwLock<()> = std::sync::RwLock::new(());

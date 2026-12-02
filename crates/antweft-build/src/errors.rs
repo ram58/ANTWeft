@@ -143,8 +143,8 @@ pub(crate) fn cargo_failure(
             .find(|m| crate::user_crate_name(m).as_deref() == Some(crate_name.as_str()))
             .map(|m| display(&m.path))
             .unwrap_or_else(|| crate_name.clone());
-        // Errors only Rust 2024 raises: the file was written for an older edition
-        // gap 2). Say how to keep it as it is.
+        // Errors only Rust 2024 raises: the file was written for an older edition.
+        // Say how to keep it as it is.
         const EDITION_2024: &[&str] = &[
             "extern blocks must be unsafe",
             "unsafe attribute used without unsafe",

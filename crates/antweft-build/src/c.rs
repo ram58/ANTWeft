@@ -12,7 +12,7 @@ use antweft_gen::Names;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// The width of C `long` on this platform 32-bit on Windows).
+/// The width of C `long` on this platform (32-bit on Windows).
 pub fn long_bits() -> u8 {
     if cfg!(windows) { 32 } else { 64 }
 }
@@ -376,7 +376,8 @@ fn shared_library(
     cmd.push(obj.to_string_lossy().into_owned());
     cmd.extend(["-o".into(), fresh.to_string_lossy().into_owned()]);
     cmd.extend(crate::core::id_flags(name));
-    if tc.rust_target.ends_with("msvc") {
+    // The C compiler's own target: `rust_target` is empty in a project with only C files.
+    if tc.windows == Some(crate::toolchain::Windows::Msvc) {
         // lld-link exports nothing that isn't `__declspec(dllexport)` (MinGW exports everything):
         // list every function the file defines, so Rust, Go and Python all find them.
         let def = build_dir.join(format!("{name}.def"));

@@ -1314,8 +1314,8 @@ fn map(
                 continue;
             }
         }
-        // `PacketMeta *out_meta` at the end: an out-parameter Python gets back
-        // gap 9). Only trailing ones, so Python's arguments keep their positions, and only when
+        // `PacketMeta *out_meta` at the end: an out-parameter Python gets back.
+        // Only trailing ones, so Python's arguments keep their positions, and only when
         // the name says so (or `antweft: out` is on the declaration): a plain `struct px *p` may
         // be read as well as written, and handing it zeroes would silently give wrong answers.
         if p.ty.pointers == 1
@@ -1890,8 +1890,7 @@ fn out_named(name: &str) -> bool {
 /// A function that returns a byte buffer (`uint8_t *f(..., size_t *out_len)`) is freed with the
 /// library's own destructor when the file has exactly one: `void x(uint8_t *ptr)`, named like one
 /// (`free`, `release`, `destroy`, `dispose`). Antweft calls it after copying the bytes, so the
-/// library's own allocator frees them, and Python never holds the raw pointer
-/// gap 10).
+/// library's own allocator frees them, and Python never holds the raw pointer.
 fn pair_buffer_destructors(m: &mut Module, defs: &BTreeMap<String, CSig>) {
     let destructor_named = |n: &str| {
         ["free", "release", "destroy", "dispose"]

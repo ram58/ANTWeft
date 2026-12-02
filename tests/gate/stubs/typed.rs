@@ -93,7 +93,7 @@ pub fn tags_of(t: std::collections::HashSet<String>) -> usize {
     t.len()
 }
 
-/// Calls `f` on each item callbacks).
+/// Calls `f` on each item (callbacks).
 pub fn mapped(xs: Vec<i64>, f: impl Fn(i64) -> String) -> Vec<String> {
     xs.into_iter().map(f).collect()
 }

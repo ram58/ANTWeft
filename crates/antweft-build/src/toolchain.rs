@@ -99,7 +99,7 @@ impl CCompiler {
     }
 }
 
-/// The Windows toolchain Antweft picked).
+/// The Windows toolchain Antweft picked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Windows {
     /// Visual Studio or Build Tools were found.

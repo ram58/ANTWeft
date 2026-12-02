@@ -282,7 +282,7 @@ pub enum Definition<'a> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Gil {
-    /// Numbers-only calls are faster than the cost of releasing 0.70x PyO3).
+    /// Numbers-only calls are faster than the cost of releasing (0.70x PyO3 when released).
     Keep,
     /// Release when the sized arguments (strings, bytes, lists) add up to at least `bytes`.
     ReleaseAtSize { bytes: usize },
@@ -478,8 +478,7 @@ pub struct Function {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub result_len: Option<Length>,
     /// Go only: an `//export` function whose signature uses cgo types. It's a C function in the
-    /// Go library, so Python calls it through its C signature, as for C files
-    /// gap 7).
+    /// Go library, so Python calls it through its C signature, as for C files.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub c_export: bool,
     /// The function's doc comment, as plain text: its Python docstring after the signature.

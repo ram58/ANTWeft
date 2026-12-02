@@ -209,7 +209,7 @@ pub fn go_wrappers(modules: &[&Module]) -> String {
     s.push_str(&PRELUDE.replace("/*TYPEDEFS*/", &preamble));
     for m in modules {
         // A module none of whose functions Python can call is still linked in, for its own
-        // `//export`s and `init`s a cgo file whose functions take C types).
+        // `//export`s and `init`s (a cgo file whose functions take C types).
         let used = bodies.iter().any(|b| b.contains(&format!("{}.", alias(&m.name))));
         let name = if used { alias(&m.name) } else { "_".to_string() };
         let _ = writeln!(s, "\t{name} {}", quoted(&import_of(m)));
