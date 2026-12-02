@@ -4,6 +4,7 @@
 //! (the WebAssembly interface language), so the same description can later produce Wasm
 //! components. See "The type core".
 
+pub mod config;
 pub mod project;
 
 use serde::Serialize;

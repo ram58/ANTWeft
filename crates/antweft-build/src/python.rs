@@ -114,9 +114,7 @@ impl Python {
 /// project folder, then `python3`/`python` on `PATH` (`python`/`py -3` on Windows).
 fn candidates(root: &Path) -> Vec<Vec<String>> {
     let mut out = Vec::new();
-    if let Ok(p) = std::env::var("ANTWEFT_PYTHON")
-        && !p.is_empty()
-    {
+    if let Some(p) = antweft_core::config::setting("ANTWEFT_PYTHON") {
         return vec![vec![p]];
     }
     let venv_python = |venv: &Path| {

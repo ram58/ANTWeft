@@ -25,7 +25,7 @@ pub const MIN_GO: (u32, u32) = (1, 22);
 
 /// The `go` command to use: `ANTWEFT_GO` if set, else `go` on PATH. Checks its version.
 pub fn find_go() -> Result<(PathBuf, String), BuildError> {
-    let go = std::env::var_os("ANTWEFT_GO").map_or_else(|| PathBuf::from("go"), PathBuf::from);
+    let go = antweft_core::config::setting("ANTWEFT_GO").map_or_else(|| PathBuf::from("go"), PathBuf::from);
     let out = Command::new(&go).arg("version").output();
     let text = match out {
         Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).trim().to_string(),

@@ -382,6 +382,7 @@ pub fn discover(root: &Path) -> std::io::Result<Discovery> {
     let mut found = Vec::new();
     let mut notes = Vec::new();
     walk(root, root, &mut found, &mut notes)?;
+    found.retain(|f| !crate::config::current().excludes(&f.path)); // `exclude` in antweft.toml
     found.sort_by(|a: &SourceFile, b: &SourceFile| a.path.cmp(&b.path));
 
     // Two files that would both be `import x` can't both be imported: report and drop both.
@@ -439,7 +440,7 @@ pub const SKIP_MARKER: &str = ".antweft-skip";
 
 fn walk(root: &Path, dir: &Path, files: &mut Vec<SourceFile>, notes: &mut Vec<Note>) -> std::io::Result<()> {
     let rel_dir = dir.strip_prefix(root).unwrap_or(dir).to_path_buf();
-    if dir != root && dir.join(SKIP_MARKER).exists() {
+    if dir != root && (dir.join(SKIP_MARKER).exists() || crate::config::current().excludes(&rel_dir)) {
         return Ok(());
     }
     if dir != root && dir.join("Cargo.toml").is_file() {

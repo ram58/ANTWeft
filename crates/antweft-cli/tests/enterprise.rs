@@ -719,3 +719,136 @@ fn the_undefined_behaviour_sanitizer_catches_signed_overflow() {
     );
     assert!(!text.contains("not reached"), "{text}");
 }
+
+// --- antweft.toml -----------------------------------------------------------------
+
+const SETTINGS_RS: &str = "pub fn add(a: i64, b: i64) -> i64 { a + b }\n\
+                           pub fn debug_dump(x: i64) -> i64 { x }\n\
+                           pub fn total(xs: Vec<f64>) -> f64 { xs.iter().sum() }\n";
+
+/// Every per-project setting wins over its default, and an environment variable wins over the
+/// file.
+#[test]
+fn antweft_toml_overrides_the_defaults() {
+    let dir = temp_project(
+        "settings",
+        &[
+            (
+                "main.py",
+                "import fast\nprint(fast.add(2, 3), hasattr(fast, 'debug_dump'))\n",
+            ),
+            ("fast.rs", SETTINGS_RS),
+            ("vendor/odd.c", "this isn't C at all\n"),
+            (
+                "antweft.toml",
+                "exclude = [\"vendor/\"]\n\n[functions]\n\"fast.add\" = { gil = \"release\" }\n\
+                 \"fast.debug_dump\" = { skip = true }\n\"fast.total\" = { gil = \"keep\" }\n",
+            ),
+        ],
+    );
+    // exclude: vendor/odd.c isn't scanned; skip and gil show in `check`.
+    let out = antweft(&["check", dir.to_str().unwrap()]);
+    let text = stdout(&out);
+    assert!(out.status.success(), "{text}{}", stderr(&out));
+    assert!(!text.contains("odd.c"), "{text}");
+    assert!(
+        text.contains("debug_dump") && text.contains("skipped in antweft.toml"),
+        "{text}"
+    );
+    let out = antweft(&["check", "--json", dir.to_str().unwrap()]);
+    let v: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    let gil = |name: &str| {
+        v["modules"][0]["functions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["name"] == name)
+            .map(|f| f["gil"].clone())
+            .unwrap()
+    };
+    assert_eq!(gil("add"), "release");
+    assert_eq!(gil("total"), "keep");
+    let (code, text) = run_in(&dir, &["run", "main.py"], &[]);
+    assert_eq!(code, Some(0), "{text}");
+    assert!(text.contains("5 False"), "{text}");
+
+    // python: the file's choice is used (here a Python that doesn't exist)...
+    std::fs::write(
+        dir.join("antweft.toml"),
+        "python = \"no-such-dir/python3\"\nexclude = [\"vendor/\"]\n",
+    )
+    .unwrap();
+    let (code, text) = run_in(&dir, &["run", "main.py"], &[("ANTWEFT_PYTHON", "")]);
+    assert_eq!(code, Some(1), "{text}");
+    assert!(text.contains("no-such-dir"), "{text}");
+    // ...unless ANTWEFT_PYTHON says otherwise.
+    let py = python_path();
+    let (code, text) = run_in(
+        &dir,
+        &["run", "main.py"],
+        &[("ANTWEFT_PYTHON", py.to_str().unwrap())],
+    );
+    assert_eq!(code, Some(0), "{text}");
+}
+
+/// `cpp-std` sets the standard for every C++ file; a file's own `// antweft: std` still wins.
+#[test]
+fn antweft_toml_sets_the_cpp_standard() {
+    let dir = temp_project(
+        "settings-cpp",
+        &[
+            (
+                "main.py",
+                "import ver, ver2\nprint(ver.cxx_version(), ver2.cxx_version2())\n",
+            ),
+            (
+                "ver.hpp",
+                "#ifdef __cplusplus\nextern \"C\" {\n#endif\nlong cxx_version(void);\n#ifdef __cplusplus\n}\n#endif\n",
+            ),
+            (
+                "ver.cpp",
+                "#include \"ver.hpp\"\nlong cxx_version(void) { return __cplusplus; }\n",
+            ),
+            (
+                "ver2.hpp",
+                "#ifdef __cplusplus\nextern \"C\" {\n#endif\nlong cxx_version2(void);\n#ifdef __cplusplus\n}\n#endif\n",
+            ),
+            (
+                "ver2.cpp",
+                "// antweft: std = c++20\n#include \"ver2.hpp\"\nlong cxx_version2(void) { return __cplusplus; }\n",
+            ),
+            ("antweft.toml", "cpp-std = \"c++17\"\n"),
+        ],
+    );
+    let (code, text) = run_in(&dir, &["run", "main.py"], &[]);
+    assert_eq!(code, Some(0), "{text}");
+    assert!(text.contains("201703 202002"), "{text}");
+}
+
+/// A mistake in antweft.toml stops everything, naming the file and line.
+#[test]
+fn antweft_toml_mistakes_name_their_line() {
+    let dir = temp_project(
+        "settings-bad",
+        &[
+            ("main.py", "import fast\n"),
+            ("fast.rs", SETTINGS_RS),
+            (
+                "antweft.toml",
+                "# settings\ncc = \"zig\"\nwindows_toolchain = \"msvc\"\n",
+            ),
+        ],
+    );
+    let (code, text) = run_in(&dir, &["run", "main.py"], &[]);
+    assert_eq!(code, Some(1), "{text}");
+    assert!(text.contains("antweft.toml:3"), "{text}");
+    assert!(text.contains("windows_toolchain"), "{text}");
+    std::fs::write(
+        dir.join("antweft.toml"),
+        "[functions]\n\"fast.ad\" = { skip = true }\n",
+    )
+    .unwrap();
+    let (code, text) = run_in(&dir, &["check"], &[]);
+    assert_eq!(code, Some(1), "{text}");
+    assert!(text.contains("`fast.ad`, but there's no such function"), "{text}");
+}

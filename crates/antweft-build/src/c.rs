@@ -81,7 +81,8 @@ pub fn cpp_header(root: &Path, path: &Path) -> Option<PathBuf> {
         .find(|h| root.join(h).is_file())
 }
 
-/// The C++ standard a C++ file chose (`// antweft: std = c++17`), else C++20.
+/// The C++ standard a C++ file chose (`// antweft: std = c++17`), else `cpp-std` in
+/// antweft.toml, else C++20.
 fn cpp_std(source: &str) -> String {
     source
         .lines()
@@ -98,12 +99,13 @@ fn cpp_std(source: &str) -> String {
             Some(v.trim_matches('"').to_string())
         })
         .filter(|v| v.starts_with("c++") || v.starts_with("gnu++"))
+        .or_else(|| antweft_core::config::current().cpp_std.clone())
         .unwrap_or_else(|| "c++20".into())
 }
 
 /// C stand-ins for the C++ names of the C headers (`<cstdint>` → `<stdint.h>`), so a C++ header
-/// that includes them outside `#ifdef __cplusplus` still reads as C: for scanning, for cgo
-/// . Never on a C++ compile, where the real ones are wanted.
+/// that includes them outside `#ifdef __cplusplus` still reads as C: for scanning, for cgo.
+/// Never on a C++ compile, where the real ones are wanted.
 pub fn c_shims(root: &Path) -> Result<PathBuf, BuildError> {
     const SHIMS: &[(&str, &str)] = &[
         ("cstdint", "stdint.h"),

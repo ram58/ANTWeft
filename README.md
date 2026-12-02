@@ -429,7 +429,26 @@ antweft package --locked                           # wheel + <wheel>.cdx.json
 
 ## 10. Settings
 
-All optional, as environment variables:
+All optional. Put project settings in `antweft.toml`, next to your program:
+
+```toml
+python = ".venv/bin/python"     # the Python to run with
+cc = "system"                   # "zig" or "system" (macOS and Linux)
+zig = "/opt/zig/zig"            # a zig to use
+go = "/usr/local/go/bin/go"     # a go to use
+windows-toolchain = "gnullvm"   # "msvc" or "gnullvm"
+cpp-std = "c++17"               # the C++ standard for every C++ file (default c++20)
+exclude = ["vendor/", "tools/gen.rs"]   # files and folders to leave out
+
+[functions]
+"mathx.checksum" = { gil = "release" }  # or "keep": overrides the GIL policy
+"fast.debug_dump" = { skip = true }     # not exposed to Python
+```
+
+A path with a folder in it is relative to the project. A mistake, such as an unknown key or a function that doesn't
+exist, stops the run and names the line. A file's own `// antweft: std = c++17` still wins over `cpp-std`.
+
+The same settings as environment variables win over the file:
 
 | Variable | Meaning |
 | --- | --- |

@@ -136,7 +136,7 @@ impl Toolchain {
         // while zig only takes it as an explicit target, and then can't find the system's
         // libraries for cgo's link (`-lresolv`).
         if macos_min.is_some()
-            && std::env::var("ANTWEFT_CC").as_deref() != Ok("zig")
+            && antweft_core::config::setting("ANTWEFT_CC").as_deref() != Some("zig")
             && let Some(cc) = find_system_cc()
         {
             self.cc = cc;
@@ -465,7 +465,7 @@ pub fn c_compiler(
         ));
     }
 
-    let choice = std::env::var("ANTWEFT_CC").unwrap_or_default();
+    let choice = antweft_core::config::setting("ANTWEFT_CC").unwrap_or_default();
     let zig = || {
         find_zig(python).map(|command| CCompiler::Zig {
             command,
@@ -506,9 +506,7 @@ pub fn c_compiler(
 /// zig: `ANTWEFT_ZIG`, on PATH, the one Antweft downloaded, or the `ziglang` package in the
 /// target Python.
 pub fn find_zig(python: Option<&crate::python::Python>) -> Option<Vec<String>> {
-    if let Ok(z) = std::env::var("ANTWEFT_ZIG")
-        && !z.is_empty()
-    {
+    if let Some(z) = antweft_core::config::setting("ANTWEFT_ZIG") {
         return Some(vec![z]);
     }
     let plain = vec!["zig".to_string()];
@@ -553,7 +551,7 @@ fn zig_missing() -> BuildError {
 /// (`msvc` or `gnullvm`) overrides the choice, e.g. to test the gnullvm path on a machine with
 /// Visual Studio.
 pub fn pick_windows() -> Result<Windows, BuildError> {
-    match std::env::var("ANTWEFT_WINDOWS_TOOLCHAIN")
+    match antweft_core::config::setting("ANTWEFT_WINDOWS_TOOLCHAIN")
         .unwrap_or_default()
         .as_str()
     {

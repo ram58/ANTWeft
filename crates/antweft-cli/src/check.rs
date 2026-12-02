@@ -246,8 +246,48 @@ pub(crate) fn scan(root: &Path, cc: &dyn Fn() -> Result<CCompiler, BuildError>) 
             }
         }
     }
+    apply_function_settings(&mut out.modules)?;
     antweft_core::release_gil_for_kept_callbacks(&mut out.modules);
     Ok(out)
+}
+
+/// `[functions]` in antweft.toml: a GIL choice or `skip` for named functions. A name that
+/// matches nothing is an error, so a typo doesn't pass silently.
+fn apply_function_settings(modules: &mut [antweft_core::Module]) -> Result<(), Report> {
+    let config = antweft_core::config::current();
+    for (key, setting) in &config.functions {
+        let (module, function) = key.split_once('.').expect("checked when read");
+        let found = modules.iter_mut().find(|m| m.name == module).and_then(|m| {
+            if let Some(i) = m.functions.iter().position(|f| f.name == function) {
+                Some((m, Some(i)))
+            } else if m.skipped.iter().any(|s| s.name == function) {
+                Some((m, None)) // already skipped: nothing to do
+            } else {
+                None
+            }
+        });
+        let Some((m, index)) = found else {
+            return Err(Report {
+                what: format!("antweft.toml sets `{key}`, but there's no such function"),
+                location: project::display(&config.root.join(antweft_core::config::FILE)),
+                next: "check the module and function names; `antweft check` lists them".into(),
+            });
+        };
+        let Some(i) = index else { continue };
+        if setting.skip {
+            let f = m.functions.remove(i);
+            m.skipped.push(antweft_core::Skipped {
+                name: f.name,
+                file: f.file,
+                line: f.line,
+                reason: "skipped in antweft.toml".into(),
+                hint: None,
+            });
+        } else if let Some(gil) = setting.gil {
+            m.functions[i].mark_gil(gil.mark());
+        }
+    }
+    Ok(())
 }
 
 /// A cgo file's preamble, preprocessed with its own folder on the include path; `None` if it

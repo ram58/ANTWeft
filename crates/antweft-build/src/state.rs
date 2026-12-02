@@ -79,6 +79,9 @@ fn key(root: &Path, version: &str) -> String {
     for var in ENV {
         text.push_str(&format!("{var}={:?}\n", std::env::var_os(var)));
     }
+    // antweft.toml's settings change the build the same way.
+    let config = std::fs::read(root.join(antweft_core::config::FILE)).unwrap_or_default();
+    text.push_str(&format!("config={}\n", hash_bytes(&config)));
     hash_bytes(text.as_bytes())
 }
 

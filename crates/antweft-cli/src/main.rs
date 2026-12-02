@@ -23,7 +23,8 @@ Example:
   antweft build                build without running, and write type stubs to typings/
   antweft package              make a wheel others can pip install, with no compilers needed
 
-Settings (environment variables, all optional):
+Settings: antweft.toml next to your program (python, cc, zig, go, windows-toolchain, cpp-std,
+exclude, [functions]), or these environment variables, which win over the file:
   ANTWEFT_PYTHON              the Python to use (default: active venv, ./.venv, then python3)
   ANTWEFT_CC                  `zig` or `system`: which C compiler on macOS and Linux
   ANTWEFT_ZIG                 path to a zig to use
@@ -183,6 +184,51 @@ fn main() -> ExitCode {
         cli.sanitize.contains(&Sanitizer::Address),
         cli.sanitize.contains(&Sanitizer::Undefined),
     );
+    // antweft.toml, from the project's folder: the script's for `run`, else the path given.
+    let project = match &cli.command {
+        Command::Run { file, .. } => file
+            .parent()
+            .map(std::path::Path::to_path_buf)
+            .unwrap_or_default(),
+        Command::Build { path, .. }
+        | Command::Package { path, .. }
+        | Command::Eject { path, .. }
+        | Command::Sbom { path, .. }
+        | Command::Check { path, .. }
+        | Command::Doctor { path, .. }
+        | Command::BugReport { path }
+        | Command::Clean { path } => path.clone(),
+    };
+    let project = if project.as_os_str().is_empty() {
+        PathBuf::from(".")
+    } else if project.is_file() {
+        project
+            .parent()
+            .map(std::path::Path::to_path_buf)
+            .unwrap_or_default()
+    } else {
+        project
+    };
+    match antweft_core::config::read(&project) {
+        Ok(c) => antweft_core::config::set(c),
+        Err(e) => {
+            let at = antweft_core::project::display(&e.path);
+            eprintln!(
+                "{}",
+                report::Report {
+                    what: format!("antweft.toml: {}", e.message),
+                    location: if e.line > 0 {
+                        format!("{at}:{}", e.line)
+                    } else {
+                        at
+                    },
+                    next: "fix the setting (the README's Settings section lists them), then run this again"
+                        .into(),
+                }
+            );
+            return ExitCode::FAILURE;
+        }
+    }
     match &cli.command {
         Command::Run {
             yes,
