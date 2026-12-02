@@ -224,7 +224,7 @@ fn a_rust_file_can_choose_its_edition() {
     );
 }
 
-/// (C core, Rust and Go calling it, Go calling
+/// Cross-language scenario 1 (C core, Rust and Go calling it, Go calling
 /// Rust, Python loading all three with ctypes), kept in tests/gate/cross-language-1. One C counter
 /// everywhere (no split brain), 3,201 callbacks, the exact byte count.
 #[test]
@@ -310,7 +310,7 @@ fn rust_pointer_and_length_pairs_are_bytes_and_lists() {
     );
 }
 
-/// (tests/gate/cross-language-2):
+/// Cross-language scenario 2 (tests/gate/cross-language-2):
 /// pointer+length pairs, context-free and kept callbacks, Go `//export`s with cgo types, and
 /// 6,400 concurrent calls with callbacks from Go's threads, all on one shared C core.
 #[test]
@@ -507,8 +507,9 @@ fn doc_comments_become_docstrings() {
     );
 }
 
-/// one example (tests/gate/wasm) prints the same output natively and as a Wasm
-/// component; wasmtime comes from Antweft's cache (--yes); a C file is refused with a reason.
+/// The Wasm example (tests/gate/wasm) prints the same output natively and as a Wasm component;
+/// wasmtime comes from Antweft's cache (--yes). A C file prints the same both ways too; a Go
+/// file is refused with the reason.
 #[test]
 fn the_wasm_example_matches_the_native_one() {
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/gate/wasm");
@@ -533,16 +534,52 @@ fn the_wasm_example_matches_the_native_one() {
     assert_eq!(wasm, native, "Wasm and native differ: {err}");
     assert!(native.contains("pick panicked\nafter the panic 2"), "{native}");
 
-    std::fs::write(dir.join("mathx.c"), "int twice(int x) { return x * 2; }\n").unwrap();
+    // C: numbers, bool and strings, natively and in Wasm (`long` and `size_t` are 32-bit there).
+    std::fs::write(
+        dir.join("calc.c"),
+        "#include <stdbool.h>\n#include <stdint.h>\n#include <stdlib.h>\n#include <string.h>\n\
+         int64_t add(int64_t a, int64_t b) { return a + b; }\nlong widen(long x) { return x * 3; }\n\
+         size_t count(size_t n) { return n + 1; }\ndouble mean(double a, double b) { return (a + b) / 2; }\n\
+         bool is_even(int32_t x) { return x % 2 == 0; }\nuint64_t text_len(const char *s) { return strlen(s); }\n\
+         const char *greeting(void) { return \"hello from C\"; }\n\
+         /* antweft: owned */\nchar *shout(const char *s) {\n    size_t n = strlen(s);\n    char *o = malloc(n + 2);\n\
+         \x20   for (size_t i = 0; i < n; i++) o[i] = (s[i] >= 'a' && s[i] <= 'z') ? s[i] - 32 : s[i];\n\
+         \x20   o[n] = '!'; o[n + 1] = 0;\n    return o;\n}\n\
+         int64_t total(const int64_t *xs, size_t n) { int64_t t = 0; for (size_t i = 0; i < n; i++) t += xs[i]; return t; }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("main.py"),
+        "import calc\nprint(calc.add(40, 2), calc.widen(5), calc.count(9), calc.mean(1.0, 2.0))\n\
+         print(calc.is_even(4), calc.text_len('h\u{e9}llo'), calc.greeting(), calc.shout('wasm'))\n",
+    )
+    .unwrap();
+    std::fs::remove_file(dir.join("fast.rs")).unwrap();
+    let (code, native, err) = output(&["run", "main.py"]);
+    assert_eq!(code, Some(0), "{err}");
+    let (code, wasm, err) = output(&["run", "--wasm", "--yes", "main.py"]);
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(wasm, native, "Wasm and native differ: {err}");
+    assert!(
+        native.contains("42 15 10 1.5\nTrue 6 hello from C WASM!"),
+        "{native}"
+    );
+    assert!(err.contains("`calc.total` isn't in the Wasm build"), "{err}");
+
+    std::fs::write(
+        dir.join("gox.go"),
+        "package gox\n\n// One is 1.\nfunc One() int64 { return 1 }\n",
+    )
+    .unwrap();
     let (code, _, err) = output(&["run", "--wasm", "--yes", "main.py"]);
     assert_eq!(code, Some(1), "{err}");
     assert!(
-        err.contains("`mathx.c` can't be built for Wasm yet: Wasm builds take Rust files for now"),
+        err.contains("`gox.go` can't be built for Wasm yet: Go needs TinyGo"),
         "{err}"
     );
 }
 
-/// (tests/gate/cross-language-3): stages 1 to 4 pass;
+/// Cross-language scenario 3 (tests/gate/cross-language-3): stages 1 to 4 pass;
 /// stage 5 stops only on its own arithmetic (it expects 3 chunks per Go iteration, the code makes
 /// 4), with Python and Rust agreeing on 5,242,880 bytes; with that number corrected, all 5 pass.
 #[test]
@@ -778,8 +815,8 @@ fn rust_raw_pointer_objects_are_freed_once() {
     );
 }
 
-/// (C++20 core, Rust, Go), passes
-/// all 7 stages; `check` shows the output arrays as lists and skips the C++ class with a reason.
+/// Cross-language scenario 5 (C++20 core, Rust, Go) passes
+/// all 7 stages; `check` shows the output arrays as lists and the C++ class as a Python class.
 #[test]
 fn cross_language_5_passes_all_seven_stages() {
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/gate/cross-language-5");

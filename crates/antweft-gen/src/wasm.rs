@@ -469,3 +469,195 @@ pub fn wasm_python(names: &Names, module: &Module) -> String {
     }
     s
 }
+
+/// A C function the Wasm build can carry: numbers, `bool` and `const char *` strings in,
+/// a number, `bool` or string out; no out-parameters, buffers or callbacks.
+pub fn c_in_wasm(f: &Function) -> Option<String> {
+    let plain = |t: &Type| {
+        matches!(
+            t,
+            Type::Bool | Type::Int { .. } | Type::Float { .. } | Type::String
+        )
+    };
+    if let Some(p) = f
+        .params
+        .iter()
+        .find(|p| p.out || p.length.is_some() || !plain(&p.ty) || c_ffi_type(&p.native).is_none())
+    {
+        return Some(format!(
+            "parameter `{}` (`{}`) doesn't cross into Wasm from C yet (numbers, bool and strings do)",
+            p.name, p.native
+        ));
+    }
+    if f.result_len.is_some() || f.result.as_ref().is_some_and(|t| !plain(t)) {
+        return Some("its result doesn't cross into Wasm from C yet (numbers, bool and strings do)".into());
+    }
+    if let Some(n) = &f.native_result
+        && f.result.is_some()
+        && c_ffi_type(n).is_none()
+    {
+        return Some(format!("its result `{n}` doesn't cross into Wasm from C yet"));
+    }
+    not_in_wasm(f)
+}
+
+/// The Rust FFI type for a C type as wasm32 sees it (`long` and `size_t` are 32 bits there).
+fn c_ffi_type(native: &str) -> Option<&'static str> {
+    let t = native.replace('*', " * ");
+    let words: Vec<&str> = t
+        .split_whitespace()
+        .filter(|w| *w != "const" && *w != "volatile")
+        .collect();
+    let has = |w: &str| words.contains(&w);
+    if has("*") {
+        return (has("char") && words.iter().filter(|w| **w == "*").count() == 1).then_some("*const c_char");
+    }
+    let unsigned = has("unsigned");
+    Some(match words.as_slice() {
+        ["bool"] | ["_Bool"] => "bool",
+        ["float"] => "f32",
+        ["double"] => "f64",
+        ["int8_t"] => "i8",
+        ["uint8_t"] => "u8",
+        ["int16_t"] => "i16",
+        ["uint16_t"] => "u16",
+        ["int32_t"] => "i32",
+        ["uint32_t"] => "u32",
+        ["int64_t"] => "i64",
+        ["uint64_t"] => "u64",
+        ["size_t"] | ["uintptr_t"] => "usize",
+        ["ssize_t"] | ["ptrdiff_t"] | ["intptr_t"] => "isize",
+        _ if has("long") && words.iter().filter(|w| **w == "long").count() == 2 => {
+            if unsigned {
+                "c_ulonglong"
+            } else {
+                "c_longlong"
+            }
+        }
+        _ if has("long") => {
+            if unsigned {
+                "c_ulong"
+            } else {
+                "c_long"
+            }
+        }
+        _ if has("short") => {
+            if unsigned {
+                "c_ushort"
+            } else {
+                "c_short"
+            }
+        }
+        _ if has("char") => {
+            if unsigned {
+                "c_uchar"
+            } else {
+                "c_char"
+            }
+        }
+        _ if has("int") || has("unsigned") || has("signed") => {
+            if unsigned {
+                "c_uint"
+            } else {
+                "c_int"
+            }
+        }
+        _ => return None,
+    })
+}
+
+/// The Rust type the Wasm guest passes for `t` (its owned form).
+fn guest_type(t: &Type) -> String {
+    match t {
+        Type::Bool => "bool".into(),
+        Type::Int { bits, signed } => format!("{}{bits}", if *signed { "i" } else { "u" }),
+        Type::Float { bits } => format!("f{bits}"),
+        Type::String => "String".into(),
+        _ => "()".into(),
+    }
+}
+
+/// For a C file in the Wasm build: a Rust crate whose `pub fn`s call its functions (compiled for
+/// Wasm into the static library `lib`), so the Rust guest builds it as it builds a Rust file.
+/// Only the functions `c_in_wasm` accepts are in `module`.
+pub fn c_wasm_user(module: &Module, lib: &str) -> String {
+    let mut decls = String::new();
+    let mut fns = String::new();
+    for f in &module.functions {
+        let symbol = f.native_name.as_deref().unwrap_or(&f.name);
+        let cparams: Vec<String> = f
+            .params
+            .iter()
+            .enumerate()
+            .map(|(i, p)| format!("a{i}: {}", c_ffi_type(&p.native).unwrap_or("i32")))
+            .collect();
+        let cret = match (&f.result, &f.native_result) {
+            (Some(_), Some(n)) => format!(" -> {}", c_ffi_type(n).unwrap_or("i32")),
+            _ => String::new(),
+        };
+        // Renamed when compiled (`-D`), so they can't clash with the component's own exports.
+        let _ = writeln!(
+            decls,
+            "    #[link_name = \"antweft_c_{symbol}\"]\n    fn c_{}({}){cret};",
+            f.name,
+            cparams.join(", ")
+        );
+        let params: Vec<String> = f
+            .params
+            .iter()
+            .map(|p| format!("{}: {}", p.name, guest_type(&p.ty)))
+            .collect();
+        let mut prep = String::new();
+        let args: Vec<String> = f
+            .params
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                if p.ty == Type::String {
+                    let _ = writeln!(
+                        prep,
+                        "    let s{i} = CString::new({}).expect(\"a string with a NUL character can't pass to C\");",
+                        p.name
+                    );
+                    format!("s{i}.as_ptr()")
+                } else {
+                    format!("{} as _", p.name)
+                }
+            })
+            .collect();
+        let call = format!("(unsafe {{ c_{}({}) }})", f.name, args.join(", "));
+        let ret = f
+            .result
+            .as_ref()
+            .map_or(String::new(), |t| format!(" -> {}", guest_type(t)));
+        let body = match &f.result {
+            None => format!("{call};"),
+            Some(Type::String) => {
+                let free = if f.frees_result {
+                    "\n        unsafe { free(p as *mut c_void) };"
+                } else {
+                    ""
+                };
+                format!(
+                    "let p = {call};\n    if p.is_null() {{\n        return String::new();\n    }}\n    \
+                     let s = unsafe {{ CStr::from_ptr(p) }}.to_string_lossy().into_owned();{free}\n    s"
+                )
+            }
+            Some(Type::Bool) => call,
+            Some(_) => format!("{call} as _"),
+        };
+        let _ = writeln!(
+            fns,
+            "\npub fn {}({}){ret} {{\n{prep}    {body}\n}}",
+            f.name,
+            params.join(", ")
+        );
+    }
+    format!(
+        "//! Generated by Antweft: the C functions of {}, as Rust functions for the Wasm build.\n\
+         #![allow(clippy::all, unused_imports, non_snake_case)]\n\
+         use std::ffi::{{CStr, CString}};\nuse std::os::raw::*;\n\n\
+         #[link(name = \"{lib}\", kind = \"static\")]\nunsafe extern \"C\" {{\n{decls}    fn free(p: *mut c_void);\n}}\n{fns}",
+        module.path.display()
+    )
+}

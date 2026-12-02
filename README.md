@@ -437,14 +437,19 @@ contains:
 
 ### Running as Wasm
 
-`antweft run --wasm main.py` builds every `.rs` file as a Wasm component instead, and gives Python a module with the
-same name, functions, records and enums, so the same `main.py` runs either way.
+`antweft run --wasm main.py` builds every `.rs` and `.c` file as a Wasm component instead, and gives Python a module
+with the same name, functions, records and enums, so the same `main.py` runs either way.
 
 - **Needs:** Rust's `wasm32-wasip2` target (`rustup target add wasm32-wasip2`), and the `wasmtime` Python package,
-  which Antweft downloads into its cache after asking (hash-checked).
+  which Antweft downloads into its cache after asking (hash-checked). C files also need zig, which compiles them for
+  WASI.
+- **C:** functions taking and returning numbers, `bool` and strings (`const char *`) cross. A returned string is
+  copied, and freed when the function allocated it. Wasm is 32-bit, so `long` and `size_t` are 32 bits there. A
+  function with a buffer, an output or a callback is left out of the Wasm build, with a note saying why.
 - **Panics:** a panic raises `antweft.RustPanic`, and the component starts again fresh, losing its state (unlike
   native code).
-- **Not yet:** C, C++ and Go files, classes, callbacks, dicts and sets, and crate folders.
+- **Not yet:** C++ (its standard library isn't built for WASI) and Go (it needs TinyGo) files; classes, callbacks,
+  dicts and sets; and crate folders.
 - **Speed:** a call into Wasm costs about 15 µs, against tens of nanoseconds natively, so batch the work.
 
 ## 9. Using Antweft in CI and production

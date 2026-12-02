@@ -188,13 +188,28 @@ fn require_target() -> Result<(), BuildError> {
 }
 
 /// Build every module as a Wasm component, with its Python module.
-pub fn build_wasm(root: &Path, modules: &[Module], color: bool, log: Log) -> Result<BuiltWasm, BuildError> {
-    if let Some(m) = modules.iter().find(|m| m.lang != Lang::Rust) {
+/// `zig` compiles C files for Wasm; it's needed only when there are C files.
+pub fn build_wasm(
+    root: &Path,
+    modules: &[Module],
+    zig: Option<&[String]>,
+    color: bool,
+    log: Log,
+) -> Result<BuiltWasm, BuildError> {
+    if let Some(m) = modules
+        .iter()
+        .find(|m| m.lang == Lang::Go || (m.lang == Lang::C && crate::c::is_cpp(&m.path)))
+    {
         let p = m.path.display().to_string();
+        let why = if m.lang == Lang::Go {
+            "Go needs TinyGo to make a Wasm component, which Antweft doesn't drive yet"
+        } else {
+            "C++ needs its standard library built for WASI, which Antweft doesn't do yet"
+        };
         return Err(BuildError::new(
-            format!("`{p}` can't be built for Wasm yet: Wasm builds take Rust files for now"),
+            format!("`{p}` can't be built for Wasm yet: {why}"),
             p,
-            "run without `--wasm`, or move this code to a Rust file",
+            "run without `--wasm`, or move this code to a Rust or C file",
         ));
     }
     require_target()?;
@@ -214,7 +229,64 @@ pub fn build_wasm(root: &Path, modules: &[Module], color: bool, log: Log) -> Res
     };
     let mut members = Vec::new();
     let mut jobs = Vec::new();
-    for m in modules {
+    let mut search: Vec<String> = Vec::new();
+    // A C file: compiled for Wasm by zig, and called from a generated Rust crate with the
+    // functions that cross; the guest then builds it like a Rust file.
+    let c_modules: Vec<Module> = modules
+        .iter()
+        .filter(|m| m.lang == Lang::C)
+        .map(|m| {
+            let mut m = m.clone();
+            m.functions.retain(|f| match antweft_gen::c_in_wasm(f) {
+                None => true,
+                Some(why) => {
+                    built.left_out.push((m.name.clone(), f.name.clone(), why));
+                    false
+                }
+            });
+            m
+        })
+        .collect();
+    for m in &c_modules {
+        let names = Names::new(&m.name).expect("checked by the caller");
+        let Some(zig) = zig else {
+            return Err(BuildError::new(
+                "C files need zig to build for Wasm",
+                m.path.display().to_string(),
+                "run `antweft doctor --yes` to download zig, then run this again",
+            ));
+        };
+        let lib = format!("antweft_c_{}", names.module.replace('-', "_"));
+        let dir = ws.join(format!("c-{}", m.name));
+        // Its functions are renamed `antweft_c_<name>` in the Wasm code: the component exports
+        // their plain names itself.
+        let symbols: Vec<String> = m
+            .functions
+            .iter()
+            .map(|f| f.native_name.clone().unwrap_or_else(|| f.name.clone()))
+            .collect();
+        compile_c_for_wasm(root, &m.path, zig, &dir, &lib, &symbols)?;
+        search.push("-L".into());
+        search.push(format!("native={}", dir.display()));
+        let user_dir = format!("user-{}", m.name);
+        let guest_dir = format!("guest-{}", m.name);
+        let src = ws.join(&user_dir).join("lib.rs");
+        write_if_changed(&src, &antweft_gen::c_wasm_user(m, &lib))?;
+        write_if_changed(
+            &ws.join(&user_dir).join("Cargo.toml"),
+            &antweft_gen::user_crate_manifest(&names, &src, false, None),
+        )?;
+        let (manifest, guest) = antweft_gen::wasm_guest(&names, m, &user_dir);
+        write_if_changed(&ws.join(&guest_dir).join("Cargo.toml"), &manifest)?;
+        write_if_changed(&ws.join(&guest_dir).join("lib.rs"), &guest)?;
+        write_if_changed(
+            &ws.join(&guest_dir).join("world.wit"),
+            &antweft_gen::wit_world(&names, m),
+        )?;
+        members.push(user_dir);
+        members.push(guest_dir);
+    }
+    for m in modules.iter().filter(|m| m.lang == Lang::Rust) {
         let names = Names::new(&m.name).expect("checked by the caller");
         for f in &m.functions {
             if let Some(why) = antweft_gen::not_built_yet(f).or_else(|| antweft_gen::not_in_wasm(f)) {
@@ -257,7 +329,7 @@ pub fn build_wasm(root: &Path, modules: &[Module], color: bool, log: Log) -> Res
     write_if_changed(&ws.join("Cargo.toml"), &antweft_gen::workspace_manifest(&members))?;
     write_if_changed(
         &ws.join(".cargo").join("config.toml"),
-        &antweft_gen::cargo_config(root, &[]),
+        &antweft_gen::cargo_config(root, &search),
     )?;
 
     let target_dir = ws.join("target");
@@ -296,7 +368,11 @@ pub fn build_wasm(root: &Path, modules: &[Module], color: bool, log: Log) -> Res
     if !output.status.success() {
         return Err(errors::cargo_failure(&parsed, modules, &ws, "antweft_wasm_"));
     }
-    for (m, names) in jobs {
+    let c_jobs: Vec<(&Module, Names)> = c_modules
+        .iter()
+        .map(|m| (m, Names::new(&m.name).expect("checked by the caller")))
+        .collect();
+    for (m, names) in jobs.into_iter().chain(c_jobs) {
         let wasm = target_dir
             .join(TARGET)
             .join("release")
@@ -319,4 +395,78 @@ pub fn build_wasm(root: &Path, modules: &[Module], color: bool, log: Log) -> Res
         ));
     }
     Ok(built)
+}
+
+/// A C file as a static library of Wasm code (`dir/lib<lib>.a`), compiled by zig for WASI.
+/// Each of `symbols` is renamed `antweft_c_<name>`.
+fn compile_c_for_wasm(
+    root: &Path,
+    file: &Path,
+    zig: &[String],
+    dir: &Path,
+    lib: &str,
+    symbols: &[String],
+) -> Result<(), BuildError> {
+    std::fs::create_dir_all(dir).map_err(|e| BuildError::io(e, dir))?;
+    let source = root.join(file);
+    let obj = dir.join(format!("{lib}.o"));
+    let archive = dir.join(format!("lib{lib}.a"));
+    let renames: Vec<String> = symbols.iter().map(|n| format!("-D{n}=antweft_c_{n}")).collect();
+    // The flags are part of what's built: a function added or removed rebuilds it.
+    let stamp = dir.join("flags");
+    let flags = renames.join("\n");
+    if crate::newer_than(&archive, &[&source]) && std::fs::read_to_string(&stamp).is_ok_and(|t| t == flags) {
+        return Ok(());
+    }
+    let include = source
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| root.to_path_buf());
+    let run = |args: &[String], what: &str| -> Result<(), BuildError> {
+        let out = Command::new(&zig[0])
+            .args(&zig[1..])
+            .args(args)
+            .current_dir(root)
+            .output()
+            .map_err(|e| {
+                BuildError::new(
+                    format!("couldn't start zig: {e}"),
+                    what.to_string(),
+                    "run `antweft doctor`",
+                )
+            })?;
+        if out.status.success() {
+            return Ok(());
+        }
+        let f = file.display().to_string();
+        let mut e = BuildError::new(
+            format!("`{f}` doesn't compile for Wasm"),
+            f,
+            "fix the errors shown above, then run this again",
+        );
+        e.details = Some(String::from_utf8_lossy(&out.stderr).into_owned());
+        Err(e)
+    };
+    let s = |p: &Path| p.to_string_lossy().into_owned();
+    run(
+        &[
+            "cc".into(),
+            "-target".into(),
+            "wasm32-wasi".into(),
+            "-O2".into(),
+            "-c".into(),
+            format!("-I{}", s(&include)),
+        ]
+        .into_iter()
+        .chain(renames.iter().cloned())
+        .chain([s(&source), "-o".into(), s(&obj)])
+        .collect::<Vec<_>>(),
+        "compiling C for Wasm",
+    )?;
+    let _ = std::fs::remove_file(&archive);
+    run(
+        &["ar".into(), "rcs".into(), s(&archive), s(&obj)],
+        "archiving C for Wasm",
+    )?;
+    write_if_changed(&stamp, &flags)
 }

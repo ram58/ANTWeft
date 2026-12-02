@@ -130,15 +130,9 @@ pub(crate) fn prepare_wasm(root: &Path, yes: bool) -> Result<Prepared, ExitCode>
             }
         }
     };
-    // C files need a compiler only to be scanned; a Wasm build refuses them with a reason.
-    let no_cc = || -> Result<toolchain::CCompiler, BuildError> {
-        Err(BuildError::new(
-            "Wasm builds take Rust files for now",
-            "building for Wasm",
-            "run without `--wasm`",
-        ))
-    };
-    let scanned = match check::scan(root, &no_cc) {
+    // C files are scanned with the C compiler, and compiled for Wasm by zig.
+    let cc = || toolchain::c_compiler(Some(&py)).map(|(cc, _)| cc);
+    let scanned = match check::scan(root, &cc) {
         Ok(s) => s,
         Err(report) => {
             eprintln!("{report}");
@@ -156,15 +150,22 @@ pub(crate) fn prepare_wasm(root: &Path, yes: bool) -> Result<Prepared, ExitCode>
         return Err(fail(
             root,
             &BuildError::new(
-                format!("`{shown}` can't be built for Wasm yet: Wasm builds take Rust files for now"),
+                format!("`{shown}` can't be built for Wasm: {}", p.reason),
                 shown,
-                "run without `--wasm`, or move this code to a Rust file",
+                "run without `--wasm`",
             ),
         ));
     }
     let color = std::io::stderr().is_terminal();
     let mut log = |msg: &str| eprintln!("{msg}");
-    let built = match antweft_build::wasm::build_wasm(root, &scanned.modules, color, &mut log) {
+    let zig = scanned
+        .modules
+        .iter()
+        .any(|m| m.lang == antweft_core::Lang::C)
+        .then(|| toolchain::find_zig(Some(&py)))
+        .flatten();
+    let built = match antweft_build::wasm::build_wasm(root, &scanned.modules, zig.as_deref(), color, &mut log)
+    {
         Ok(b) => b,
         Err(e) => return Err(fail(root, &e)),
     };

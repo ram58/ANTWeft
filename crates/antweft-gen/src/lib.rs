@@ -14,7 +14,9 @@ mod pyext;
 mod rust;
 mod stubs;
 mod wasm;
-pub use wasm::{WIT_BINDGEN, not_in_wasm, wasm_functions, wasm_guest, wasm_python, wit_world};
+pub use wasm::{
+    WIT_BINDGEN, c_in_wasm, c_wasm_user, not_in_wasm, wasm_functions, wasm_guest, wasm_python, wit_world,
+};
 
 pub use exports::exports_library;
 pub use go::{GO_MODULE, go_import_path, go_library_name, go_mod, go_mod_with, go_wrappers, import_of};
