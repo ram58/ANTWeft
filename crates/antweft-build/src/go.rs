@@ -258,8 +258,7 @@ pub(crate) fn build_go(
         "./main".into(),
     ];
     // cgo on Windows uses zig's MinGW target even when the extensions use msvc: with a
-    // `-msvc` clang, Go passes lld-link flags (`-Wl,-tsaware`) that `zig cc` rejects (CI,
-    // ). The Go library is a DLL of its own, so its C runtime stays inside it.
+    // `-msvc` clang, Go passes lld-link flags (`-Wl,-tsaware`) that `zig cc` rejects. The Go library is a DLL of its own, so its C runtime stays inside it.
     let cc = cgo_cc(&tc.cc)
         .iter()
         .map(|a| go_quote(a))

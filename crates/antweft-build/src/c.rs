@@ -306,7 +306,9 @@ pub(crate) fn build_c(
             );
             // On Windows every symbol must resolve at link time, so a missing one shows up here.
             if output.contains("undefined symbol: ") {
-                return Err(crate::errors::import_failure(&output, m, modules));
+                let mut err = crate::errors::import_failure(&output, m, modules);
+                err.details.get_or_insert(output); // the linker's own words, below ours
+                return Err(err);
             }
             return Err(crate::errors::extension_failure(
                 &output,
@@ -360,7 +362,7 @@ fn shared_library(
 ) -> Result<(), BuildError> {
     // Linked under its final name in a staging folder, then moved into place: on Windows the
     // import library records the name the DLL was linked as, and everything linked against it
-    // looks for that file `libcore_ring.dll.new`, error 126).
+    // looks for that file (a `.new` name gave error 126).
     let staging = build_dir.join("staging");
     std::fs::create_dir_all(&staging).map_err(|e| BuildError::io(e, &staging))?;
     let fresh = staging.join(crate::core::lib_file(name));
@@ -376,8 +378,7 @@ fn shared_library(
     cmd.extend(crate::core::id_flags(name));
     if tc.rust_target.ends_with("msvc") {
         // lld-link exports nothing that isn't `__declspec(dllexport)` (MinGW exports everything):
-        // list every function the file defines, so Rust, Go and Python all find them (CI,
-        // ).
+        // list every function the file defines, so Rust, Go and Python all find them.
         let def = build_dir.join(format!("{name}.def"));
         write_if_changed(&def, &def_file(m))?;
         cmd.push(def.to_string_lossy().into_owned());
@@ -388,7 +389,8 @@ fn shared_library(
         cmd.push(format!("-Wl,--out-implib,{}", implib.display()));
     }
     cmd.extend(extra.iter().cloned());
-    let cmd_file = build_dir.join(format!("{}.lib", m.name));
+    // Not `<name>.lib`: on Windows that is an import library's name, which the linker may find.
+    let cmd_file = build_dir.join(format!("{}.libcmd", m.name));
     let cmd_text = cmd.join("\n");
     let same = std::fs::read_to_string(&cmd_file).is_ok_and(|t| t == cmd_text);
     if same && newer_than(dest, &[obj]) {

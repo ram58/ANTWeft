@@ -118,7 +118,7 @@ def bytearray_safety():
 
 
 def locked_module():
-    """Windows locks a loaded module; a rebuild must still succeed (fix 8)."""
+    """Windows locks a loaded module; a rebuild must still succeed ."""
     d = project("locked", {"main.py": "import fast\nprint(fast.v())\n", "fast.rs": "pub fn v() -> i64 { 1 }\n"})
     code, out, err = run(["run", "main.py"], d)
     holder = subprocess.Popen([sys.executable, "-c", "import sys, time; sys.path.insert(0, sys.argv[1]); import fast; time.sleep(60)",

@@ -50,7 +50,7 @@ class NativeError(AntweftError):
 
 
 class RustPanic(AntweftError):
-    """Rust code panicked. The panic was caught at the boundary (panics never cross the boundary) and never crossed it.
+    """Rust code panicked. The panic was caught at the boundary and never crossed it.
 
     ``file`` and ``line`` say where in the user's Rust file the panic happened, when known.
     """
@@ -67,7 +67,7 @@ class RustPanic(AntweftError):
 
 
 class GoPanic(AntweftError):
-    """Go code panicked. The panic was recovered at the boundary (panics never cross the boundary) and never crossed it.
+    """Go code panicked. The panic was recovered at the boundary and never crossed it.
 
     ``file`` and ``line`` say where in the user's Go file it happened, when known. A sibling of
     ``RustPanic``, not a kind of it: ``except antweft.RustPanic`` doesn't catch Go panics.

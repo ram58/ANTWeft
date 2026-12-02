@@ -1065,8 +1065,16 @@ static PyObject *aw_Panic; /* RustPanic or GoPanic: this module's language */
    one line naming it is printed before faulthandler's Python traceback. A single variable for
    all threads, written atomically: while the GIL is released it names the function most
    recently entered. */
+#if defined(_MSC_VER) && !defined(__clang__)
+/* MSVC (an ejected build): an aligned pointer-sized volatile access is atomic on x64 and arm64. */
+static const char *volatile aw_current;
+#define aw_set_current(f) (aw_current = (f))
+#define aw_get_current() (aw_current)
+#else
 static const char *aw_current;
 #define aw_set_current(f) __atomic_store_n(&aw_current, (f), __ATOMIC_RELAXED)
+#define aw_get_current() __atomic_load_n(&aw_current, __ATOMIC_RELAXED)
+#endif
 
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
@@ -1080,7 +1088,7 @@ static const char *aw_current;
 #endif
 
 static void aw_name_crash(void) {
-    const char *f = __atomic_load_n(&aw_current, __ATOMIC_RELAXED);
+    const char *f = aw_get_current();
     if (!f) return;
     static const char pre[] = "\nantweft: the crash happened in native code, inside ";
     aw_write(pre, sizeof pre - 1);

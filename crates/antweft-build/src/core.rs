@@ -151,7 +151,7 @@ impl NativeCore {
 
     /// The library's file name. On Windows a Rust library keeps the name rustc built it as
     /// (`risk_matcher.dll`, not `librisk_matcher.dll`): its import library records that name,
-    /// so Go and C linking against it look for that file error 126). A copy
+    /// so Go and C linking against it look for that file (otherwise: error 126). A copy
     /// under a second name would load a second instance, with its own statics.
     pub fn file(&self, lib: &str) -> String {
         if cfg!(windows)

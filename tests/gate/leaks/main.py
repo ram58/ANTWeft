@@ -1,11 +1,11 @@
-"""Leak check): many calls passing and
+"""Leak check: many calls passing and
 returning lists, including error paths, must leave memory flat.
 
 Usage: antweft run tests/gate/leaks/main.py [calls] (default 1,000,000, the gate's size:
 shorter runs mostly measure allocator warm-up once Go shares the process)
 Pass (A): the RSS trend over 11 settled readings is under 2 MiB per million calls, and
 tracemalloc's current size grows less than 64 KiB. Also recorded (B): the start-to-end
-difference against 5% (and 8 MiB), the rule.
+difference against 5% (and 8 MiB).
 """
 
 import ctypes
@@ -69,7 +69,7 @@ VIEWS = [SMALL, memoryview(SMALL).toreadonly(), BIG, SMALL]
 def settle():
     """Settle both heaps before reading memory: Python's (gc.collect) and Go's (its collector,
     then free pages back to the OS). Without the Go half, RSS swings by about 2 MiB with Go's
-    GC cycles two failures on Linux). A leak stays reachable, so this can't hide one."""
+    GC cycles (seen as failures on Linux). A leak stays reachable, so this can't hide one."""
     gc.collect()
     gostuff._collect_go()
 

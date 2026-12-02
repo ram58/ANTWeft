@@ -1,4 +1,4 @@
-""": run with `antweft run main.py` and with `antweft run --wasm main.py`; the output is the same."""
+"""Wasm check: run with `antweft run main.py` and with `antweft run --wasm main.py`; the output is the same."""
 import antweft
 import fast
 

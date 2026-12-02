@@ -1,4 +1,4 @@
-""": a new user's first call in under 2 minutes.
+"""A new user's first call in under 2 minutes.
 
 Usage: python tests/gate/two_minutes.py <antweft wheel> [rust|c ...]
 
@@ -114,7 +114,7 @@ def main():
         sys.exit(__doc__)
     wheel = Path(sys.argv[1]).resolve()
     langs = sys.argv[2:] or ["rust", "c"]
-    print(f" · {sys.platform} · Python {sys.version.split[0]} · {wheel.name}")
+    print(f"First call · {sys.platform} · Python {sys.version.split()[0]} · {wheel.name}")
     all_ok = True
     for lang in langs:
         r = gate(wheel, lang)

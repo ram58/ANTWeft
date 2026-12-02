@@ -1,4 +1,4 @@
-""": Python, Rust, C and Go in one process, for an hour.
+"""Stress: Python, Rust, C and Go in one process, for an hour.
 
 Usage: antweft run tests/gate/stress/main.py [seconds]      (default 3600)
 
@@ -69,7 +69,7 @@ def rss():
 def settle():
     """Both heaps collected, and on Linux the C heap's free memory given back: glibc keeps a
     malloc arena per thread and holds freed memory in them, which reads as growth without any
-    leak ('s finding: capping arenas at 2 removed it)."""
+    leak (capping arenas at 2 removed it)."""
     gc.collect()
     if LIBC_TRIM is not None:
         LIBC_TRIM(0)
