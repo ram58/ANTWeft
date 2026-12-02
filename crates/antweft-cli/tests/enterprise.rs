@@ -425,30 +425,98 @@ fn ejected_projects_build_and_run_without_antweft() {
     assert!(text.contains("already exists and isn't empty"), "{text}");
 }
 
-/// Projects using the shared C core are refused, with what to do instead.
+/// A project with a shared native core ejects too: a C file Rust calls, a C++ class, and a C
+/// function calling an `@antweft.export` Python function. CMake builds the C and C++ libraries
+/// from setup.py, and the installed package prints what `antweft run` printed. `--cmake` and
+/// `--bazel` write their files.
 #[test]
-fn eject_refuses_the_shared_c_core_for_now() {
+fn ejected_native_cores_build_and_run_without_antweft() {
+    let _machine = shared_machine();
     let dir = temp_project(
         "eject-core",
         &[
-            ("core.c", "int twice(int x) { return 2 * x; }\n"),
+            (
+                "core.c",
+                "#include <stdint.h>\nint64_t twice(int64_t x) { return 2 * x; }\n",
+            ),
             (
                 "use.rs",
-                "unsafe extern \"C\" { fn twice(x: i32) -> i32; }\npub fn four() -> i32 { unsafe { twice(2) } }\n",
+                "unsafe extern \"C\" { fn twice(x: i64) -> i64; }\npub fn four() -> i64 { unsafe { twice(2) } }\n",
             ),
-            ("main.py", "import use\n"),
+            (
+                "shape.hpp",
+                "#pragma once\n#include <cstdint>\nclass Square {\npublic:\n    explicit Square(double side);\n    double area() const;\nprivate:\n    double s_;\n};\n",
+            ),
+            (
+                "shape.cpp",
+                "#include \"shape.hpp\"\nSquare::Square(double side) : s_(side) {}\ndouble Square::area() const { return s_ * s_; }\n",
+            ),
+            (
+                "ask.c",
+                "#include <stdint.h>\nint64_t py_triple(int64_t x);\nint64_t ask(int64_t x) { return py_triple(x) + 1; }\n",
+            ),
+            (
+                "main.py",
+                "import antweft\n\n@antweft.export\ndef py_triple(x: int) -> int:\n    return 3 * x\n\n\
+                 import use, shape, ask\nprint(use.four(), shape.Square(1.5).area(), ask.ask(5))\n",
+            ),
         ],
     );
-    let (code, text) = run_in(&dir, &["eject"], &[]);
-    assert_eq!(code, Some(1), "{text}");
-    assert!(
-        text.contains("shared C core, which eject doesn't support yet"),
-        "{text}"
+    let (code, want) = run_in(&dir, &["run", "main.py"], &[]);
+    assert_eq!(code, Some(0), "{want}");
+    assert!(want.lines().any(|l| l == "4 2.25 16"), "{want}");
+    let want = "4 2.25 16".to_string();
+    let out = dir.join("out");
+    let (code, text) = run_in(
+        &dir,
+        &["eject", ".", "--out", out.to_str().unwrap(), "--cmake", "--bazel"],
+        &[],
     );
+    assert_eq!(code, Some(0), "{text}");
+    let cmake = std::fs::read_to_string(out.join("CMakeLists.txt")).unwrap();
+    for t in [
+        "add_library(aw_antweft_exports SHARED ext/antweft_exports.c)",
+        "add_library(aw_core SHARED src/core.c)",
+        "add_library(aw_shape SHARED src/shape.cpp ext/shape.classes.cpp)",
+        "target_link_libraries(aw_ask PRIVATE aw_antweft_exports)",
+    ] {
+        assert!(cmake.contains(t), "missing {t:?}: {cmake}");
+    }
+    let bazel = std::fs::read_to_string(out.join("BUILD.bazel")).unwrap();
+    assert!(bazel.contains("name = \"libshape\""), "{bazel}");
+    assert!(out.join("MODULE.bazel").is_file());
     assert!(
-        !dir.join("ejected").exists(),
-        "nothing half-written is left behind"
+        std::fs::read_to_string(out.join("pyproject.toml"))
+            .unwrap()
+            .contains("cmake>=3.20")
     );
+
+    let venv = dir.join("venv-eject");
+    assert!(
+        Command::new(python_path())
+            .args(["-m", "venv"])
+            .arg(&venv)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let bin = venv.join(if cfg!(windows) { "Scripts" } else { "bin" });
+    let pip = Command::new(bin.join("python"))
+        .args(["-m", "pip", "install", "-q"])
+        .arg(&out)
+        .output()
+        .unwrap();
+    assert!(pip.status.success(), "{}{}", stdout(&pip), stderr(&pip));
+    let run_dir = dir.join("elsewhere");
+    std::fs::create_dir_all(&run_dir).unwrap();
+    std::fs::copy(dir.join("main.py"), run_dir.join("main.py")).unwrap();
+    let got = Command::new(bin.join("python"))
+        .arg("main.py")
+        .current_dir(&run_dir)
+        .output()
+        .unwrap();
+    assert!(got.status.success(), "{}", stderr(&got));
+    assert_eq!(stdout(&got).trim_end(), want);
 }
 
 // --- --sanitize address ------------------------------------------------------------

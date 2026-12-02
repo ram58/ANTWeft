@@ -83,7 +83,7 @@ pub fn cpp_header(root: &Path, path: &Path) -> Option<PathBuf> {
 
 /// The C++ standard a C++ file chose (`// antweft: std = c++17`), else `cpp-std` in
 /// antweft.toml, else C++20.
-fn cpp_std(source: &str) -> String {
+pub(crate) fn cpp_std(source: &str) -> String {
     source
         .lines()
         .take_while(|l| l.trim().is_empty() || l.trim_start().starts_with("//"))

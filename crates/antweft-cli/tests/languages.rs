@@ -1058,3 +1058,61 @@ fn rust_statics_exist_once() {
     assert_eq!(code, Some(0), "{text}");
     assert!(text.contains("one counter: 1101"), "{text}");
 }
+
+/// Cross-language scenarios 4 and 5 (C, C++ with a class, Rust and Go sharing one native core)
+/// eject, install with pip, and print what `antweft run` printed.
+#[test]
+fn cross_language_scenarios_eject_and_run_the_same() {
+    let _machine = shared_machine();
+    // Lines with timings differ from run to run.
+    let steady = |text: &str| -> Vec<String> {
+        text.lines()
+            .filter(|l| l.contains("PASS") || l.contains("==="))
+            .filter(|l| !l.contains(" in ") && !l.contains("ms") && !l.contains("ns/"))
+            .map(String::from)
+            .collect()
+    };
+    for n in [4, 5] {
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../../tests/gate/cross-language-{n}"));
+        let dir = temp_project(&format!("eject-scenario-{n}"), &[]);
+        std::fs::create_dir_all(&dir).unwrap();
+        for e in std::fs::read_dir(&src).unwrap().flatten() {
+            if e.file_name() != "README.md" {
+                std::fs::copy(e.path(), dir.join(e.file_name())).unwrap();
+            }
+        }
+        let (code, native) = run_in(&dir, &["run", "main.py"], &[]);
+        assert_eq!(code, Some(0), "{native}");
+        let out = dir.join("out");
+        let (code, text) = run_in(&dir, &["eject", ".", "--out", out.to_str().unwrap()], &[]);
+        assert_eq!(code, Some(0), "{text}");
+        let venv = dir.join("venv");
+        assert!(
+            Command::new(python_path())
+                .args(["-m", "venv"])
+                .arg(&venv)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let bin = venv.join(if cfg!(windows) { "Scripts" } else { "bin" });
+        let pip = Command::new(bin.join("python"))
+            .args(["-m", "pip", "install", "-q"])
+            .arg(&out)
+            .output()
+            .unwrap();
+        assert!(pip.status.success(), "{}{}", stdout(&pip), stderr(&pip));
+        let run_dir = dir.join("elsewhere");
+        std::fs::create_dir_all(&run_dir).unwrap();
+        std::fs::copy(dir.join("main.py"), run_dir.join("main.py")).unwrap();
+        let got = Command::new(bin.join("python"))
+            .arg("main.py")
+            .current_dir(&run_dir)
+            .env("PYTHONIOENCODING", "utf-8")
+            .output()
+            .unwrap();
+        assert!(got.status.success(), "scenario {n}: {}", stderr(&got));
+        assert_eq!(steady(&stdout(&got)), steady(&native), "scenario {n}");
+        assert!(!steady(&native).is_empty());
+    }
+}

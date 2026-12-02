@@ -129,6 +129,12 @@ fits this Python version and platform; build one per Python version you support.
         /// Download zig if it's needed, without asking
         #[arg(long)]
         yes: bool,
+        /// Also write CMakeLists.txt, which builds the C and C++ libraries and modules on its own
+        #[arg(long)]
+        cmake: bool,
+        /// Also write MODULE.bazel and BUILD.bazel for the C and C++ libraries
+        #[arg(long)]
+        bazel: bool,
     },
     /// Build, then write a CycloneDX software bill of materials (sbom.cdx.json)
     Sbom {
@@ -238,7 +244,13 @@ fn main() -> ExitCode {
         } => run::run(file, args, *yes, *wasm),
         Command::Build { path, yes, wasm } => run::build(path, *yes, *wasm),
         Command::Package { path, out, yes } => package::run(path, out.as_deref(), *yes),
-        Command::Eject { path, out, yes } => eject::run(path, out.as_deref(), *yes),
+        Command::Eject {
+            path,
+            out,
+            yes,
+            cmake,
+            bazel,
+        } => eject::run(path, out.as_deref(), *yes, *cmake, *bazel),
         Command::Sbom { path, out, yes } => sbom::run(path, out.as_deref(), *yes),
         Command::Check { path, json } => check::run(path, *json),
         Command::Doctor { path, yes } => doctor::run(path, *yes),

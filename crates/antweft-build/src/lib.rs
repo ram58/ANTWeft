@@ -202,6 +202,8 @@ pub fn build(
         )
     })?;
     let native = core::NativeCore::plan(root, modules, &py_dir, &rust_abi, cgo, !py_exports.is_empty())?;
+    let export_names: Vec<&str> = py_exports.iter().map(|e| e.name.as_str()).collect();
+    write_native_manifest(root, &build_dir, modules, native.as_ref(), &export_names)?;
     let mut keep = native.as_ref().map(core::NativeCore::files).unwrap_or_default();
     if modules.iter().any(|m| m.lang == Lang::Go) {
         keep.push(go::library_name(&go::library_stem(root, modules)));
@@ -851,6 +853,78 @@ fn user_rustflags() -> Option<Vec<String>> {
     std::env::var("RUSTFLAGS")
         .ok()
         .map(|f| f.split_whitespace().map(String::from).collect())
+}
+
+/// `.antweft/build/native.json`: the shared native core as `antweft eject` rebuilds it without
+/// Antweft: each library in link order (its kind, source, C++ standard, and the libraries it
+/// uses), and each Rust C-ABI library with its shim crate. Removed when there's no core.
+fn write_native_manifest(
+    root: &Path,
+    build_dir: &Path,
+    modules: &[Module],
+    native: Option<&core::NativeCore>,
+    exports: &[&str],
+) -> Result<(), BuildError> {
+    let path = build_dir.join("native.json");
+    let Some(n) = native else {
+        let _ = std::fs::remove_file(&path);
+        return Ok(());
+    };
+    let has_exports = n.c_names().any(|l| l == core::EXPORTS_LIB);
+    let mut libs = Vec::new();
+    for (module, lib) in &n.c_libs {
+        if module.is_empty() {
+            libs.push(serde_json::json!({"lib": lib, "kind": "exports"}));
+            continue;
+        }
+        let Some(m) = modules.iter().find(|m| &m.name == module) else {
+            continue;
+        };
+        let cpp = c::is_cpp(&m.path);
+        let text = std::fs::read_to_string(root.join(&m.path)).unwrap_or_default();
+        let classes = cpp
+            && c::cpp_header(root, &m.path)
+                .and_then(|h| std::fs::read_to_string(root.join(h)).ok())
+                .is_some_and(|h| cpp::classes(&h).iter().any(|k| k.constructor.is_some()));
+        let mut uses: Vec<String> = n
+            .c_uses
+            .iter()
+            .find(|(mm, _)| mm == module)
+            .map(|(_, u)| u.clone())
+            .unwrap_or_default();
+        // The exported Python functions' library, when the file names one of them.
+        let names_one = exports.iter().any(|e| {
+            text.match_indices(e).any(|(i, _)| {
+                let ident = |c: char| c.is_alphanumeric() || c == '_';
+                !text[..i].chars().next_back().is_some_and(ident)
+                    && !text[i + e.len()..].chars().next().is_some_and(ident)
+            })
+        });
+        if has_exports && names_one {
+            uses.push(core::EXPORTS_LIB.to_string());
+        }
+        libs.push(serde_json::json!({
+            "lib": lib,
+            "module": module,
+            "kind": if cpp { "cpp" } else { "c" },
+            "source": antweft_core::project::display(&m.path),
+            "header": c::cpp_header(root, &m.path).map(|h| antweft_core::project::display(&h)),
+            "std": cpp.then(|| c::cpp_std(&text)),
+            "classes": classes,
+            "uses": uses,
+        }));
+    }
+    let rust: Vec<serde_json::Value> = n
+        .rust_libs
+        .iter()
+        .filter_map(|(module, lib)| {
+            let names = Names::new(module)?;
+            Some(serde_json::json!({"module": module, "lib": lib, "shim": names.shim_crate, "file": n.file(lib)}))
+        })
+        .collect();
+    let text =
+        serde_json::to_string_pretty(&serde_json::json!({"libs": libs, "rust": rust})).expect("serializes");
+    write_if_changed(&path, &text)
 }
 
 /// rustflags for the shared native core: where the C libraries are, which to link, and an rpath

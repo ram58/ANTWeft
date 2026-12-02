@@ -12,8 +12,11 @@
 //! <out>/typings/         the type stubs
 //! ```
 //!
-//! `pip install <out>` builds it with the system's C compiler (setuptools'), Rust and Go. Not yet:
-//! projects whose files call each other through the shared C core, and Wasm builds.
+//! `pip install <out>` builds it with the system's C compiler (setuptools'), Rust and Go. A project
+//! with a shared native core (files calling each other, C++ classes, `@antweft.export`) also gets
+//! `CMakeLists.txt`, which `setup.py` runs first for the C and C++ libraries (`cmake` comes from
+//! PyPI as a build requirement). `--cmake` writes it for any project; `--bazel` adds Bazel files
+//! for the C and C++ libraries. Not yet: Wasm builds.
 
 use crate::report::Report;
 use antweft_core::{Lang, project};
@@ -33,7 +36,7 @@ const SKIP: &[&str] = &[
     "typings",
 ];
 
-pub fn run(path: &Path, out: Option<&Path>, yes: bool) -> ExitCode {
+pub fn run(path: &Path, out: Option<&Path>, yes: bool, cmake: bool, bazel: bool) -> ExitCode {
     let folder = if path.is_file() {
         path.parent()
             .filter(|p| !p.as_os_str().is_empty())
@@ -71,7 +74,7 @@ pub fn run(path: &Path, out: Option<&Path>, yes: bool) -> ExitCode {
     if let Err(code) = crate::run::prepare(&root, yes, false) {
         return code;
     }
-    match eject(&root, &dest) {
+    match eject(&root, &dest, cmake, bazel) {
         Ok(modules) => {
             eprintln!(
                 "Ejected {} to {}. Build it without Antweft: `pip install {}`.",
@@ -133,7 +136,7 @@ fn copy_tree(from: &Path, to: &Path, skip_also: &Path) -> Result<(), Failure> {
     Ok(())
 }
 
-fn eject(root: &Path, dest: &Path) -> Result<Vec<String>, Failure> {
+fn eject(root: &Path, dest: &Path, want_cmake: bool, want_bazel: bool) -> Result<Vec<String>, Failure> {
     let hidden = root.join(".antweft");
     let found = project::discover(root).map_err(|e| io(e, root))?;
     let libraries: serde_json::Map<String, serde_json::Value> =
@@ -142,17 +145,12 @@ fn eject(root: &Path, dest: &Path) -> Result<Vec<String>, Failure> {
             .and_then(|t| serde_json::from_str(&t).ok())
             .unwrap_or_default();
     let go_modules: Vec<&project::SourceFile> = found.files.iter().filter(|f| f.lang == Lang::Go).collect();
-    // Anything in `_libraries.json` that isn't a Go module is the shared C core.
-    if libraries
-        .keys()
-        .any(|k| !go_modules.iter().any(|f| &f.module == k))
-    {
-        return Err((
-            "this project's files call each other through the shared C core, which eject doesn't support yet"
-                .into(),
-            "use `antweft package` for a wheel, or keep building with Antweft".into(),
-        ));
-    }
+    // The shared native core, as the build recorded it.
+    let native: serde_json::Value = std::fs::read_to_string(hidden.join("build").join("native.json"))
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_else(|| serde_json::json!({"libs": [], "rust": []}));
+    let core_libs: Vec<serde_json::Value> = native["libs"].as_array().cloned().unwrap_or_default();
     let root_s = root.to_string_lossy().into_owned();
     let sep = std::path::MAIN_SEPARATOR;
 
@@ -219,10 +217,15 @@ fn eject(root: &Path, dest: &Path) -> Result<Vec<String>, Failure> {
             }
         }
         // The shared Go library's stem: `libantweft_go_x.dylib` → `antweft_go_x`.
-        go_stem = libraries.values().next().and_then(|v| v.as_str()).map(|f| {
-            let f = f.strip_prefix("lib").unwrap_or(f);
-            f.rsplit_once('.').map_or(f, |(s, _)| s).to_string()
-        });
+        // Looked up by a Go module's name: the map lists the native core's libraries too.
+        go_stem = go_modules
+            .iter()
+            .find_map(|f| libraries.get(&f.module))
+            .and_then(|v| v.as_str())
+            .map(|f| {
+                let f = f.strip_prefix("lib").unwrap_or(f);
+                f.rsplit_once('.').map_or(f, |(s, _)| s).to_string()
+            });
     }
 
     // ext/: each module's extension source.
@@ -232,6 +235,49 @@ fn eject(root: &Path, dest: &Path) -> Result<Vec<String>, Failure> {
         let text = std::fs::read_to_string(&c).map_err(|e| io(e, &c))?;
         write(&dest.join("ext").join(format!("{}.c", f.module)), &text)?;
         modules.push(f.module.clone());
+    }
+
+    // The shared native core's generated sources, and the C stand-in headers cgo reads.
+    for l in &core_libs {
+        match l["kind"].as_str() {
+            Some("exports") => {
+                let from = hidden.join("build").join("antweft_exports.c");
+                let text = std::fs::read_to_string(&from).map_err(|e| io(e, &from))?;
+                write(&dest.join("ext").join("antweft_exports.c"), &text)?;
+            }
+            Some("cpp") if l["classes"].as_bool() == Some(true) => {
+                let header = l["header"].as_str().unwrap_or_default();
+                let text =
+                    std::fs::read_to_string(root.join(header)).map_err(|e| io(e, &root.join(header)))?;
+                let classes = antweft_build::cpp::classes(&text);
+                let module = l["module"].as_str().unwrap_or_default();
+                write(
+                    &dest.join("ext").join(format!("{module}.classes.cpp")),
+                    &antweft_build::cpp::cpp_wrappers(&format!("../src/{header}"), &classes),
+                )?;
+            }
+            _ => {}
+        }
+    }
+    let shims = hidden.join("cshims");
+    if shims.is_dir() {
+        copy_tree(&shims, &dest.join("cshims"), &dest_resolved)?;
+    }
+    let c_modules: Vec<&project::SourceFile> = found.files.iter().filter(|f| f.lang == Lang::C).collect();
+    let name = root
+        .file_name()
+        .map_or_else(|| "project".to_string(), |n| n.to_string_lossy().into_owned());
+    let uses_cmake = !core_libs.is_empty();
+    if uses_cmake || want_cmake {
+        write(
+            &dest.join("CMakeLists.txt"),
+            &cmake_lists(&name, &core_libs, &c_modules),
+        )?;
+    }
+    if want_bazel {
+        let (module, build) = bazel_files(&name, &core_libs, &c_modules);
+        write(&dest.join("MODULE.bazel"), &module)?;
+        write(&dest.join("BUILD.bazel"), &build)?;
     }
 
     // antweft/: the runtime package, and typings/.
@@ -246,13 +292,10 @@ fn eject(root: &Path, dest: &Path) -> Result<Vec<String>, Failure> {
         copy_tree(&typings, &dest.join("typings"), &dest_resolved)?;
     }
 
-    let name = root
-        .file_name()
-        .map_or_else(|| "project".to_string(), |n| n.to_string_lossy().into_owned());
-    write(&dest.join("pyproject.toml"), &pyproject(&name))?;
+    write(&dest.join("pyproject.toml"), &pyproject(&name, uses_cmake))?;
     write(
         &dest.join("setup.py"),
-        &setup_py(&found.files, go_stem.as_deref()),
+        &setup_py(&found.files, go_stem.as_deref(), &native),
     )?;
     write(&dest.join("README.md"), &readme(&name, &modules))?;
     // When it's inside the project, Antweft mustn't scan its copies as more modules.
@@ -281,16 +324,18 @@ fn walk(dir: &Path) -> Result<Vec<PathBuf>, Failure> {
     Ok(out)
 }
 
-fn pyproject(name: &str) -> String {
+fn pyproject(name: &str, cmake: bool) -> String {
     let name: String = name
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
         .collect();
     format!(
         "# Ejected from Antweft {}. Yours now: edit freely.\n\
-         [build-system]\nrequires = [\"setuptools>=68\"]\nbuild-backend = \"setuptools.build_meta\"\n\n\
+         [build-system]\nrequires = [\"setuptools>=68\"{}]\nbuild-backend = \"setuptools.build_meta\"\n\n\
          [project]\nname = \"{name}\"\nversion = \"0.0.0\"\nrequires-python = \">=3.11\"\n",
-        crate::VERSION
+        crate::VERSION,
+        // CMake builds the shared native core's C and C++ libraries.
+        if cmake { ", \"cmake>=3.20\"" } else { "" }
     )
 }
 
@@ -298,26 +343,63 @@ fn py_str(s: &str) -> String {
     serde_json::to_string(s).expect("a string")
 }
 
-fn setup_py(files: &[project::SourceFile], go_stem: Option<&str>) -> String {
+fn setup_py(files: &[project::SourceFile], go_stem: Option<&str>, native: &serde_json::Value) -> String {
+    let libs = native["libs"].as_array().cloned().unwrap_or_default();
+    let rust_libs = native["rust"].as_array().cloned().unwrap_or_default();
+    let lib_of = |m: &str, list: &[serde_json::Value]| {
+        list.iter()
+            .find(|l| l["module"].as_str() == Some(m))
+            .and_then(|l| l["lib"].as_str())
+            .map(String::from)
+    };
+    let c_lib_names: Vec<String> = libs
+        .iter()
+        .filter_map(|l| l["lib"].as_str().map(String::from))
+        .collect();
     let mut exts = String::new();
     for f in files {
         let m = &f.module;
         let src = format!("src/{}", project::display(&f.path));
         let line = match f.lang {
-            Lang::Rust => format!("    rust_extension({}),\n", py_str(m)),
-            Lang::C => {
-                let dir = Path::new(&src)
-                    .parent()
-                    .map(|p| p.to_string_lossy().replace('\\', "/"))
-                    .unwrap_or_default();
-                format!(
-                    "    Extension({}, sources=[{}, {}], include_dirs=[{}]),\n",
+            // A file exporting C functions: its module links that one library (shims included).
+            Lang::Rust => match lib_of(m, &rust_libs) {
+                Some(lib) => format!(
+                    "    with_libs(Extension({}, sources=[{}]), [{}]),\n",
                     py_str(m),
                     py_str(&format!("ext/{m}.c")),
-                    py_str(&src),
-                    py_str(&dir)
-                )
-            }
+                    py_str(&lib)
+                ),
+                None => format!(
+                    "    with_libs(rust_extension({}), [{}]),\n",
+                    py_str(m),
+                    c_lib_names
+                        .iter()
+                        .map(|l| py_str(l))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+            },
+            Lang::C => match lib_of(m, &libs) {
+                Some(lib) => format!(
+                    "    with_libs(Extension({}, sources=[{}]), [{}]),\n",
+                    py_str(m),
+                    py_str(&format!("ext/{m}.c")),
+                    py_str(&lib)
+                ),
+                None => {
+                    let dir = Path::new(&src)
+                        .parent()
+                        .map(|p| p.to_string_lossy().replace('\\', "/"))
+                        .unwrap_or_default();
+                    format!(
+                        "    Extension({}, sources=[{}, {}], include_dirs=[{}]),\n",
+                        py_str(m),
+                        py_str(&format!("ext/{m}.c")),
+                        py_str(&src),
+                        py_str(&dir)
+                    )
+                }
+            },
             Lang::Go => format!(
                 "    Extension({}, sources=[{}]),\n",
                 py_str(m),
@@ -336,11 +418,16 @@ fn setup_py(files: &[project::SourceFile], go_stem: Option<&str>) -> String {
             .collect::<Vec<_>>()
             .join(", ")
     );
+    let native_json =
+        serde_json::to_string(&serde_json::json!({"libs": libs, "rust": rust_libs})).expect("json");
     format!(
         r#"# Ejected from Antweft {version}. Yours now: edit freely.
 #
-# `pip install .` runs cargo (the Rust modules' shims, rust/) and go (the shared Go library,
-# go/), then compiles each module's extension (ext/) with setuptools' C compiler.
+# `pip install .` builds the shared native core's C and C++ libraries with CMake (CMakeLists.txt),
+# runs cargo (the Rust modules' shims, rust/) and go (the shared Go library, go/), then compiles
+# each module's extension (ext/) with setuptools' C compiler. Every library goes next to the
+# modules, and they find each other there.
+import json
 import os
 import re
 import shutil
@@ -351,24 +438,59 @@ from setuptools import Extension, setup
 from setuptools.command.build_ext import build_ext
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+WINDOWS = sys.platform == "win32"
+MACOS = sys.platform == "darwin"
 # The Rust and Go libraries are built for this machine only; a universal2 macOS Python would
 # otherwise also link an x86_64 (or arm64) slice they don't have.
-if sys.platform == "darwin" and "ARCHFLAGS" not in os.environ:
+if MACOS and "ARCHFLAGS" not in os.environ:
     import platform
     os.environ["ARCHFLAGS"] = "-arch " + platform.machine()
 GO_STEM = {go}
 RUST_STATIC_LIBS = []  # filled from rustc's native-static-libs note
 RUST_MODULES = {rust_modules}
+# The shared native core: C and C++ libraries in link order, and Rust C-ABI libraries.
+NATIVE = json.loads({native_json})
+RPATH = "-Wl,-rpath,@loader_path" if MACOS else "-Wl,-rpath,$ORIGIN"
 
 
 def staticlib(module):
     name = "antweft_shim_" + module
     release = os.path.join(HERE, "rust", "target", "release")
-    return os.path.join(release, name + ".lib" if sys.platform == "win32" else "lib" + name + ".a")
+    return os.path.join(release, name + ".lib" if WINDOWS else "lib" + name + ".a")
 
 
 def rust_extension(module):
     return Extension(module, sources=["ext/" + module + ".c"], extra_objects=[staticlib(module)])
+
+
+def with_libs(ext, libs):
+    ext.antweft_libs = libs
+    return ext
+
+
+def rust_lib(lib):
+    return next((r for r in NATIVE["rust"] if r["lib"] == lib), None)
+
+
+def lib_file(lib):
+    """The library's file, as Antweft names it."""
+    r = rust_lib(lib)
+    if r and WINDOWS:
+        return r["file"]
+    return "lib" + lib + (".dll" if WINDOWS else ".dylib" if MACOS else ".so")
+
+
+def import_lib(lib):
+    """What a linker is given for `lib` on Windows: its import library."""
+    r = rust_lib(lib)
+    return r["shim"] + ".dll.lib" if r else "lib" + lib + ".lib"
+
+
+def link_name(lib):
+    """`lib` for setuptools' `libraries`."""
+    if WINDOWS:
+        return import_lib(lib)[: -len(".lib")]
+    return lib
 
 
 class Build(build_ext):
@@ -380,42 +502,113 @@ class Build(build_ext):
         super().build_extensions()
 
     def run(self):
+        out = os.path.abspath(self.build_lib)
+        os.makedirs(out, exist_ok=True)
+        if NATIVE["libs"]:
+            self.cmake(out)
         if os.path.isdir(os.path.join(HERE, "rust")):
-            # Panic locations name the user's file (`fast.rs:12`), as under Antweft.
-            remap = " ".join("--remap-path-prefix=user-%s/../../src/=" % m for m in RUST_MODULES)
-            flags = os.environ.get("RUSTFLAGS", "") + " --print=native-static-libs " + remap
-            env = dict(os.environ, RUSTFLAGS=flags.strip(), CARGO_TERM_COLOR="never")
-            out = subprocess.run(
-                ["cargo", "build", "--release", "--manifest-path", os.path.join(HERE, "rust", "Cargo.toml"),
-                 "--target-dir", os.path.join(HERE, "rust", "target")],
-                env=env, stderr=subprocess.PIPE, text=True,
-            )
-            sys.stderr.write(out.stderr)
-            if out.returncode:
-                raise SystemExit("cargo build failed")
-            plain = re.sub(r"\x1b\[[0-9;]*m", "", out.stderr)  # no colour codes in link flags
-            notes = re.findall(r"native-static-libs: (.*)", plain)
-            if notes:
-                RUST_STATIC_LIBS[:] = sorted(set(notes[-1].split()), key=notes[-1].split().index)
-            for ext in self.extensions:
-                if any(o.endswith((".a", ".lib")) for o in ext.extra_objects):
-                    ext.extra_link_args += RUST_STATIC_LIBS
+            self.cargo(out)
+        # Each module finds the libraries it links next to itself.
+        for ext in self.extensions:
+            libs = getattr(ext, "antweft_libs", [])
+            if libs:
+                ext.library_dirs = list(ext.library_dirs or []) + [out]
+                ext.libraries = list(ext.libraries or []) + [link_name(lib) for lib in libs]
+                if not WINDOWS:
+                    ext.extra_link_args = list(ext.extra_link_args or []) + [RPATH]
         super().run()
         if GO_STEM:
-            lib = GO_STEM + ".dll" if sys.platform == "win32" else (
-                "lib" + GO_STEM + (".dylib" if sys.platform == "darwin" else ".so"))
-            dest = os.path.join(os.path.abspath(self.build_lib), lib)
-            env = dict(os.environ, CGO_ENABLED="1", GOFLAGS="-mod=mod")
-            subprocess.check_call(
-                ["go", "build", "-buildmode=c-shared", "-trimpath", "-buildvcs=false", "-o", dest, "./main"],
-                cwd=os.path.join(HERE, "go"), env=env,
-            )
-            # The extensions load the Go library from their own folder.
-            for leftover in (os.path.splitext(dest)[0] + ".h",):
-                if os.path.exists(leftover):
-                    os.remove(leftover)
-            if self.inplace:
-                shutil.copy(dest, HERE)
+            self.go(out)
+        if self.inplace:
+            for lib in [l["lib"] for l in NATIVE["libs"]] + [r["lib"] for r in NATIVE["rust"]]:
+                shutil.copy(os.path.join(out, lib_file(lib)), HERE)
+
+    def cmake(self, out):
+        build = os.path.join(os.path.abspath(self.build_temp), "cmake")
+        os.makedirs(build, exist_ok=True)
+        cmake = shutil.which("cmake") or "cmake"
+        config = [cmake, "-S", HERE, "-B", build, "-DCMAKE_BUILD_TYPE=Release", "-DANTWEFT_OUT=" + out,
+                  "-DANTWEFT_EXTENSIONS=OFF", "-DPython_EXECUTABLE=" + sys.executable]
+        if MACOS:
+            import platform
+            config.append("-DCMAKE_OSX_ARCHITECTURES=" + platform.machine())
+        subprocess.check_call(config)
+        subprocess.check_call([cmake, "--build", build, "--config", "Release", "--parallel"])
+
+    def cargo(self, out):
+        # Panic locations name the user's file (`fast.rs:12`), as under Antweft.
+        flags = os.environ.get("RUSTFLAGS", "").split() + ["--print=native-static-libs"]
+        flags += ["--remap-path-prefix=user-%s/../../src/=" % m for m in RUST_MODULES]
+        # Rust links the C and C++ libraries it calls, by full path (by import library on Windows).
+        if NATIVE["libs"]:
+            flags += ["-L", "native=" + out]
+            for l in NATIVE["libs"]:
+                if WINDOWS:
+                    flags += ["-l", "dylib=lib" + l["lib"]]
+                else:
+                    flags += ["-C", "link-arg=" + os.path.join(out, lib_file(l["lib"]))]
+            if not WINDOWS:
+                flags += ["-C", "link-arg=" + RPATH]
+        env = dict(os.environ, CARGO_ENCODED_RUSTFLAGS="\x1f".join(flags), CARGO_TERM_COLOR="never")
+        env.pop("RUSTFLAGS", None)
+        result = subprocess.run(
+            ["cargo", "build", "--release", "--manifest-path", os.path.join(HERE, "rust", "Cargo.toml"),
+             "--target-dir", os.path.join(HERE, "rust", "target")],
+            env=env, stderr=subprocess.PIPE, text=True,
+        )
+        sys.stderr.write(result.stderr)
+        if result.returncode:
+            raise SystemExit("cargo build failed")
+        plain = re.sub(r"\x1b\[[0-9;]*m", "", result.stderr)  # no colour codes in link flags
+        notes = re.findall(r"native-static-libs: (.*)", plain)
+        if notes:
+            RUST_STATIC_LIBS[:] = sorted(set(notes[-1].split()), key=notes[-1].split().index)
+        for ext in self.extensions:
+            if any(o.endswith((".a", ".lib")) for o in ext.extra_objects):
+                ext.extra_link_args = list(ext.extra_link_args or []) + RUST_STATIC_LIBS
+        # A Rust file exporting C functions: its library (shims included), named as Antweft names it.
+        release = os.path.join(HERE, "rust", "target", "release")
+        for r in NATIVE["rust"]:
+            shim = r["shim"]
+            if WINDOWS:
+                shutil.copy(os.path.join(release, shim + ".dll"), os.path.join(out, r["file"]))
+                shutil.copy(os.path.join(release, shim + ".dll.lib"), os.path.join(out, shim + ".dll.lib"))
+                continue
+            built = os.path.join(release, "lib" + shim + (".dylib" if MACOS else ".so"))
+            dest = os.path.join(out, lib_file(r["lib"]))
+            shutil.copy(built, dest)
+            if MACOS:
+                subprocess.check_call(["install_name_tool", "-id", "@rpath/" + os.path.basename(dest), dest])
+
+    def go(self, out):
+        lib = GO_STEM + ".dll" if WINDOWS else "lib" + GO_STEM + (".dylib" if MACOS else ".so")
+        dest = os.path.join(out, lib)
+        # cgo finds the project's headers (and C stand-ins for C++'s), and links the core's libraries.
+        dirs = {{os.path.join(HERE, "cshims")}}
+        for folder, _, names in os.walk(os.path.join(HERE, "src")):
+            if any(n.endswith((".h", ".hh", ".hpp")) for n in names):
+                dirs.add(folder)
+        cflags = os.environ.get("CGO_CFLAGS", "-O2 -g") + "".join(' "-I%s"' % d for d in sorted(dirs))
+        ldflags = os.environ.get("CGO_LDFLAGS", "-O2 -g")
+        core = [l["lib"] for l in NATIVE["libs"]] + [r["lib"] for r in NATIVE["rust"]]
+        for name in core:
+            if WINDOWS:
+                ldflags += ' "%s"' % os.path.join(out, import_lib(name))
+            else:
+                ldflags += ' "-L%s" "-l%s"' % (out, name)
+        if core and not WINDOWS:
+            ldflags += " " + RPATH
+        env = dict(os.environ, CGO_ENABLED="1", GOFLAGS="-mod=mod", CGO_CFLAGS=cflags, CGO_LDFLAGS=ldflags)
+        subprocess.check_call(
+            ["go", "build", "-buildmode=c-shared", "-trimpath", "-buildvcs=false", "-o", dest, "./main"],
+            cwd=os.path.join(HERE, "go"), env=env,
+        )
+        # The extensions load the Go library from their own folder.
+        header = os.path.splitext(dest)[0] + ".h"
+        if os.path.exists(header):
+            os.remove(header)
+        if self.inplace:
+            shutil.copy(dest, HERE)
 
 
 setup(
@@ -428,6 +621,7 @@ setup(
 "#,
         version = crate::VERSION,
         rust_modules = rust_modules,
+        native_json = py_str(&native_json),
     )
 }
 
@@ -445,4 +639,260 @@ fn readme(name: &str, modules: &[String]) -> String {
          - `typings/`: type stubs for editors.\n",
         modules.join(", ")
     )
+}
+
+/// The C++ standard as CMake's number: `c++17` → (17, false), `gnu++20` → (20, true).
+fn cxx_standard(std: &str) -> (String, bool) {
+    let gnu = std.starts_with("gnu");
+    let n = std.trim_start_matches("gnu++").trim_start_matches("c++");
+    let n = match n {
+        "2a" => "20",
+        "2b" | "2c" => "23",
+        "1z" => "17",
+        n => n,
+    };
+    (n.to_string(), gnu)
+}
+
+/// `CMakeLists.txt`: the shared native core's libraries (named `lib<name>` everywhere, beside
+/// each other, finding each other by rpath), and with `ANTWEFT_EXTENSIONS` (on by default) the C
+/// and C++ modules' Python extensions. `setup.py` builds only the libraries with it.
+fn cmake_lists(name: &str, libs: &[serde_json::Value], c_modules: &[&project::SourceFile]) -> String {
+    use std::fmt::Write as _;
+    let target = |s: &str| format!("aw_{}", s.replace(['-', '.'], "_"));
+    let mut s = format!(
+        "# Ejected from Antweft {version}. Yours now: edit freely.\n\
+         # The C and C++ libraries every language links (lib<name>, beside each other), and the C and C++\n\
+         # modules' Python extensions. setup.py builds the libraries with this, then Rust, Go and Python.\n\
+         cmake_minimum_required(VERSION 3.20)\nproject({proj} LANGUAGES C CXX)\n\n\
+         option(ANTWEFT_EXTENSIONS \"Also build the C and C++ modules' Python extensions\" ON)\n\
+         if(NOT ANTWEFT_OUT)\n  set(ANTWEFT_OUT \"${{CMAKE_BINARY_DIR}}/out\")\nendif()\n\
+         set(CMAKE_POSITION_INDEPENDENT_CODE ON)\n\
+         set(CMAKE_WINDOWS_EXPORT_ALL_SYMBOLS ON)\n\
+         set(CMAKE_SHARED_LIBRARY_PREFIX \"lib\")\nset(CMAKE_IMPORT_LIBRARY_PREFIX \"lib\")\n\
+         set(CMAKE_MACOSX_RPATH ON)\nset(CMAKE_BUILD_WITH_INSTALL_NAME_DIR ON)\nset(CMAKE_INSTALL_NAME_DIR \"@rpath\")\n\
+         if(APPLE)\n  set(CMAKE_BUILD_RPATH \"@loader_path\")\nelseif(UNIX)\n  set(CMAKE_BUILD_RPATH \"$ORIGIN\")\nendif()\n\
+         foreach(kind LIBRARY RUNTIME ARCHIVE)\n  set(CMAKE_${{kind}}_OUTPUT_DIRECTORY \"${{ANTWEFT_OUT}}\")\n\
+         \x20 foreach(cfg DEBUG RELEASE RELWITHDEBINFO MINSIZEREL)\n    set(CMAKE_${{kind}}_OUTPUT_DIRECTORY_${{cfg}} \"${{ANTWEFT_OUT}}\")\n\
+         \x20 endforeach()\nendforeach()\n\
+         find_package(Python 3.11 COMPONENTS Interpreter Development.Module REQUIRED)\n",
+        version = crate::VERSION,
+        proj = name
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+            .collect::<String>(),
+    );
+    for l in libs {
+        let lib = l["lib"].as_str().unwrap_or_default();
+        let t = target(lib);
+        match l["kind"].as_str() {
+            Some("exports") => {
+                let _ = write!(
+                    s,
+                    "\n# The @antweft.export Python functions, for native code to call by name.\n\
+                     add_library({t} SHARED ext/antweft_exports.c)\nset_target_properties({t} PROPERTIES OUTPUT_NAME {lib} C_STANDARD 11)\n\
+                     target_link_libraries({t} PRIVATE Python::Module)\n"
+                );
+            }
+            Some(kind) => {
+                let source = l["source"].as_str().unwrap_or_default();
+                let dir = Path::new(source)
+                    .parent()
+                    .map(project::display)
+                    .unwrap_or_default();
+                let mut srcs = vec![format!("src/{source}")];
+                if l["classes"].as_bool() == Some(true) {
+                    srcs.push(format!(
+                        "ext/{}.classes.cpp",
+                        l["module"].as_str().unwrap_or_default()
+                    ));
+                }
+                let _ = write!(
+                    s,
+                    "\nadd_library({t} SHARED {})\nset_target_properties({t} PROPERTIES OUTPUT_NAME {lib})\n\
+                     target_include_directories({t} PRIVATE \"src/{dir}\")\n",
+                    srcs.join(" ")
+                );
+                if kind == "cpp" {
+                    let (n, gnu) = cxx_standard(l["std"].as_str().unwrap_or("c++20"));
+                    let _ = writeln!(
+                        s,
+                        "set_target_properties({t} PROPERTIES CXX_STANDARD {n} CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS {})",
+                        if gnu { "ON" } else { "OFF" }
+                    );
+                }
+                let uses: Vec<String> = l["uses"]
+                    .as_array()
+                    .map(|u| u.iter().filter_map(|x| x.as_str()).map(target).collect())
+                    .unwrap_or_default();
+                if !uses.is_empty() {
+                    let _ = writeln!(s, "target_link_libraries({t} PRIVATE {})", uses.join(" "));
+                }
+            }
+            None => {}
+        }
+    }
+    // The C and C++ modules' extensions: each links its library, or compiles its file in.
+    if !c_modules.is_empty() {
+        s.push_str("\nif(ANTWEFT_EXTENSIONS)\n");
+        for f in c_modules {
+            let m = &f.module;
+            let lib = libs.iter().find(|l| l["module"].as_str() == Some(m.as_str()));
+            let t = format!("aw_module_{m}");
+            let src = project::display(&f.path);
+            let dir = f.path.parent().map(project::display).unwrap_or_default();
+            let sources = match lib {
+                Some(_) => format!("ext/{m}.c"),
+                None => format!("ext/{m}.c src/{src}"),
+            };
+            let _ = write!(
+                s,
+                "  Python_add_library({t} MODULE WITH_SOABI {sources})\n\
+                 \x20 set_target_properties({t} PROPERTIES OUTPUT_NAME {m} PREFIX \"\" C_STANDARD 11)\n\
+                 \x20 target_include_directories({t} PRIVATE \"src/{dir}\")\n"
+            );
+            if let Some(l) = lib {
+                let _ = writeln!(
+                    s,
+                    "  target_link_libraries({t} PRIVATE {})",
+                    target(l["lib"].as_str().unwrap_or_default())
+                );
+            }
+        }
+        s.push_str("endif()\n");
+    }
+    s
+}
+
+/// One C or C++ file as Bazel builds it.
+struct BazelLib {
+    lib: String,
+    source: String,
+    cpp: bool,
+    std: Option<String>,
+    uses: Vec<String>,
+    /// It calls `@antweft.export` functions, so it needs Python's headers: left to setup.py.
+    calls_python: bool,
+    /// Its C++ classes' generated `extern "C"` functions.
+    wrappers: Option<String>,
+}
+
+/// `MODULE.bazel` and `BUILD.bazel` for the C and C++ libraries: a `cc_library` per file and a
+/// `cc_shared_library` named as Antweft names it. The Python extensions, Rust and Go stay with
+/// setup.py; a library calling `@antweft.export` functions needs Python's headers, so it isn't
+/// described here.
+fn bazel_files(
+    name: &str,
+    libs: &[serde_json::Value],
+    c_modules: &[&project::SourceFile],
+) -> (String, String) {
+    use std::fmt::Write as _;
+    let module = format!(
+        "# Ejected from Antweft {}. Yours now: edit freely.\nmodule(name = \"{}\")\n\nbazel_dep(name = \"rules_cc\", version = \"0.1.1\")\n",
+        crate::VERSION,
+        name.chars()
+            .map(|c| if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '_'
+            })
+            .collect::<String>()
+    );
+    let mut b = format!(
+        "# Ejected from Antweft {}. Yours now: edit freely.\n# The project's C and C++ files as libraries; setup.py builds the Python modules.\n\
+         load(\"@rules_cc//cc:defs.bzl\", \"cc_library\", \"cc_shared_library\")\n",
+        crate::VERSION
+    );
+    let headers = "glob([\"src/**/*.h\", \"src/**/*.hh\", \"src/**/*.hpp\"])";
+    // Every C or C++ file: as the core describes it, or a plain module's file on its own.
+    let mut entries: Vec<BazelLib> = Vec::new();
+    for l in libs {
+        let Some(kind @ ("c" | "cpp")) = l["kind"].as_str() else {
+            continue;
+        };
+        let uses: Vec<String> = l["uses"]
+            .as_array()
+            .map(|u| {
+                u.iter()
+                    .filter_map(|x| x.as_str())
+                    .filter(|u| *u != "antweft_exports")
+                    .map(String::from)
+                    .collect()
+            })
+            .unwrap_or_default();
+        entries.push(BazelLib {
+            lib: l["lib"].as_str().unwrap_or_default().to_string(),
+            source: l["source"].as_str().unwrap_or_default().to_string(),
+            cpp: kind == "cpp",
+            std: l["std"].as_str().map(String::from),
+            uses,
+            calls_python: l["uses"]
+                .as_array()
+                .is_some_and(|u| u.iter().any(|x| x == "antweft_exports")),
+            wrappers: (l["classes"].as_bool() == Some(true))
+                .then(|| format!("ext/{}.classes.cpp", l["module"].as_str().unwrap_or_default())),
+        });
+    }
+    for f in c_modules {
+        if !entries.iter().any(|e| e.source == project::display(&f.path)) {
+            entries.push(BazelLib {
+                lib: f.module.clone(),
+                source: project::display(&f.path),
+                cpp: antweft_build::is_cpp(&f.path),
+                std: None,
+                uses: Vec::new(),
+                calls_python: false,
+                wrappers: None,
+            });
+        }
+    }
+    for BazelLib {
+        lib,
+        source,
+        cpp,
+        std,
+        uses,
+        calls_python,
+        wrappers,
+    } in entries
+    {
+        if calls_python {
+            let _ = writeln!(
+                b,
+                "\n# lib{lib} calls @antweft.export Python functions: built by setup.py (CMake), not here."
+            );
+            continue;
+        }
+        let dir = Path::new(&source)
+            .parent()
+            .map(project::display)
+            .unwrap_or_default();
+        let include = if dir.is_empty() {
+            "src".to_string()
+        } else {
+            format!("src/{dir}")
+        };
+        let mut srcs = vec![format!("\"src/{source}\"")];
+        if let Some(w) = wrappers {
+            srcs.push(format!("\"{w}\""));
+        }
+        let copts = match (cpp, std) {
+            (true, Some(s)) => format!("\n    copts = [\"-std={s}\"],"),
+            (true, None) => "\n    copts = [\"-std=c++20\"],".to_string(),
+            _ => String::new(),
+        };
+        let deps: Vec<String> = uses.iter().map(|u| format!("\":{u}\"")).collect();
+        let _ = write!(
+            b,
+            "\ncc_library(\n    name = \"{lib}\",\n    srcs = [{}],\n    hdrs = {headers},\n    includes = [\"{include}\"],{copts}\n    deps = [{}],\n)\n\n\
+             cc_shared_library(\n    name = \"lib{lib}\",\n    deps = [\":{lib}\"],\n    dynamic_deps = [{}],\n)\n",
+            srcs.join(", "),
+            deps.join(", "),
+            uses.iter()
+                .map(|u| format!("\":lib{u}\""))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
+    (module, b)
 }

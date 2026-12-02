@@ -425,9 +425,15 @@ contains:
 - a copy of your project in `src/`.
 
 `pip install ./ejected` builds and installs it, and the program prints the same as under `antweft run`.
+- **The shared native core** (files calling each other, C++ classes, `@antweft.export`): a `CMakeLists.txt` builds its
+  C and C++ libraries, and `setup.py` runs it first. `cmake` comes from PyPI as a build requirement, so nothing extra
+  is installed by hand. The libraries go next to the modules, as under Antweft.
+- **`--cmake`** writes `CMakeLists.txt` for any project. On its own (`cmake -S ejected -B build`), it also builds the
+  C and C++ modules' Python extensions; Rust and Go stay with `setup.py`.
+- **`--bazel`** writes `MODULE.bazel` and `BUILD.bazel`: a `cc_library` and `cc_shared_library` per C or C++ file.
+  A file calling `@antweft.export` functions needs Python's headers, so it's left to `setup.py`.
 - **Its own folder:** `ejected/` has a `.antweft-skip` file, so Antweft doesn't scan it.
-- **Not yet supported:** projects whose files call each other through the shared native core, Wasm builds, and Bazel
-  or CMake output.
+- **Not yet supported:** Wasm builds.
 
 ### Running as Wasm
 
