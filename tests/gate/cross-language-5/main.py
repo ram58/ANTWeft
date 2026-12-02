@@ -7,7 +7,7 @@ import shard_router
 
 
 def run_v5_ai_vector_suite():
-    print("=== ANTWEFT PROBLEM-V5 HYBRID AI VECTOR & C++20 TORTURE SUITE ===")
+    print("=== ANTWEFT SCENARIO-5 HYBRID AI VECTOR & C++20 TORTURE SUITE ===")
 
     # -------------------------------------------------------------------------
     # STAGE 1: C++20 extern "C" Float Slices (list[float] -> const float*, size_t)
@@ -122,7 +122,7 @@ def run_v5_ai_vector_suite():
     # STAGE 7: Enterprise Hygiene Reminder Check
     # -------------------------------------------------------------------------
     print("[7/7] PASS: Ready for antweft lock, CycloneDX SBOM, --asan/--ubsan, and eject checks")
-    print("=== ALL 7 STAGES OF PROBLEM-V5 PASSED ===")
+    print("=== ALL 7 STAGES OF SCENARIO-5 PASSED ===")
 
 
 if __name__ == "__main__":

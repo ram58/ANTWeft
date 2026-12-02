@@ -11,7 +11,7 @@ def pack_wire_frame(order_id: int, side: int, price_ticks: int, qty: int) -> byt
 
 
 def run_v4_enterprise_suite():
-    print("=== ANTWEFT PROBLEM-V4 ENTERPRISE HFT/RISK TORTURE SUITE ===")
+    print("=== ANTWEFT SCENARIO-4 ENTERPRISE HFT/RISK TORTURE SUITE ===")
 
     # -------------------------------------------------------------------------
     # STAGE 1: Deeply Nested Structs + Fixed Arrays (`OrderBookSnapshot`)
@@ -108,7 +108,7 @@ def run_v4_enterprise_suite():
     assert split_ok == 1, "Split-brain detected across Go/Rust/C!"
     assert inline_approvals[0] == 6400, f"Expected 6400 inline callback approvals, got {inline_approvals[0]}"
     print(f"[6/6] PASS: 6,400 concurrent orders ({expected_vol:,} vol, 6,400 non-void callbacks) in {elapsed:.3f}s")
-    print("=== ALL 6 STAGES OF PROBLEM-V4 PASSED — ENTERPRISE READY ===")
+    print("=== ALL 6 STAGES OF SCENARIO-4 PASSED — ENTERPRISE READY ===")
 
 
 if __name__ == "__main__":

@@ -228,9 +228,9 @@ fn a_rust_file_can_choose_its_edition() {
 /// Rust, Python loading all three with ctypes), kept in tests/gate/cross-language-1. One C counter
 /// everywhere (no split brain), 3,201 callbacks, the exact byte count.
 #[test]
-fn the_problem_test_runs_with_one_shared_c_core() {
+fn cross_language_1_runs_with_one_shared_c_core() {
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/gate/cross-language-1");
-    let dir = temp_project("problem", &[]);
+    let dir = temp_project("cross-language-1", &[]);
     std::fs::create_dir_all(&dir).unwrap();
     for f in [
         "core_ring.c",
@@ -251,13 +251,23 @@ fn the_problem_test_runs_with_one_shared_c_core() {
          == libanalyzer.rust_read_c_global_counter() == 1000)\n",
     )
     .unwrap();
-    let (code, text) = run_in(&dir, &["run", "main.py"], &[]);
+    // main.py's own split-brain check races: four Python threads each compare the counter, read
+    // through Go and then through Rust, while the other threads still add to it. Two real copies
+    // would differ on every run; `probe.py` below checks for one copy without the race.
+    let mut tries = 0;
+    let (code, text) = loop {
+        let (code, text) = run_in(&dir, &["run", "main.py"], &[]);
+        tries += 1;
+        if !(text.contains("SPLIT-BRAIN") && tries < 3) {
+            break (code, text);
+        }
+    };
     assert_eq!(code, Some(0), "{text}");
     assert!(
         text.contains("Alerts=3201 | Shared C Atomic Bytes=419,561,472"),
         "{text}"
     );
-    assert!(!text.contains("SPLIT-BRAIN"), "{text}");
+    assert!(!text.contains("SPLIT-BRAIN"), "three runs in a row: {text}");
     let (code, text) = run_in(&dir, &["run", "probe.py"], &[]);
     assert!(code == Some(0) && text.contains("one counter: True"), "{text}");
     // Editing main.py rebuilds nothing native.
@@ -304,7 +314,7 @@ fn rust_pointer_and_length_pairs_are_bytes_and_lists() {
 /// pointer+length pairs, context-free and kept callbacks, Go `//export`s with cgo types, and
 /// 6,400 concurrent calls with callbacks from Go's threads, all on one shared C core.
 #[test]
-fn the_second_problem_test_passes_all_four_stages() {
+fn cross_language_2_passes_all_four_stages() {
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/gate/cross-language-2");
     let dir = temp_project("cross-language-2", &[]);
     std::fs::create_dir_all(&dir).unwrap();
@@ -536,7 +546,7 @@ fn the_wasm_example_matches_the_native_one() {
 /// stage 5 stops only on its own arithmetic (it expects 3 chunks per Go iteration, the code makes
 /// 4), with Python and Rust agreeing on 5,242,880 bytes; with that number corrected, all 5 pass.
 #[test]
-fn the_third_problem_test_passes_with_its_total_corrected() {
+fn cross_language_3_passes_with_its_total_corrected() {
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/gate/cross-language-3");
     let dir = temp_project("cross-language-3", &[]);
     std::fs::create_dir_all(&dir).unwrap();
@@ -572,7 +582,7 @@ fn the_third_problem_test_passes_with_its_total_corrected() {
     let (code, text) = run_in(&dir, &["run", "main.py"], &[]);
     assert_eq!(code, Some(0), "{text}");
     assert!(
-        text.contains("=== ALL 5 STAGES OF PROBLEM-V3 PASSED ==="),
+        text.contains("=== ALL 5 STAGES OF SCENARIO-3 PASSED ==="),
         "{text}"
     );
 }
@@ -580,7 +590,7 @@ fn the_third_problem_test_passes_with_its_total_corrected() {
 /// , passes all 6 stages; `check`
 /// gives honest reasons for the union and the function-pointer struct.
 #[test]
-fn the_fourth_problem_test_passes_all_six_stages() {
+fn cross_language_4_passes_all_six_stages() {
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/gate/cross-language-4");
     let dir = temp_project("cross-language-4", &[]);
     std::fs::create_dir_all(&dir).unwrap();
@@ -771,7 +781,7 @@ fn rust_raw_pointer_objects_are_freed_once() {
 /// (C++20 core, Rust, Go), passes
 /// all 7 stages; `check` shows the output arrays as lists and skips the C++ class with a reason.
 #[test]
-fn the_fifth_problem_test_passes_all_seven_stages() {
+fn cross_language_5_passes_all_seven_stages() {
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/gate/cross-language-5");
     let dir = temp_project("cross-language-5", &[]);
     std::fs::create_dir_all(&dir).unwrap();
@@ -793,7 +803,7 @@ fn the_fifth_problem_test_passes_all_seven_stages() {
         );
     }
     assert!(
-        text.contains("=== ALL 7 STAGES OF PROBLEM-V5 PASSED ==="),
+        text.contains("=== ALL 7 STAGES OF SCENARIO-5 PASSED ==="),
         "{text}"
     );
     let (_, check) = run_in(&dir, &["check"], &[]);

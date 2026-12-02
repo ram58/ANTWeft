@@ -6,7 +6,7 @@ import ingest_worker
 
 
 def run_v3_torture_suite():
-    print("=== ANTWEFT PROBLEM-V3 TORTURE SUITE (OUT-PARAMS, HEAP LIFETIMES, POOL STRESS) ===")
+    print("=== ANTWEFT SCENARIO-3 TORTURE SUITE (OUT-PARAMS, HEAP LIFETIMES, POOL STRESS) ===")
 
     core_ring.core_reset_metrics()
     high_risk_payload = bytes([(i * 131 + 210) % 256 for i in range(512)])
@@ -82,7 +82,7 @@ def run_v3_torture_suite():
     assert c_total == expected_bytes == r_total, f"Mismatch: expected={expected_bytes}, c={c_total}, r={r_total}"
     assert split_ok == 1, "Split-brain detected!"
     print(f"[5/5] PASS: {expected_bytes:,} bytes & 2,560 cross-FFI Rust heap allocations verified in {elapsed:.3f}s")
-    print("=== ALL 5 STAGES OF PROBLEM-V3 PASSED ===")
+    print("=== ALL 5 STAGES OF SCENARIO-3 PASSED ===")
 
 
 if __name__ == "__main__":
