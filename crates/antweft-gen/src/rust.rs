@@ -100,13 +100,26 @@ pub fn user_crate_manifest(names: &Names, source: &Path, cdylib: bool, deps: Opt
 }
 
 /// The shim crate: `(Cargo.toml, lib.rs)`.
-pub fn shim_crate(names: &Names, module: &Module, user_dir: &str) -> (String, String) {
-    shim_crate_on(names, module, &names.user_crate, &format!("../{user_dir}"))
+pub fn shim_crate(names: &Names, module: &Module, user_dir: &str, cdylib: bool) -> (String, String) {
+    shim_crate_on(
+        names,
+        module,
+        &names.user_crate,
+        &format!("../{user_dir}"),
+        cdylib,
+    )
 }
 
 /// The shim crate over any user crate: `package` is its Cargo package name and `path` its folder,
-/// e.g. a crate folder with its own `Cargo.toml`.
-pub fn shim_crate_on(names: &Names, module: &Module, package: &str, path: &str) -> (String, String) {
+/// e.g. a crate folder with its own `Cargo.toml`. With `cdylib`, the shims and the user's code are
+/// one C-ABI library (a file that also exports C functions); otherwise a static library.
+pub fn shim_crate_on(
+    names: &Names,
+    module: &Module,
+    package: &str,
+    path: &str,
+    cdylib: bool,
+) -> (String, String) {
     let manifest = format!(
         "# {HEADER}\n\
          [package]\n\
@@ -117,11 +130,12 @@ pub fn shim_crate_on(names: &Names, module: &Module, package: &str, path: &str) 
          \n\
          [lib]\n\
          path = \"lib.rs\"\n\
-         crate-type = [\"staticlib\"]\n\
+         crate-type = [\"{}\"]\n\
          \n\
          [dependencies]\n\
          user = {{ package = {}, path = {} }}\n",
         quoted(&names.shim_crate),
+        if cdylib { "cdylib" } else { "staticlib" },
         quoted(package),
         quoted(path),
     );
@@ -1100,7 +1114,7 @@ mod tests {
     #[test]
     fn shim_calls_the_user_crate_and_catches_panics() {
         let names = Names::new("fast").unwrap();
-        let (manifest, lib) = shim_crate(&names, &module(), "fast");
+        let (manifest, lib) = shim_crate(&names, &module(), "fast", false);
         assert!(manifest.contains("crate-type = [\"staticlib\"]"));
         assert!(manifest.contains("user = { package = \"fast\", path = \"../fast\" }"));
         assert!(lib.contains(
@@ -1169,7 +1183,7 @@ mod tests {
                 2,
             ),
         ];
-        let (_, lib) = shim_crate(&Names::new("fast").unwrap(), &m, "fast");
+        let (_, lib) = shim_crate(&Names::new("fast").unwrap(), &m, "fast", false);
         // rustc checks every value the scanner read; unchecked values can't reach a variant.
         assert!(lib.contains("    assert!(user::Color::Green as i64 == -5);"));
         assert!(lib.contains("            -5 => user::Color::Green,"));
@@ -1219,7 +1233,7 @@ mod tests {
             Some("Point".into()),
             2,
         )];
-        let (_, lib) = shim_crate(&Names::new("fast").unwrap(), &m, "fast");
+        let (_, lib) = shim_crate(&Names::new("fast").unwrap(), &m, "fast", false);
         assert!(lib.contains("#[repr(C)]\npub struct AwRec_Point {\n    f_x: f64,\n    f_type: AwBuf,\n}"));
         // Keyword field names work through raw identifiers.
         assert!(lib.contains("            r#type: unsafe { FromAw::from_raw(r.f_type) },"));
@@ -1281,7 +1295,7 @@ mod tests {
             statics: vec![],
             drop: None,
         }];
-        let (_, lib) = shim_crate(&Names::new("fast").unwrap(), &m, "fast");
+        let (_, lib) = shim_crate(&Names::new("fast").unwrap(), &m, "fast", false);
         assert!(lib.contains("pub extern \"C\" fn antweft_fast_drop_Counter(h: *mut std::ffi::c_void)"));
         assert!(lib.contains("pub extern \"C\" fn antweft_fast__Counter__new(a_start: i64, out: *mut *mut std::ffi::c_void, err: *mut AwError)"));
         assert!(lib.contains("Ok(aw_box(user::Counter::r#new((a_start as _))))"));

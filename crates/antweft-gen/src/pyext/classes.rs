@@ -87,7 +87,11 @@ pub(super) fn class_code(
             String::new()
         },
         c_str(&format!(
-            "A {n} from {path}:{}. Free it with close() or a `with` block, or let it be collected.",
+            "A {n} from {}:{}. Free it with close() or a `with` block, or let it be collected.",
+            // Its own file when it has one (a C++ header, a Go module folder's file).
+            c.file
+                .as_ref()
+                .map_or_else(|| path.to_string(), |f| f.to_string_lossy().replace('\\', "/")),
             c.line
         )),
         c_str(&format!("{}.{n}", names.module)),

@@ -290,12 +290,25 @@ fn scan_cpp(root: &Path, path: &Path, module: &str, cc: &CCompiler) -> Result<Op
         return Ok(None);
     };
     let shims = antweft_build::c_shims(root)?;
-    let pp = antweft_build::preprocess_with(cc, root, &header, &[&shims])?;
-    let own = antweft_scan_c::own_lines(&pp, |marker| antweft_build::same_file(root, marker, &header));
     let original = std::fs::read_to_string(root.join(&header)).unwrap_or_default();
+    // C reads a view of the header with its C++ blanked out, lines kept where they were; the
+    // header's own folder stays on the include path for its quoted includes.
+    let view = antweft_build::cpp::c_view(&original);
+    let build_dir = root.join(".antweft").join("build");
+    std::fs::create_dir_all(&build_dir).map_err(|e| BuildError::io(e, &build_dir))?;
+    let view_path = build_dir.join(format!("{module}.cview.h"));
+    std::fs::write(&view_path, &view).map_err(|e| BuildError::io(e, &view_path))?;
+    let view_rel = view_path.strip_prefix(root).unwrap_or(&view_path).to_path_buf();
+    let header_dir = root
+        .join(&header)
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| root.to_path_buf());
+    let pp = antweft_build::preprocess_with(cc, root, &view_rel, &[&shims, &header_dir])?;
+    let own = antweft_scan_c::own_lines(&pp, |marker| antweft_build::same_file(root, marker, &view_rel));
     let api = antweft_scan_c::CFile {
         own: &own,
-        original: &original,
+        original: &view,
     };
     let mut m = antweft_scan_c::scan_api(module, path, &api, antweft_build::long_bits());
     for f in &mut m.functions {
@@ -307,40 +320,74 @@ fn scan_cpp(root: &Path, path: &Path, module: &str, cc: &CCompiler) -> Result<Op
     for c in &mut m.classes {
         c.file = Some(header.clone());
     }
-    // C++ classes aren't bound yet: say so, and how to expose one.
-    for (i, line) in original.lines().enumerate() {
-        let t = line.trim_start();
-        let Some(rest) = t.strip_prefix("class ").or_else(|| t.strip_prefix("struct ")) else {
-            continue;
+    // C++ classes: generated `extern "C"` functions over each, scanned as a C object.
+    let classes = antweft_build::cpp::classes(&original);
+    for k in &classes {
+        for (member, line, why) in &k.skipped {
+            m.skipped.push(antweft_core::Skipped {
+                name: format!("{}.{member}", k.name),
+                file: Some(header.clone()),
+                line: *line,
+                reason: why.clone(),
+                hint: None,
+            });
+        }
+        if k.constructor.is_none() {
+            m.skipped.push(antweft_core::Skipped {
+                name: k.name.clone(),
+                file: Some(header.clone()),
+                line: k.line,
+                reason: format!(
+                    "`{}` has no public constructor Python can call (with C-typed parameters)",
+                    k.name
+                ),
+                hint: Some("add a public constructor taking numbers, bool or pointers".into()),
+            });
+        }
+    }
+    if classes.iter().any(|k| k.constructor.is_some()) {
+        let generated = antweft_build::cpp::c_header(&project::display(&header), &classes);
+        let gen_path = root
+            .join(".antweft")
+            .join("build")
+            .join(format!("{module}.classes.h"));
+        if let Some(d) = gen_path.parent() {
+            std::fs::create_dir_all(d).map_err(|e| BuildError::io(e, d))?;
+        }
+        std::fs::write(&gen_path, &generated).map_err(|e| BuildError::io(e, &gen_path))?;
+        let rel = gen_path.strip_prefix(root).unwrap_or(&gen_path).to_path_buf();
+        let pp = antweft_build::preprocess_with(cc, root, &rel, &[])?;
+        let own = antweft_scan_c::own_lines(&pp, |marker| antweft_build::same_file(root, marker, &rel));
+        let api = antweft_scan_c::CFile {
+            own: &own,
+            original: &generated,
         };
-        if t.ends_with(';')
-            || !(t.contains('{')
-                || original
-                    .lines()
-                    .nth(i + 1)
-                    .is_some_and(|n| n.trim_start().starts_with('{')))
-        {
-            continue; // a forward declaration, or a C struct handled as C
+        let extra = antweft_scan_c::scan_api(module, path, &api, antweft_build::long_bits());
+        // Each class and method keeps the header's file and line.
+        for mut c in extra.classes {
+            let Some(k) = classes.iter().find(|k| k.name == c.name) else {
+                continue;
+            };
+            c.file = Some(header.clone());
+            c.line = k.line;
+            if let Some(ctor) = &mut c.constructor {
+                ctor.file = Some(header.clone());
+                ctor.line = k.constructor.as_ref().map_or(k.line, |x| x.line);
+            }
+            for x in &mut c.methods {
+                x.function.file = Some(header.clone());
+                x.function.line = k
+                    .methods
+                    .iter()
+                    .find(|cm| cm.name == x.function.name)
+                    .map_or(k.line, |cm| cm.line);
+            }
+            m.classes.push(c);
         }
-        let name: String = rest
-            .chars()
-            .take_while(|c| c.is_alphanumeric() || *c == '_')
-            .collect();
-        if name.is_empty() || !t.starts_with("class ") {
-            continue;
+        for mut sk in extra.skipped {
+            sk.file = Some(header.clone());
+            m.skipped.push(sk);
         }
-        m.skipped.push(antweft_core::Skipped {
-            name: name.clone(),
-            file: Some(header.clone()),
-            line: i + 1,
-            reason: format!("`{name}` is a C++ class; Antweft binds C++ through `extern \"C\"` functions for now"),
-            hint: Some(format!(
-                "over an opaque `typedef struct {name} {name};`, declare `extern \"C\"` functions \
-                 `{prefix}_new(...)`, `{prefix}_free({name} *)` and methods like `{prefix}_size(const {name} *)`; \
-                 Antweft makes `{name}` a Python class",
-                prefix = name.to_lowercase()
-            )),
-        });
     }
     Ok(Some(m))
 }

@@ -169,7 +169,7 @@ impl NativeCore {
             && let Some((module, _)) = self.rust_libs.iter().find(|(_, l)| l == lib)
             && let Some(names) = antweft_gen::Names::new(module)
         {
-            return format!("{}.dll", names.user_crate);
+            return format!("{}.dll", names.shim_crate);
         }
         lib_file(lib)
     }

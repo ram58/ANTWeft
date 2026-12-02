@@ -813,7 +813,15 @@ fn cross_language_5_passes_all_seven_stages() {
         ),
         "{check}"
     );
-    assert!(check.contains("`VectorIndex` is a C++ class"), "{check}");
+    // The C++ class is a Python class now: stage 2 passes rather than skipping.
+    assert!(
+        text.contains("[2/7] PASS: C++ class VectorIndex instantiated and mutated cleanly"),
+        "{text}"
+    );
+    assert!(
+        check.contains("class VectorIndex(dim: int)   (vector_core.hpp:12)"),
+        "{check}"
+    );
     assert!(
         check.contains("GoDistributedSearch(query: list[float]"),
         "{check}"
@@ -954,4 +962,99 @@ fn native_code_calls_exported_python_functions() {
         "{text}"
     );
     assert!(text.contains("mark it `@antweft.export`"), "{text}");
+}
+
+/// A C++ class with a public constructor and C-typed methods is a Python class: each object is
+/// destroyed exactly once, a C++ exception stops at the boundary with a message, and members
+/// that can't cross are listed with why.
+#[test]
+fn cpp_classes_are_python_classes() {
+    let dir = temp_project(
+        "cpp-class",
+        &[
+            (
+                "counter.hpp",
+                "#pragma once\n#include <cstdint>\n#include <string>\n\n\
+                 /// Counts up.\nclass Counter {\npublic:\n    explicit Counter(int64_t start);\n    ~Counter();\n\
+                 \x20   /// Adds and returns the total.\n    int64_t add(int64_t by);\n    int64_t total() const { return n_; }\n\
+                 \x20   double half() const;\n    int64_t fail(int64_t x);\n    void rename(const std::string &s);\n\
+                 private:\n    int64_t n_;\n};\n\n\
+                 class NoCtor {\npublic:\n    NoCtor(const std::string &s);\n    int32_t x() const;\n};\n\n\
+                 #ifdef __cplusplus\nextern \"C\" {\n#endif\nint64_t live_counters(void);\n#ifdef __cplusplus\n}\n#endif\n",
+            ),
+            (
+                "counter.cpp",
+                "#include \"counter.hpp\"\n#include <stdexcept>\n\nstatic int64_t live = 0;\n\
+                 Counter::Counter(int64_t start) : n_(start) { live++; }\nCounter::~Counter() { live--; }\n\
+                 int64_t Counter::add(int64_t by) { n_ += by; return n_; }\ndouble Counter::half() const { return n_ / 2.0; }\n\
+                 int64_t Counter::fail(int64_t x) { if (x < 0) throw std::runtime_error(\"negative\"); return x; }\n\
+                 void Counter::rename(const std::string &) {}\n\
+                 NoCtor::NoCtor(const std::string &) {}\nint32_t NoCtor::x() const { return 1; }\n\
+                 extern \"C\" int64_t live_counters(void) { return live; }\n",
+            ),
+            (
+                "main.py",
+                "import gc, counter\nfrom counter import Counter\n\
+                 c = Counter(10)\nprint(c.add(5), c.total(), c.half(), c.fail(3), c.fail(-1))\n\
+                 cs = [Counter(i) for i in range(100)]\nprint('live', counter.live_counters())\n\
+                 del cs, c\ngc.collect()\nprint('live after', counter.live_counters())\n\
+                 with Counter(1) as d:\n    d.add(1)\nprint('live after with', counter.live_counters())\n",
+            ),
+        ],
+    );
+    let (code, text) = run_in(&dir, &["run", "main.py"], &[]);
+    assert_eq!(code, Some(0), "{text}");
+    for want in [
+        "15 15 7.5 3 0",
+        "live 101",
+        "live after 0",
+        "live after with 0",
+        "antweft: a C++ exception reached Counter.fail(): negative",
+    ] {
+        assert!(text.contains(want), "missing {want:?}: {text}");
+    }
+    let (code, check) = run_in(&dir, &["check"], &[]);
+    assert_eq!(code, Some(0), "{check}");
+    for want in [
+        "class Counter(start: int)   (counter.hpp:6)",
+        "add(by: int) -> int (changes it)",
+        "total() -> int (reads it)",
+        "Counter.rename",
+        "isn't a C type",
+        "NoCtor",
+        "has no public constructor",
+    ] {
+        assert!(check.contains(want), "missing {want:?}: {check}");
+    }
+}
+
+/// A Rust file that's both a Python module and a C-ABI library has one copy of its statics:
+/// a counter bumped from Python and from Go reads the same.
+#[test]
+fn rust_statics_exist_once() {
+    let dir = temp_project(
+        "rust-statics",
+        &[
+            (
+                "counter.rs",
+                "use std::sync::atomic::{AtomicI64, Ordering};\n\nstatic COUNT: AtomicI64 = AtomicI64::new(0);\n\n\
+                 /// Bumped from Go.\n#[unsafe(no_mangle)]\npub extern \"C\" fn counter_bump(by: i64) -> i64 {\n\
+                 \x20   COUNT.fetch_add(by, Ordering::SeqCst) + by\n}\n\n\
+                 /// Bumped from Python.\npub fn bump(by: i64) -> i64 {\n    COUNT.fetch_add(by, Ordering::SeqCst) + by\n}\n\n\
+                 /// Read from Python.\npub fn read() -> i64 {\n    COUNT.load(Ordering::SeqCst)\n}\n",
+            ),
+            (
+                "gg.go",
+                "package gg\n\n/*\n#include <stdint.h>\nint64_t counter_bump(int64_t by);\n*/\nimport \"C\"\n\n\
+                 // GoBump bumps from Go.\nfunc GoBump(by int64) int64 { return int64(C.counter_bump(C.int64_t(by))) }\n",
+            ),
+            (
+                "main.py",
+                "import counter, gg\ncounter.bump(1)\ngg.GoBump(100)\ncounter.bump(1000)\nprint('one counter:', counter.read())\n",
+            ),
+        ],
+    );
+    let (code, text) = run_in(&dir, &["run", "main.py"], &[]);
+    assert_eq!(code, Some(0), "{text}");
+    assert!(text.contains("one counter: 1101"), "{text}");
 }

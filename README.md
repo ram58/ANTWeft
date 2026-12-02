@@ -140,13 +140,19 @@ Two flags work with any command:
 - **C:** every non-`static` function in the `.c` file. If there's a `.h` with the same name next to it, only the
   functions declared in the `.h`.
 - **C++:** a `.cpp` (or `.cc`, `.cxx`) file with a header of the same stem (`.hpp`, `.hh`, `.h`).
-  - **What Python sees:** the functions the header declares inside `extern "C"`, read as C sees the header.
+  - **What Python sees:** the functions the header declares inside `extern "C"`, and its classes.
   - **How it's built:** as C++20 (`// antweft: std = c++17` at the top changes that), always as a shared library
     that C, Rust and Go files can call too.
-  - **Classes:** C++ classes aren't bound yet; `antweft check` says how to expose one through `extern "C"`
-    functions, which Antweft then turns into a Python class.
-  - **Headers read from C:** a header that includes `<cstdint>`-style headers outside `#ifdef __cplusplus` still
-    reads as C, from cgo too, because Antweft supplies C stand-ins for them.
+  - **Classes:** a `class` in the header with a public constructor is a Python class, with its public methods.
+    Their parameters and results must be C types: numbers, `bool`, pointers to them, `const char *`, and a
+    `const float *` with a `size_t` after it (a list or buffer from Python). Antweft generates `extern "C"`
+    functions for them and builds them into the file's library. Each object is deleted exactly once, by `close()`,
+    `with`, or garbage collection. A C++ exception stops at that boundary: it's printed, and the method returns
+    zero. `antweft check` lists the members it left out (references, `std::` types, templates, static members),
+    with why.
+  - **Headers read from C:** the header needn't guard its C++ with `#ifdef __cplusplus`. Antweft reads its
+    `extern "C"` functions from a copy with the classes, templates and namespaces blanked out. It also supplies C
+    stand-ins for `<cstdint>`-style headers and empty ones for C++-only headers like `<string>`, from cgo too.
 - **Go:** every exported (capitalised) top-level `func`, from any `package` name (even `main`).
   - **One runtime:** all Go files in a project share one Go runtime.
   - **Errors:** a returned `error` raises `antweft.NativeError`, and a panic raises `antweft.GoPanic` with the
@@ -510,10 +516,8 @@ The same settings as environment variables win over the file:
 - **File names:** a file whose name isn't a valid Python module name, is a Python keyword, or matches a standard
   library module (`json.rs`, `math.c`) is skipped with a note and a suggested new name. So is a file hidden by a
   `.py` file of the same name.
-- **C++:** only `extern "C"` functions are bound; classes need `extern "C"` wrappers for now. A C++ file needs a
-  header.
-- **Rust statics:** a Rust file that is both a Python module and a C-ABI library has two copies of its own statics
-  (C's globals are shared; Rust's aren't, yet).
+- **C++:** a C++ file needs a header. Classes cross with C-typed constructors and methods. Static members,
+  operators, templates, and `std::` types in signatures don't cross yet.
 - **Crate folders:** their own `[profile]` and `[patch]` sections don't apply, and they can't be in the shared
   native core or built for Wasm yet.
 - **Dependencies:** the exact versions live in `antweft.lock`. Without a lock, `antweft clean` forgets which versions

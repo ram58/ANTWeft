@@ -17,6 +17,7 @@
 
 mod c;
 pub mod core;
+pub mod cpp;
 mod deps;
 mod errors;
 mod exports;
@@ -108,7 +109,7 @@ impl BuildError {
         }
     }
 
-    fn io(e: std::io::Error, _path: &Path) -> Self {
+    pub fn io(e: std::io::Error, _path: &Path) -> Self {
         BuildError::new(
             format!("couldn't write Antweft's build files: {e}"),
             "the hidden .antweft/ folder",
@@ -523,7 +524,8 @@ fn build_rust(
             crate_manifests.push(dir.join("Cargo.toml"));
             // Its dependencies may need fetching.
             with_deps.push(m);
-            let (manifest, lib) = antweft_gen::shim_crate_on(&names, m, &c.package, &dir.to_string_lossy());
+            let (manifest, lib) =
+                antweft_gen::shim_crate_on(&names, m, &c.package, &dir.to_string_lossy(), false);
             write_if_changed(&rust_dir.join(&shim_dir).join("Cargo.toml"), &manifest)?;
             write_if_changed(
                 &rust_dir.join(&shim_dir).join("lib.rs"),
@@ -541,14 +543,12 @@ fn build_rust(
         }
         write_if_changed(
             &rust_dir.join(&user_dir).join("Cargo.toml"),
-            &antweft_gen::user_crate_manifest(
-                &names,
-                &source,
-                native.is_some_and(|n| n.rust_libs.iter().any(|(mm, _)| *mm == m.name)),
-                deps.as_deref(),
-            ),
+            &antweft_gen::user_crate_manifest(&names, &source, false, deps.as_deref()),
         )?;
-        let (manifest, lib) = antweft_gen::shim_crate(&names, m, &user_dir);
+        // A file exporting C functions: its shims and its code are one C-ABI library, which the
+        // Python module, C and Go all link, so its statics exist once.
+        let exporter = native.is_some_and(|n| n.rust_libs.iter().any(|(mm, _)| *mm == m.name));
+        let (manifest, lib) = antweft_gen::shim_crate(&names, m, &user_dir, exporter);
         write_if_changed(&rust_dir.join(&shim_dir).join("Cargo.toml"), &manifest)?;
         write_if_changed(
             &rust_dir.join(&shim_dir).join("lib.rs"),
@@ -612,26 +612,44 @@ fn build_rust(
                 .filter_map(|(m, names, _)| {
                     let lib = n.rust_libs.iter().find(|(mm, _)| *mm == m.name)?.1.clone();
                     let built = lib_dir.join(if cfg!(windows) {
-                        format!("{}.dll", names.user_crate)
+                        format!("{}.dll", names.shim_crate)
                     } else if cfg!(target_os = "macos") {
-                        format!("lib{}.dylib", names.user_crate)
+                        format!("lib{}.dylib", names.shim_crate)
                     } else {
-                        format!("lib{}.so", names.user_crate)
+                        format!("lib{}.so", names.shim_crate)
                     });
                     Some((built, n.path(&lib), lib))
                 })
                 .collect()
         })
         .unwrap_or_default();
-    let libs_there =
-        jobs.iter().all(|(_, n, _)| staticlib_of(n).is_file()) && cdylibs.iter().all(|(b, _, _)| b.is_file());
+    // What cargo makes for each module: the C-ABI library for a file exporting C functions,
+    // else the static library linked into its Python module.
+    let exporter_lib = |m: &Module| {
+        native.and_then(|n| {
+            n.rust_libs
+                .iter()
+                .find(|(mm, _)| *mm == m.name)
+                .map(|(_, l)| (n, l.clone()))
+        })
+    };
+    let artifact_of = |m: &Module, names: &Names| match exporter_lib(m) {
+        Some(_) => cdylibs
+            .iter()
+            .find(|(_, _, l)| Some(l) == exporter_lib(m).map(|(_, l)| l).as_ref())
+            .map_or_else(|| staticlib_of(names), |(b, _, _)| b.clone()),
+        None => staticlib_of(names),
+    };
+    let libs_there = jobs.iter().all(|(m, n, _)| artifact_of(m, n).is_file());
     if !(libs_there && state::lane_fresh(&stamp, &key)) {
         let _ = std::fs::remove_file(&stamp);
         if !lib_dir.is_dir() {
             log("Building the Rust code for the first time; later runs reuse it.");
         }
-        let before: Vec<Option<SystemTime>> =
-            jobs.iter().map(|(_, n, _)| modified(&staticlib_of(n))).collect();
+        let before: Vec<Option<SystemTime>> = jobs
+            .iter()
+            .map(|(m, n, _)| modified(&artifact_of(m, n)))
+            .collect();
         let mut cargo = Command::new("cargo");
         cargo
             .arg("build")
@@ -698,7 +716,7 @@ fn build_rust(
         let recompiled = jobs
             .iter()
             .zip(&before)
-            .any(|((_, n, _), t)| modified(&staticlib_of(n)) != *t);
+            .any(|((m, n, _), t)| modified(&artifact_of(m, n)) != *t);
         let warnings = errors::user_warnings(&parsed, SHIM_PREFIX);
         if recompiled && !warnings.is_empty() {
             log(&warnings);
@@ -726,10 +744,22 @@ fn build_rust(
     // 3. Link each module's extension when its inputs changed.
     warm.wait()?;
     for (m, names, ext_c) in jobs {
-        let staticlib = staticlib_of(&names);
+        // Linked with its static library, or, for a file exporting C functions, with its C-ABI
+        // library (which holds the shims too).
+        let (staticlib, own) = match exporter_lib(m) {
+            Some((n, l)) => (n.path(&l), n.link_flags([l.as_str()])),
+            None => (staticlib_of(&names), Vec::new()),
+        };
+        let objects: Vec<&Path> = if own.is_empty() {
+            vec![&staticlib]
+        } else {
+            Vec::new()
+        };
+        let mut natives = natives.clone();
+        natives.extend(own);
         let ext = py_dir.join(format!("{}{}", m.name, py.ext_suffix));
         let fresh = build_dir.join(format!("{}.new{}", m.name, py.ext_suffix));
-        let cmd = link_command(tc, py, &ext_c, &[&staticlib], &fresh, &natives, &build_dir)?;
+        let cmd = link_command(tc, py, &ext_c, &objects, &fresh, &natives, &build_dir)?;
         let cmd_file = build_dir.join(format!("{}.link", m.name));
         let cmd_text = cmd.join("\n");
         let same_cmd = std::fs::read_to_string(&cmd_file).is_ok_and(|t| t == cmd_text);
