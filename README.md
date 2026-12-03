@@ -458,7 +458,7 @@ contains:
 
 ### Running as Wasm
 
-`antweft run --wasm main.py` builds every `.rs` and `.c` file as a Wasm component instead, and gives Python a module
+`antweft run --wasm main.py` builds every `.rs`, `.c` and `.cpp` file as a Wasm component instead, and gives Python a module
 with the same name, functions, records and enums, so the same `main.py` runs either way.
 
 - **Needs:** Rust's `wasm32-wasip2` target (`rustup target add wasm32-wasip2`), and the `wasmtime` Python package,
@@ -469,8 +469,15 @@ with the same name, functions, records and enums, so the same `main.py` runs eit
   function with a buffer, an output or a callback is left out of the Wasm build, with a note saying why.
 - **Panics:** a panic raises `antweft.RustPanic`, and the component starts again fresh, losing its state (unlike
   native code).
-- **Not yet:** C++ (its standard library isn't built for WASI) and Go (it needs TinyGo) files; classes, callbacks,
-  dicts and sets; and crate folders.
+- **Rust classes** cross as component resources: the constructor, methods and static functions with WIT's own
+  types (numbers, bool, strings, bytes, lists, options). After a panic the component starts again, so objects made
+  before it raise `antweft.RustPanic` saying they were lost.
+- **Callbacks** (`impl Fn`, `&dyn Fn`) taking and returning numbers, bool and strings cross: the component calls
+  back into Python. An exception raised in a callback comes back when the call returns. A callback can't call into
+  the same Wasm module again.
+- **C++:** its `extern "C"` functions cross, built with zig's libc++ for WASI, without exceptions: a `throw` stops
+  the call with `antweft.RustPanic`. Its classes don't cross yet.
+- **Not yet:** Go files (they need TinyGo), C++ classes, dicts and sets, and crate folders.
 - **Speed:** a call into Wasm costs about 15 µs, against tens of nanoseconds natively, so batch the work.
 
 ## 9. Using Antweft in CI and production

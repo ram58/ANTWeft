@@ -196,16 +196,9 @@ pub fn build_wasm(
     color: bool,
     log: Log,
 ) -> Result<BuiltWasm, BuildError> {
-    if let Some(m) = modules
-        .iter()
-        .find(|m| m.lang == Lang::Go || (m.lang == Lang::C && crate::c::is_cpp(&m.path)))
-    {
+    if let Some(m) = modules.iter().find(|m| m.lang == Lang::Go) {
         let p = m.path.display().to_string();
-        let why = if m.lang == Lang::Go {
-            "Go needs TinyGo to make a Wasm component, which Antweft doesn't drive yet"
-        } else {
-            "C++ needs its standard library built for WASI, which Antweft doesn't do yet"
-        };
+        let why = "Go needs TinyGo to make a Wasm component, which Antweft doesn't drive yet";
         return Err(BuildError::new(
             format!("`{p}` can't be built for Wasm yet: {why}"),
             p,
@@ -258,6 +251,21 @@ pub fn build_wasm(
         };
         let lib = format!("antweft_c_{}", names.module.replace('-', "_"));
         let dir = ws.join(format!("c-{}", m.name));
+        // A C++ file's classes stay native for now: its extern "C" functions cross.
+        for c in &m.classes {
+            built.left_out.push((
+                m.name.clone(),
+                c.name.clone(),
+                "C++ classes don't cross into Wasm yet".into(),
+            ));
+        }
+        // C++ links zig's libc++ for WASI.
+        if crate::c::is_cpp(&m.path) && !search.iter().any(|f| f.contains("libc++")) {
+            for a in wasi_libcxx(zig, &ws)? {
+                search.push("-C".into());
+                search.push(format!("link-arg={}", a.display()));
+            }
+        }
         // Its functions are renamed `antweft_c_<name>` in the Wasm code: the component exports
         // their plain names itself.
         let symbols: Vec<String> = m
@@ -412,9 +420,20 @@ fn compile_c_for_wasm(
     let obj = dir.join(format!("{lib}.o"));
     let archive = dir.join(format!("lib{lib}.a"));
     let renames: Vec<String> = symbols.iter().map(|n| format!("-D{n}=antweft_c_{n}")).collect();
+    let cpp = crate::c::is_cpp(file);
+    // libc++ for WASI is built without exceptions, so C++ is too.
+    let std = if cpp {
+        let text = std::fs::read_to_string(&source).unwrap_or_default();
+        vec![
+            format!("-std={}", crate::c::cpp_std(&text)),
+            "-fno-exceptions".into(),
+        ]
+    } else {
+        Vec::new()
+    };
     // The flags are part of what's built: a function added or removed rebuilds it.
     let stamp = dir.join("flags");
-    let flags = renames.join("\n");
+    let flags = renames.iter().chain(&std).cloned().collect::<Vec<_>>().join("\n");
     if crate::newer_than(&archive, &[&source]) && std::fs::read_to_string(&stamp).is_ok_and(|t| t == flags) {
         return Ok(());
     }
@@ -450,7 +469,7 @@ fn compile_c_for_wasm(
     let s = |p: &Path| p.to_string_lossy().into_owned();
     run(
         &[
-            "cc".into(),
+            if cpp { "c++".into() } else { "cc".into() },
             "-target".into(),
             "wasm32-wasi".into(),
             "-O2".into(),
@@ -458,6 +477,7 @@ fn compile_c_for_wasm(
             format!("-I{}", s(&include)),
         ]
         .into_iter()
+        .chain(std)
         .chain(renames.iter().cloned())
         .chain([s(&source), "-o".into(), s(&obj)])
         .collect::<Vec<_>>(),
@@ -469,4 +489,66 @@ fn compile_c_for_wasm(
         "archiving C for Wasm",
     )?;
     write_if_changed(&stamp, &flags)
+}
+
+/// zig's libc++ and libc++abi for WASI, which a C++ file in a Wasm build links: found by having
+/// zig link a one-line program and reading the archives from its link line (zig builds them
+/// into its cache the first time).
+fn wasi_libcxx(zig: &[String], ws: &Path) -> Result<Vec<PathBuf>, BuildError> {
+    let dir = ws.join("libcxx");
+    std::fs::create_dir_all(&dir).map_err(|e| BuildError::io(e, &dir))?;
+    let src = dir.join("probe.cpp");
+    write_if_changed(&src, "int main(void) { return 0; }\n")?;
+    let out = Command::new(&zig[0])
+        .args(&zig[1..])
+        .args(["build-exe", "-target", "wasm32-wasi", "-lc++", "--verbose-link"])
+        .arg(&src)
+        .arg(format!("-femit-bin={}", dir.join("probe.wasm").display()))
+        .current_dir(&dir)
+        .output()
+        .map_err(|e| {
+            BuildError::new(
+                format!("couldn't start zig: {e}"),
+                "building C++ for Wasm",
+                "run `antweft doctor`",
+            )
+        })?;
+    let text = String::from_utf8_lossy(&out.stderr);
+    let found: Vec<PathBuf> = text
+        .split_whitespace()
+        .filter(|w| w.ends_with("libc++.a") || w.ends_with("libc++abi.a"))
+        .map(PathBuf::from)
+        .collect();
+    // libc++ for WASI still names the exception entry points; a throw traps (Python sees
+    // `antweft.RustPanic`, as for any trap in the component).
+    let stub = dir.join("no_exceptions.c");
+    write_if_changed(
+        &stub,
+        "/* Generated by Antweft: C++ exceptions can't be thrown in this Wasm build; a throw traps. */\n\
+         void *__cxa_allocate_exception(unsigned long size) { (void)size; __builtin_trap(); }\n\
+         void __cxa_throw(void *e, void *type, void (*dtor)(void *)) { (void)e; (void)type; (void)dtor; __builtin_trap(); }\n",
+    )?;
+    let stub_obj = dir.join("no_exceptions.o");
+    let ok = Command::new(&zig[0])
+        .args(&zig[1..])
+        .args(["cc", "-target", "wasm32-wasi", "-O2", "-c"])
+        .arg(&stub)
+        .arg("-o")
+        .arg(&stub_obj)
+        .status()
+        .is_ok_and(|s| s.success());
+    let mut found = found;
+    if ok {
+        found.push(stub_obj);
+    }
+    if found.len() < 3 {
+        let mut e = BuildError::bug(
+            "zig didn't build libc++ for WASI",
+            "building C++ for Wasm",
+            text.into_owned(),
+        );
+        e.next = "run without --wasm, or update zig".into();
+        return Err(e);
+    }
+    Ok(found)
 }

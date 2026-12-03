@@ -32,7 +32,7 @@ def _wasmtime():
 
 
 class Component:
-    def __init__(self, module_file, wasm_name):
+    def __init__(self, module_file, wasm_name, classes=None, callbacks=()):
         self._wt = _wasmtime()
         wc = self._wt.component
         self._wc = wc
@@ -41,7 +41,18 @@ class Component:
         self._component = wc.Component.from_file(self._engine, path)
         self._linker = wc.Linker(self._engine)
         self._linker.add_wasip2()
-        self._lock = threading.Lock()
+        # Callbacks: the component imports `callback-<i>` and calls it with the slot of the
+        # Python callable passed in for this call.
+        self._slots = {}
+        self._next_slot = 0
+        self._callback_error = None
+        for i, (params, result, zero) in enumerate(callbacks):
+            self._linker.root().add_func(f"callback-n{i}", self._host(params, result, zero))
+        self._classes = classes
+        # Re-entrant, so a callback running inside a call can't deadlock on it (it still can't
+        # call into this same component: a component isn't entered from its own import).
+        self._lock = threading.RLock()
+        self._generation = 0
         self._fresh()
 
     def _fresh(self):
@@ -49,26 +60,103 @@ class Component:
         self._store.set_wasi(self._wt.WasiConfig())
         self._instance = self._linker.instantiate(self._store, self._component)
         self._funcs = {}
+        # Objects made before a restart belong to the old instance.
+        self._generation += 1
+
+    def _func(self, name, in_classes=False):
+        key = (in_classes, name)
+        fn = self._funcs.get(key)
+        if fn is None:
+            scope = None
+            if in_classes:
+                scope = self._instance.get_export_index(self._store, self._classes)
+            index = self._instance.get_export_index(self._store, name, scope)
+            fn = self._funcs[key] = self._instance.get_func(self._store, index)
+        return fn
+
+    def _invoke(self, fn, wasm_args):
+        try:
+            raw = fn(self._store, *wasm_args)
+        except self._wt.WasmtimeError as e:
+            # A trap: a panic in the user's code. The instance can't be entered again.
+            self._fresh()
+            first = str(e).strip().splitlines()[0] if str(e).strip() else "a panic"
+            raise RustPanic(f"panicked inside the Wasm component: {first}") from None
+        fn.post_return(self._store)
+        return raw
+
+    def _host(self, params, result, zero):
+        def call_back(store, slot, *args):
+            try:
+                value = self._slots[slot](*[self._from(a, d) for a, d in zip(args, params)])
+                return None if result is None else self._to(value, result)
+            except BaseException as e:  # noqa: BLE001 - raised again when the call returns
+                # The component can't unwind: it gets zero, and the exception is raised when
+                # the call into it returns, as in native builds.
+                if self._callback_error is None:
+                    self._callback_error = e
+                return zero
+
+        return call_back
 
     def call(self, name, params, result, args):
-        wasm_args = [self._to(a, d) for a, d in zip(args, params)]
         with self._lock:
-            fn = self._funcs.get(name)
-            if fn is None:
-                fn = self._funcs[name] = self._instance.get_func(self._store, name)
+            used = []
+            wasm_args = [self._to(a, d, used) for a, d in zip(args, params)]
             try:
-                raw = fn(self._store, *wasm_args)
-            except self._wt.WasmtimeError as e:
-                # A trap: a panic in the user's code. The instance can't be entered again.
-                self._fresh()
-                first = str(e).strip().splitlines()[0] if str(e).strip() else "a panic"
-                raise RustPanic(f"panicked inside the Wasm component: {first}") from None
-            fn.post_return(self._store)
+                raw = self._invoke(self._func(name), wasm_args)
+            finally:
+                for slot in used:
+                    self._slots.pop(slot, None)
+            error, self._callback_error = self._callback_error, None
+        if error is not None:
+            raise error
         return self._from(raw, result)
 
+    # Classes: resources of the component, held as (resource, generation).
+    def construct(self, res, params, args):
+        wasm_args = [self._to(a, d) for a, d in zip(args, params)]
+        with self._lock:
+            raw = self._invoke(self._func(f"[constructor]{res}", True), wasm_args)
+            return (raw, self._generation)
+
+    def _live(self, held):
+        if held is None:
+            raise ValueError("this object was closed")
+        if held[1] != self._generation:
+            raise RustPanic("this object was lost when the Wasm component restarted after a panic")
+        return held[0]
+
+    def method(self, held, res, name, params, result, args):
+        wasm_args = [self._to(a, d) for a, d in zip(args, params)]
+        with self._lock:
+            raw = self._invoke(self._func(f"[method]{res}.{name}", True), [self._live(held)] + wasm_args)
+        return self._from(raw, result)
+
+    def static(self, res, name, params, result, args):
+        wasm_args = [self._to(a, d) for a, d in zip(args, params)]
+        with self._lock:
+            raw = self._invoke(self._func(f"[static]{res}.{name}", True), wasm_args)
+        return self._from(raw, result)
+
+    def drop(self, held):
+        if held is None or held[1] != self._generation:
+            return
+        with self._lock:
+            held[0].drop(self._store)
+
     # Python -> wasmtime
-    def _to(self, v, d):
+    def _to(self, v, d, used=None):
         kind = d[0]
+        if kind == "cb":
+            if not callable(v):
+                raise TypeError(f"expected a callable, not {type(v).__name__}")
+            slot = self._next_slot
+            self._next_slot = (self._next_slot + 1) % (1 << 32)
+            self._slots[slot] = v
+            if used is not None:
+                used.append(slot)
+            return slot
         if kind == "bytes":
             return v if isinstance(v, bytes) else bytes(v)
         if kind == "list":

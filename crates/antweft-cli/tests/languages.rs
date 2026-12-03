@@ -1344,3 +1344,68 @@ fn rust_generics_iterators_and_traits() {
         "{check}"
     );
 }
+
+/// Wasm builds carry Rust classes (as resources), callbacks (a host import per signature), and
+/// C++ files (with zig's libc++ for WASI), and print what the native build prints. A panic loses
+/// the component's objects, which then say so.
+#[test]
+fn wasm_carries_classes_callbacks_and_cpp() {
+    let dir = temp_project(
+        "wasm-reach",
+        &[
+            (
+                "shapes.rs",
+                "/// Something with an area.\npub trait Shape {\n    fn area(&self) -> f64;\n}\n\n/// A counter.\npub struct Counter {\n    n: i64,\n}\n\nimpl Counter {\n    pub fn new(start: i64) -> Self {\n        Counter { n: start }\n    }\n    pub fn add(&mut self, by: i64) -> i64 {\n        self.n += by;\n        self.n\n    }\n    pub fn get(&self) -> i64 {\n        self.n\n    }\n    pub fn label(&self, prefix: &str) -> String {\n        format!(\"{prefix}{}\", self.n)\n    }\n    pub fn boom(&self) -> i64 {\n        panic!(\"boom\")\n    }\n    pub fn zero() -> i64 {\n        0\n    }\n}\n\n/// A circle.\npub struct Circle {\n    r: f64,\n}\n\nimpl Circle {\n    pub fn new(r: f64) -> Circle {\n        Circle { r }\n    }\n}\n\nimpl Shape for Circle {\n    fn area(&self) -> f64 {\n        3.0 * self.r * self.r\n    }\n}\n\n/// The larger.\n// antweft: instantiate <i64>\npub fn largest<T: PartialOrd>(a: T, b: T) -> T {\n    if a > b { a } else { b }\n}\n\n/// Squares.\npub fn squares(n: u32) -> impl Iterator<Item = u64> {\n    (0..n as u64).map(|x| x * x)\n}\n\n/// Applies `f` to each number.\npub fn apply(xs: Vec<i64>, f: impl Fn(i64) -> i64) -> Vec<i64> {\n    xs.into_iter().map(f).collect()\n}\n\n/// Calls `name_of` and joins the names.\npub fn names(n: i64, name_of: &dyn Fn(i64) -> String) -> String {\n    (0..n).map(|i| name_of(i)).collect::<Vec<_>>().join(\",\")\n}\n",
+            ),
+            (
+                "main.py",
+                "import antweft, shapes\nc = shapes.Counter(5)\nprint(c.add(2), c.add(3), c.get(), c.label(\"n=\"), shapes.Counter.zero())\nwith shapes.Counter(1) as d:\n    print(d.get())\nprint(shapes.Circle(2.0).area(), shapes.largest_i64(4, 9), shapes.squares(4))\ntry:\n    c.boom()\nexcept antweft.RustPanic as e:\n    print(\"panic:\", \"boom\" in str(e))\ntry:\n    c.get()\nexcept antweft.RustPanic as e:\n    print(\"lost:\", e)\nprint(shapes.Counter(7).get())\nprint(shapes.apply([1, 2, 3], lambda x: x * 10))\nprint(shapes.names(3, lambda i: f\"n{i}\"))\ndef bad(x):\n    raise ValueError(\"no\")\ntry:\n    shapes.apply([1], bad)\nexcept ValueError as e:\n    print(\"raised:\", e)\n",
+            ),
+            (
+                "calc.hpp",
+                "#pragma once\n#include <cstdint>\n#ifdef __cplusplus\nextern \"C\" {\n#endif\nint64_t total(int64_t n);\nint64_t longest_word(const char *text);\ndouble median3(double a, double b, double c);\n#ifdef __cplusplus\n}\n#endif\n",
+            ),
+            (
+                "calc.cpp",
+                "#include \"calc.hpp\"\n#include <algorithm>\n#include <numeric>\n#include <sstream>\n#include <string>\n#include <vector>\nextern \"C\" int64_t total(int64_t n) {\n    std::vector<int64_t> v(n);\n    std::iota(v.begin(), v.end(), 1);\n    return std::accumulate(v.begin(), v.end(), (int64_t)0);\n}\nextern \"C\" int64_t longest_word(const char *text) {\n    std::istringstream in{std::string(text)};\n    std::string w;\n    size_t best = 0;\n    while (in >> w) best = std::max(best, w.size());\n    return (int64_t)best;\n}\nextern \"C\" double median3(double a, double b, double c) {\n    std::vector<double> v{a, b, c};\n    std::sort(v.begin(), v.end());\n    return v[1];\n}\n",
+            ),
+            (
+                "calc_main.py",
+                "import calc\nprint(calc.total(10), calc.longest_word(\"a quick brownish fox\"), calc.median3(3.0, 1.0, 2.0))\n",
+            ),
+        ],
+    );
+    let output = |args: &[&str]| {
+        let _machine = shared_machine();
+        let out = Command::new(env!("CARGO_BIN_EXE_antweft"))
+            .args(args)
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        (out.status.code(), stdout(&out), stderr(&out))
+    };
+    for main in ["main.py", "calc_main.py"] {
+        let (code, native, err) = output(&["run", main]);
+        assert_eq!(code, Some(0), "{err}");
+        let (code, wasm, err) = output(&["run", "--wasm", "--yes", main]);
+        assert_eq!(code, Some(0), "{err}");
+        // After a panic, native objects live on; the Wasm component restarts without them.
+        let native = native.replace(
+            "panic: True\n",
+            "panic: False\nlost: this object was lost when the Wasm component restarted after a panic\n",
+        );
+        assert_eq!(wasm, native, "Wasm and native differ for {main}: {err}");
+    }
+    let (_, wasm, _) = output(&["run", "--wasm", "--yes", "main.py"]);
+    for want in [
+        "7 10 10 n=10 0",
+        "12.0 9 [0, 1, 4, 9]",
+        "[10, 20, 30]",
+        "n0,n1,n2",
+        "raised: no",
+    ] {
+        assert!(wasm.contains(want), "missing {want:?}: {wasm}");
+    }
+    let (_, calc, _) = output(&["run", "--wasm", "--yes", "calc_main.py"]);
+    assert!(calc.contains("55 8 2.0"), "{calc}");
+}
