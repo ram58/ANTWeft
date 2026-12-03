@@ -118,6 +118,17 @@ pub fn scan(module: &str, path: &Path, source: &str) -> Result<Module, ScanError
     })?;
     let lines: Vec<&str> = source.lines().collect();
     let cx = Types::collect(&file.items);
+    // `pub trait`s declared here: their impls for this file's classes add methods.
+    let pub_traits: Vec<String> = file
+        .items
+        .iter()
+        .filter_map(|it| match it {
+            Item::Trait(t) if matches!(t.vis, Visibility::Public(_)) && t.generics.params.is_empty() => {
+                Some(t.ident.to_string())
+            }
+            _ => None,
+        })
+        .collect();
     let mut out = Module {
         go_package: None,
         classes: Vec::new(),
@@ -175,6 +186,36 @@ pub fn scan(module: &str, path: &Path, source: &str) -> Result<Module, ScanError
                     });
                     continue;
                 }
+                // A generic function with `antweft: instantiate <i64>, <f64>`: one function per
+                // listed set of types, `largest_i64` calling `largest::<i64>`.
+                if let Some(list) = annotation(&f.attrs, &f.vis, &lines, "instantiate")
+                    && !f.sig.generics.params.is_empty()
+                {
+                    match instantiations(f, &list) {
+                        Ok(copies) => {
+                            for (copy, call) in copies {
+                                match function(&copy, &cx) {
+                                    Ok(mut func) => {
+                                        func.native_name = Some(call);
+                                        func.apply_gil_marks(
+                                            marked(f, &lines, "keep-gil"),
+                                            marked(f, &lines, "release-gil"),
+                                        );
+                                        out.functions.push(func)
+                                    }
+                                    Err(skip) => out.skipped.push(skip),
+                                }
+                            }
+                        }
+                        Err(why) => out.skipped.push(skip(
+                            &f.sig.ident.to_string(),
+                            f.sig.ident.span().start().line,
+                            why,
+                            Some("write it as `// antweft: instantiate <i64>, <f64>`: one `<...>` per set of types"),
+                        )),
+                    }
+                    continue;
+                }
                 match function(f, &cx) {
                     Ok(mut func) => {
                         func.apply_gil_marks(marked(f, &lines, "keep-gil"), marked(f, &lines, "release-gil"));
@@ -184,7 +225,7 @@ pub fn scan(module: &str, path: &Path, source: &str) -> Result<Module, ScanError
                 }
             }
             Item::Mod(m) => nested_module(m, &mut out.skipped),
-            Item::Impl(i) => impl_block(i, &cx, &lines, &mut out),
+            Item::Impl(i) => impl_block(i, &cx, &lines, &mut out, &pub_traits),
             _ => {}
         }
     }
@@ -222,6 +263,163 @@ fn marked_item(attrs: &[syn::Attribute], vis: &Visibility, lines: &[&str], marke
         .take_while(|l| l.starts_with("//"))
         .any(has);
     in_doc || above
+}
+
+/// `T` for `impl Iterator<Item = T>` (or `impl ExactSizeIterator`, `DoubleEndedIterator`).
+fn iterator_item(ty: &syn::Type) -> Option<syn::Type> {
+    let syn::Type::ImplTrait(t) = ty else { return None };
+    t.bounds.iter().find_map(|b| {
+        let syn::TypeParamBound::Trait(tb) = b else {
+            return None;
+        };
+        let seg = tb.path.segments.last()?;
+        if !matches!(
+            seg.ident.to_string().as_str(),
+            "Iterator" | "ExactSizeIterator" | "DoubleEndedIterator"
+        ) {
+            return None;
+        }
+        let PathArguments::AngleBracketed(a) = &seg.arguments else {
+            return None;
+        };
+        a.args.iter().find_map(|g| match g {
+            GenericArgument::AssocType(at) if at.ident == "Item" => Some(at.ty.clone()),
+            _ => None,
+        })
+    })
+}
+
+/// The text after `antweft: <key>` in the comment lines above an item, or its doc comment.
+fn annotation(attrs: &[syn::Attribute], vis: &Visibility, lines: &[&str], key: &str) -> Option<String> {
+    let needle = format!("antweft: {key}");
+    let after = |text: &str| {
+        text.find(&needle).map(|i| {
+            text[i + needle.len()..]
+                .trim()
+                .trim_end_matches('"')
+                .trim()
+                .to_string()
+        })
+    };
+    let start = attrs
+        .first()
+        .map(|a| a.pound_token.span.start().line)
+        .unwrap_or_else(|| vis.span().start().line);
+    let above = lines[..start.saturating_sub(1).min(lines.len())]
+        .iter()
+        .rev()
+        .map(|l| l.trim_start())
+        .take_while(|l| l.starts_with("//"))
+        .find_map(after);
+    // Or a plain `//` line among its attributes (between a doc comment and the item).
+    let end = vis.span().start().line;
+    let among = (start..end.max(start))
+        .filter_map(|l| lines.get(l.saturating_sub(1)))
+        .map(|l| l.trim_start())
+        .filter(|l| l.starts_with("//") && !l.starts_with("///"))
+        .find_map(after);
+    above.or(among).or_else(|| {
+        attrs
+            .iter()
+            .filter(|a| a.path().is_ident("doc"))
+            .find_map(|a| after(&a.to_token_stream().to_string()))
+    })
+}
+
+/// A generic function's copies for `list` (`<i64>, <f64>` or `<i64, String>`): each with the
+/// types put in for its type parameters and a name with them (`largest_i64`), and the call the
+/// shim makes (`largest::<i64>`).
+fn instantiations(f: &ItemFn, list: &str) -> Result<Vec<(ItemFn, String)>, String> {
+    use syn::visit_mut::VisitMut;
+    struct Put<'a>(&'a HashMap<String, syn::Type>);
+    impl VisitMut for Put<'_> {
+        fn visit_type_mut(&mut self, t: &mut syn::Type) {
+            if let syn::Type::Path(p) = t
+                && p.qself.is_none()
+                && let Some(id) = p.path.get_ident()
+                && let Some(to) = self.0.get(&id.to_string())
+            {
+                *t = to.clone();
+                return;
+            }
+            syn::visit_mut::visit_type_mut(self, t);
+        }
+    }
+    let params: Vec<String> = f
+        .sig
+        .generics
+        .type_params()
+        .map(|p| p.ident.to_string())
+        .collect();
+    let mut out = Vec::new();
+    let mut depth = 0;
+    let mut start = 0;
+    let mut sets = Vec::new();
+    for (i, c) in list.char_indices() {
+        match c {
+            '<' => depth += 1,
+            '>' => depth -= 1,
+            ',' if depth == 0 => {
+                sets.push(&list[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    sets.push(&list[start..]);
+    for set in sets.iter().map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        let inner = set
+            .strip_prefix('<')
+            .and_then(|s| s.strip_suffix('>'))
+            .unwrap_or(set);
+        let tys: syn::punctuated::Punctuated<syn::Type, syn::Token![,]> =
+            syn::parse::Parser::parse_str(syn::punctuated::Punctuated::parse_terminated, inner)
+                .map_err(|e| format!("`antweft: instantiate {set}` isn't a list of types: {e}"))?;
+        if tys.len() != params.len() {
+            return Err(format!(
+                "`antweft: instantiate {set}` gives {} type(s), but the function has {} type parameter(s)",
+                tys.len(),
+                params.len()
+            ));
+        }
+        let map: HashMap<String, syn::Type> = params.iter().cloned().zip(tys.iter().cloned()).collect();
+        let mut copy = f.clone();
+        copy.sig.generics = syn::Generics::default();
+        Put(&map).visit_signature_mut(&mut copy.sig);
+        let suffix: String = tys
+            .iter()
+            .map(|t| {
+                t.to_token_stream()
+                    .to_string()
+                    .chars()
+                    .map(|c| {
+                        if c.is_alphanumeric() {
+                            c.to_ascii_lowercase()
+                        } else {
+                            '_'
+                        }
+                    })
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("_");
+        let suffix = suffix
+            .split('_')
+            .filter(|p| !p.is_empty())
+            .collect::<Vec<_>>()
+            .join("_");
+        let name = f.sig.ident.unraw().to_string();
+        copy.sig.ident = syn::Ident::new(&format!("{name}_{suffix}"), f.sig.ident.span());
+        let call = format!(
+            "{name}::<{}>",
+            tys.iter()
+                .map(|t| t.to_token_stream().to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        out.push((copy, call));
+    }
+    Ok(out)
 }
 
 fn skip(name: &str, line: usize, reason: impl Into<String>, hint: Option<&str>) -> Skipped {
@@ -315,6 +513,20 @@ fn signature(
 
     let (result, native_result) = match &sig.output {
         ReturnType::Default => (None, None),
+        // `impl Iterator<Item = T>`: collected into a list as the call returns.
+        ReturnType::Type(_, ty) if iterator_item(ty).is_some() => {
+            let item = iterator_item(ty).expect("checked");
+            let r = return_type(&item, cx)
+                .map_err(|(why, hint)| skip(&name, line, format!("returns an iterator of {why}"), hint))?;
+            let item = r.ok_or_else(|| skip(&name, line, "returns an iterator of `()`", None))?;
+            (
+                Some(Type::List {
+                    item: Box::new(item),
+                    borrowed: false,
+                }),
+                Some(pretty(ty)),
+            )
+        }
         ReturnType::Type(_, ty) => {
             let r = return_type(ty, cx)
                 .map_err(|(why, hint)| skip(&name, line, format!("returns {why}"), hint))?;
@@ -1405,19 +1617,27 @@ fn is_class_struct(s: &syn::ItemStruct) -> bool {
 
 /// An `impl` block: a class's constructor, methods and static functions, or, for
 /// anything else, the reason its methods are skipped.
-fn impl_block(i: &syn::ItemImpl, cx: &Types, lines: &[&str], out: &mut Module) {
+fn impl_block(i: &syn::ItemImpl, cx: &Types, lines: &[&str], out: &mut Module, pub_traits: &[String]) {
     let owner = pretty(&i.self_ty);
+    // A `pub trait` of this file implemented for a class: its methods are the class's too.
+    // Other traits (Display, Drop, Clone, ...) aren't exported.
+    let own_trait = i.trait_.as_ref().is_some_and(|(neg, path, _)| {
+        neg.is_none() && path.segments.len() == 1 && pub_traits.contains(&path.segments[0].ident.to_string())
+    });
+    if i.trait_.is_some() && !own_trait {
+        return;
+    }
     let pub_fns: Vec<&syn::ImplItemFn> = i
         .items
         .iter()
         .filter_map(|it| match it {
-            syn::ImplItem::Fn(f) if matches!(f.vis, Visibility::Public(_)) => Some(f),
+            syn::ImplItem::Fn(f) if own_trait || matches!(f.vis, Visibility::Public(_)) => Some(f),
             _ => None,
         })
         .filter(|f| !marked_item(&f.attrs, &f.vis, lines, "skip"))
         .collect();
-    if pub_fns.is_empty() || i.trait_.is_some() {
-        return; // trait impls (Display, Drop, ...) aren't exported
+    if pub_fns.is_empty() {
+        return;
     }
     let skip_all = |out: &mut Module, why: &str, hint: Option<&str>| {
         for f in &pub_fns {

@@ -1307,3 +1307,40 @@ fn exports_take_bytes_lists_and_async_functions() {
         "{text}"
     );
 }
+
+/// Rust beyond concrete functions: a generic function instantiated by `antweft: instantiate`,
+/// an `impl Iterator` result collected into a list, and a `pub trait`'s methods on a class.
+#[test]
+fn rust_generics_iterators_and_traits() {
+    let dir = temp_project(
+        "rust-deep",
+        &[
+            (
+                "deep.rs",
+                "/// The larger of two values.\n// antweft: instantiate <i64>, <f64>, <String>\npub fn largest<T: PartialOrd>(a: T, b: T) -> T {\n    if a > b { a } else { b }\n}\n\n/// The squares up to `n`.\npub fn squares(n: u32) -> impl Iterator<Item = u64> {\n    (0..n as u64).map(|x| x * x)\n}\n\n/// Something with an area.\npub trait Shape {\n    fn area(&self) -> f64;\n    fn scale(&mut self, by: f64);\n}\n\n/// A circle.\npub struct Circle {\n    r: f64,\n}\n\nimpl Circle {\n    pub fn new(r: f64) -> Circle {\n        Circle { r }\n    }\n}\n\nimpl Shape for Circle {\n    fn area(&self) -> f64 {\n        3.0 * self.r * self.r\n    }\n    fn scale(&mut self, by: f64) {\n        self.r *= by;\n    }\n}\n",
+            ),
+            (
+                "main.py",
+                "import deep\nprint(deep.largest_i64(3, 9), deep.largest_f64(2.5, 1.5), deep.largest_string('pear', 'apple'), deep.squares(5))\n\
+                 c = deep.Circle(1.0)\nc.scale(2.0)\nprint(c.area())\n",
+            ),
+        ],
+    );
+    let (code, text) = run_in(&dir, &["run", "main.py"], &[]);
+    assert_eq!(code, Some(0), "{text}");
+    assert!(text.contains("9 2.5 pear [0, 1, 4, 9, 16]\n12.0"), "{text}");
+    let (_, check) = run_in(&dir, &["check"], &[]);
+    assert!(check.contains("largest_i64(a: int, b: int) -> int"), "{check}");
+    // The wrong number of types is named, with how to write it.
+    let src = std::fs::read_to_string(dir.join("deep.rs")).unwrap();
+    std::fs::write(
+        dir.join("deep.rs"),
+        src.replace("<i64>, <f64>, <String>", "<i64, f64>"),
+    )
+    .unwrap();
+    let (_, check) = run_in(&dir, &["check"], &[]);
+    assert!(
+        check.contains("gives 2 type(s), but the function has 1 type parameter(s)"),
+        "{check}"
+    );
+}

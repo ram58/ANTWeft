@@ -142,6 +142,10 @@ Two flags work with any command:
 ### What each language exports
 
 - **Rust:** every top-level `pub fn` in the file.
+  - **Generic functions** cross with the types you list: `// antweft: instantiate <i64>, <f64>` above
+    `pub fn largest<T: PartialOrd>(a: T, b: T) -> T` gives `largest_i64` and `largest_f64`. Use `<A, B>` for two
+    type parameters.
+  - **`impl Iterator<Item = T>`** results come back as a list.
 - **C:** every non-`static` function in the `.c` file. If there's a `.h` with the same name next to it, only the
   functions declared in the `.h`.
 - **C++:** a `.cpp` (or `.cc`, `.cxx`) file with a header of the same stem (`.hpp`, `.hh`, `.h`).
@@ -232,7 +236,8 @@ Two flags work with any command:
 ### Objects
 
 A type with methods stays on the native side, and Python holds it as a class.
-- **Rust:** `pub fn new(...) -> Self` is the constructor, `Counter(5)`. `&self` methods read the object and
+- **Rust:** methods from the struct's `impl` and from its `impl Trait for` blocks of a `pub trait` in the same file.
+  `pub fn new(...) -> Self` is the constructor, `Counter(5)`. `&self` methods read the object and
   `&mut self` methods change it; other `pub fn`s are static methods.
   - A function returning `*mut T`, with an `extern "C"` function named like a destructor, gives an object that
     destructor frees.

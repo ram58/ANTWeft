@@ -351,6 +351,9 @@ const SHIM_PRELUDE: &str = r#"//! Every shim returns a status: 0 ok, 1 panic, 2 
 
 use std::cell::{Cell, RefCell};
 use std::panic::{AssertUnwindSafe, catch_unwind};
+// The user's traits, in scope for trait methods (`g_self.area()` from `impl Shape for Circle`).
+// A glob import gives way to every name defined here.
+use user::*;
 
 /// A string or bytes value crossing the boundary. `owned` values are freed by Rust.
 #[repr(C)]
@@ -1004,9 +1007,23 @@ fn shim_fn(names: &Names, f: &Function, path: &str, target: Target) -> String {
     }
     // `r#` works for every function name, including keywords such as `type` (from `r#type`).
     let call = match target {
-        Target::Free => format!("user::r#{}({})", f.name, args.join(", ")),
+        // A generic function's instance names its call (`largest::<i64>`).
+        Target::Free => match &f.native_name {
+            Some(call) => format!("user::{call}({})", args.join(", ")),
+            None => format!("user::r#{}({})", f.name, args.join(", ")),
+        },
         Target::Static(class) => format!("user::{class}::r#{}({})", f.name, args.join(", ")),
         Target::Method(..) => format!("g_self.r#{}({})", f.name, args.join(", ")),
+    };
+    // An `impl Iterator` result is collected into the list Python gets.
+    let call = if f
+        .native_result
+        .as_deref()
+        .is_some_and(|r| r.trim_start().starts_with("impl "))
+    {
+        format!("{call}.collect::<Vec<_>>()")
+    } else {
+        call
     };
     let symbol = match target {
         Target::Free => names.symbol(&f.name),
