@@ -210,10 +210,17 @@ impl NativeCore {
 
     /// Every library file, so stale-file cleanup leaves them alone.
     pub fn files(&self) -> Vec<String> {
-        self.c_names()
-            .chain(self.rust_names())
-            .map(|l| self.file(l))
-            .collect()
+        let mut out = Vec::new();
+        for l in self.c_names().chain(self.rust_names()) {
+            out.push(self.file(l));
+            // Its import libraries (see `install_implib`): a build that doesn't relink the library
+            // still links against them.
+            if cfg!(windows) {
+                out.push(format!("lib{l}.dll.a"));
+                out.push(format!("{l}.lib"));
+            }
+        }
+        out
     }
 }
 

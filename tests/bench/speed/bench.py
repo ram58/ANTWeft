@@ -171,18 +171,21 @@ def main():
     print(f"\nCallbacks, 1,000 calls into Python: PyO3 {fmt(t_cb_p3)}, Antweft {fmt(t_cb_aw)} = "
           f"{t_cb_aw / t_cb_p3:.2f}x (limit {cb_limit:g}x): {callbacks}")
 
-    # Zero-copy: from 1,000 to 1M items, the call's
-    # time grows no more than passing the same memory as raw `&[u8]` does (within 1.2x). The
-    # functions do no work, so a copy would show up as growth; the fixed cost is recorded.
+    # Zero-copy: from 1,000 to 1M items (8 MB), the call's time grows by no more than passing
+    # the same memory as raw `&[u8]` does, plus 1 µs. The functions do no work, so a copy would
+    # show up as growth of hundreds of µs; a ratio of nanosecond timings is too noisy to judge
+    # on shared runners (a 70 ns difference once read as 1.25x). The fixed cost is recorded.
     small_ro = memoryview(array("d", range(1000))).toreadonly()
     assert fast.addr(BIG_RO) == fast.addr_bytes(BIG_RO_BYTES)
     t = {k: ns(f, (d,), 200_000) for k, f, d in (
         ("f64 1k", fast.addr, small_ro), ("f64 1M", fast.addr, BIG_RO),
         ("raw 1k", fast.addr_bytes, small_ro.cast("B")), ("raw 1M", fast.addr_bytes, BIG_RO_BYTES))}
     g_f64, g_raw = t["f64 1M"] / t["f64 1k"], t["raw 1M"] / t["raw 1k"]
-    zero_copy = "PASS" if g_f64 <= 1.2 * g_raw else "FAIL"
+    extra = (t["f64 1M"] - t["f64 1k"]) - (t["raw 1M"] - t["raw 1k"])
+    zero_copy = "PASS" if extra <= 1_000 else "FAIL"
     print(f"\nZero-copy: 1k -> 1M items, f64 view {fmt(t['f64 1k'])} -> {fmt(t['f64 1M'])} ({g_f64:.2f}x), "
-          f"raw &[u8] {fmt(t['raw 1k'])} -> {fmt(t['raw 1M'])} ({g_raw:.2f}x): {zero_copy}; "
+          f"raw &[u8] {fmt(t['raw 1k'])} -> {fmt(t['raw 1M'])} ({g_raw:.2f}x), growth beyond raw {extra:+.0f} ns "
+          f"(limit 1 µs): {zero_copy}; "
           f"fixed cost of format checks {t['f64 1k'] - t['raw 1k']:+.0f} ns")
 
     # Step 5: enums and options cost at most 2x the same call with a plain i64 (no PyO3

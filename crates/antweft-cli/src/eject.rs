@@ -498,7 +498,7 @@ class Build(build_ext):
         # MSVC compiles C as C11 only when asked; the extensions use C11 (`_Thread_local`).
         if self.compiler.compiler_type == "msvc":
             for ext in self.extensions:
-                ext.extra_compile_args = ["/std:c11"] + list(ext.extra_compile_args or [])
+                ext.extra_compile_args = ["/std:c11", "/experimental:c11atomics"] + list(ext.extra_compile_args or [])
         super().build_extensions()
 
     def run(self):
@@ -668,6 +668,9 @@ fn cmake_lists(name: &str, libs: &[serde_json::Value], c_modules: &[&project::So
          option(ANTWEFT_EXTENSIONS \"Also build the C and C++ modules' Python extensions\" ON)\n\
          if(NOT ANTWEFT_OUT)\n  set(ANTWEFT_OUT \"${{CMAKE_BINARY_DIR}}/out\")\nendif()\n\
          set(CMAKE_POSITION_INDEPENDENT_CODE ON)\n\
+         # C11 everywhere; MSVC also needs to be asked for C11 atomics (<stdatomic.h>).\n\
+         set(CMAKE_C_STANDARD 11)\n\
+         if(MSVC)\n  add_compile_options($<$<COMPILE_LANGUAGE:C>:/experimental:c11atomics>)\nendif()\n\
          set(CMAKE_WINDOWS_EXPORT_ALL_SYMBOLS ON)\n\
          set(CMAKE_SHARED_LIBRARY_PREFIX \"lib\")\nset(CMAKE_IMPORT_LIBRARY_PREFIX \"lib\")\n\
          set(CMAKE_MACOSX_RPATH ON)\nset(CMAKE_BUILD_WITH_INSTALL_NAME_DIR ON)\nset(CMAKE_INSTALL_NAME_DIR \"@rpath\")\n\

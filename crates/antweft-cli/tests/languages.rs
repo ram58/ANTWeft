@@ -1101,12 +1101,21 @@ fn rust_statics_exist_once() {
 #[test]
 fn cross_language_scenarios_eject_and_run_the_same() {
     let _machine = shared_machine();
-    // Lines with timings differ from run to run.
+    // Lines with timings differ from run to run. Scenario 5's top-k results all tie, and
+    // `std::partial_sort` leaves ties in an order each C++ library picks (natively zig's libc++,
+    // ejected the system's): its ids are compared as a set.
     let steady = |text: &str| -> Vec<String> {
         text.lines()
             .filter(|l| l.contains("PASS") || l.contains("==="))
             .filter(|l| !l.contains(" in ") && !l.contains("ms") && !l.contains("ns/"))
-            .map(String::from)
+            .map(|l| match (l.find("ids=["), l.find("], ")) {
+                (Some(a), Some(b)) if b > a => {
+                    let mut ids: Vec<&str> = l[a + 5..b].split(", ").collect();
+                    ids.sort_unstable();
+                    format!("{}{}{}", &l[..a + 5], ids.join(", "), &l[b..])
+                }
+                _ => l.to_string(),
+            })
             .collect()
     };
     for n in [4, 5] {
