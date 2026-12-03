@@ -36,9 +36,13 @@ jobs:
         platform:
           - { name: linux-x86_64, runner: ubuntu-latest, target: x86_64, manylinux: auto }
           - { name: linux-aarch64, runner: ubuntu-24.04-arm, target: aarch64, manylinux: auto }
+          # musl (Alpine and similar).
+          - { name: musllinux-x86_64, runner: ubuntu-latest, target: x86_64-unknown-linux-musl, manylinux: musllinux_1_2 }
+          - { name: musllinux-aarch64, runner: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl, manylinux: musllinux_1_2 }
           - { name: macos-arm64, runner: macos-latest, target: aarch64, manylinux: "off" }
           - { name: macos-x86_64, runner: macos-latest, target: x86_64, manylinux: "off" }
           - { name: windows-x86_64, runner: windows-latest, target: x64, manylinux: "off" }
+          - { name: windows-arm64, runner: windows-11-arm, target: aarch64, manylinux: "off" }
     runs-on: ${{ matrix.platform.runner }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4

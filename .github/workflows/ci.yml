@@ -119,6 +119,31 @@ jobs:
       - name: Fuzz every fixture under ASan
         run: tests/gate/fuzz/run_all.sh target/debug/antweft 2000 11
 
+  # `antweft eject --bazel`: the C and C++ files' Bazel targets build with Bazel (bazelisk is on
+  # the runner; the ejected .bazelversion pins Bazel).
+  bazel:
+    name: Eject to Bazel · ubuntu-latest
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install the pinned Rust toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.13"
+      - run: cargo build --bin antweft
+      - name: Run natively, eject with --bazel, build with Bazel
+        shell: bash
+        run: |
+          set -eux
+          cp -r tests/gate/bazel /tmp/proj
+          (cd /tmp/proj && "$GITHUB_WORKSPACE/target/debug/antweft" run --yes main.py)
+          "$GITHUB_WORKSPACE/target/debug/antweft" eject /tmp/proj --out /tmp/ejected --bazel --yes
+          cd /tmp/ejected
+          bazel build //...
+          ls -l bazel-bin/libutil.so bazel-bin/libmathx.so bazel-bin/libshape.so
+          nm -D --defined-only bazel-bin/libshape.so | grep square_area
+
   # Calls within 2x of PyO3 (Rust) and cffi (C), and big inputs running in parallel.
   speed:
     name: Speed vs PyO3 and cffi · ${{ matrix.os }}

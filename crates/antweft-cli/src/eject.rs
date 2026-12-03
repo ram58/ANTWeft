@@ -278,6 +278,8 @@ fn eject(root: &Path, dest: &Path, want_cmake: bool, want_bazel: bool) -> Result
         let (module, build) = bazel_files(&name, &core_libs, &c_modules);
         write(&dest.join("MODULE.bazel"), &module)?;
         write(&dest.join("BUILD.bazel"), &build)?;
+        // The Bazel version these files were checked with (bazelisk reads it).
+        write(&dest.join(".bazelversion"), "8.9.0\n")?;
     }
 
     // antweft/: the runtime package, and typings/.
@@ -791,7 +793,7 @@ fn bazel_files(
 ) -> (String, String) {
     use std::fmt::Write as _;
     let module = format!(
-        "# Ejected from Antweft {}. Yours now: edit freely.\nmodule(name = \"{}\")\n\nbazel_dep(name = \"rules_cc\", version = \"0.1.1\")\n",
+        "# Ejected from Antweft {}. Yours now: edit freely.\nmodule(name = \"{}\")\n\nbazel_dep(name = \"rules_cc\", version = \"0.2.29\")\nbazel_dep(name = \"platforms\", version = \"1.0.0\")\n",
         crate::VERSION,
         name.chars()
             .map(|c| if c.is_ascii_alphanumeric() {
@@ -888,7 +890,9 @@ fn bazel_files(
         let _ = write!(
             b,
             "\ncc_library(\n    name = \"{lib}\",\n    srcs = [{}],\n    hdrs = {headers},\n    includes = [\"{include}\"],{copts}\n    deps = [{}],\n)\n\n\
-             cc_shared_library(\n    name = \"lib{lib}\",\n    deps = [\":{lib}\"],\n    dynamic_deps = [{}],\n)\n",
+             cc_shared_library(\n    name = \"lib{lib}\",\n    deps = [\":{lib}\"],\n    dynamic_deps = [{}],\n\
+             \x20   shared_lib_name = select({{\n        \"@platforms//os:windows\": \"lib{lib}.dll\",\n\
+             \x20       \"@platforms//os:macos\": \"lib{lib}.dylib\",\n        \"//conditions:default\": \"lib{lib}.so\",\n    }}),\n)\n",
             srcs.join(", "),
             deps.join(", "),
             uses.iter()
