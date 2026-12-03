@@ -5,7 +5,7 @@ Generated extension modules import this package and raise these classes, so user
 catch them by name, e.g. ``except antweft.RustPanic``.
 """
 
-__version__ = "0.1.0.dev0"
+__version__ = "0.1.0"
 __all__ = ["AntweftError", "GoPanic", "NativeError", "RustPanic", "export", "library"]
 
 # Functions marked @export, by name, for the native side to find.

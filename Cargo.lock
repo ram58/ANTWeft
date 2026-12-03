@@ -63,7 +63,7 @@ dependencies = [
 
 [[package]]
 name = "antweft-build"
-version = "0.1.0-dev"
+version = "0.1.0"
 dependencies = [
  "antweft-core",
  "antweft-gen",
@@ -76,7 +76,7 @@ dependencies = [
 
 [[package]]
 name = "antweft-cli"
-version = "0.1.0-dev"
+version = "0.1.0"
 dependencies = [
  "antweft-build",
  "antweft-core",
@@ -93,7 +93,7 @@ dependencies = [
 
 [[package]]
 name = "antweft-core"
-version = "0.1.0-dev"
+version = "0.1.0"
 dependencies = [
  "serde",
  "toml",
@@ -101,7 +101,7 @@ dependencies = [
 
 [[package]]
 name = "antweft-gen"
-version = "0.1.0-dev"
+version = "0.1.0"
 dependencies = [
  "antweft-core",
  "serde_json",
@@ -109,7 +109,7 @@ dependencies = [
 
 [[package]]
 name = "antweft-scan-c"
-version = "0.1.0-dev"
+version = "0.1.0"
 dependencies = [
  "antweft-core",
  "tree-sitter",
@@ -118,7 +118,7 @@ dependencies = [
 
 [[package]]
 name = "antweft-scan-go"
-version = "0.1.0-dev"
+version = "0.1.0"
 dependencies = [
  "antweft-core",
  "tree-sitter",
@@ -127,7 +127,7 @@ dependencies = [
 
 [[package]]
 name = "antweft-scan-rust"
-version = "0.1.0-dev"
+version = "0.1.0"
 dependencies = [
  "antweft-core",
  "proc-macro2",

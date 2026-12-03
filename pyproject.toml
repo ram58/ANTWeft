@@ -6,26 +6,39 @@ build-backend = "maturin"
 
 [project]
 name = "antweft"
-description = "Put Python, Rust and C files in one folder and run them as one program"
+description = "Put Python, Rust, C, C++ and Go files in one folder and run them as one program"
 readme = "README.md"
 requires-python = ">=3.11"
 license = "PolyForm-Noncommercial-1.0.0"
 license-files = ["LICENSE.md", "COMMERCIAL-LICENSE.md"]
-keywords = ["rust", "c", "ffi", "extension", "build"]
+keywords = ["rust", "c", "c++", "go", "ffi", "extension", "build", "polyglot", "wasm"]
 classifiers = [
-    "Development Status :: 2 - Pre-Alpha",
+    "Development Status :: 3 - Alpha",
     "Environment :: Console",
     "Intended Audience :: Developers",
+    "Operating System :: MacOS",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: POSIX :: Linux",
     "Programming Language :: C",
+    "Programming Language :: C++",
+    "Programming Language :: Go",
     "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
     "Programming Language :: Rust",
     "Topic :: Software Development :: Build Tools",
+    "Topic :: Software Development :: Compilers",
 ]
 dynamic = ["version"]
 
 [project.urls]
 Repository = "https://github.com/ram58/ANTWeft"
 Issues = "https://github.com/ram58/ANTWeft/issues"
+Changelog = "https://github.com/ram58/ANTWeft/blob/main/CHANGELOG.md"
+Documentation = "https://github.com/ram58/ANTWeft#readme"
 
 [tool.maturin]
 # The `antweft` command is the binary; `import antweft` is the runtime package.
@@ -33,5 +46,8 @@ bindings = "bin"
 manifest-path = "crates/antweft-cli/Cargo.toml"
 python-source = "python"
 python-packages = ["antweft"]
-include = [{ path = "LICENSE-*", format = "sdist" }]
+include = [
+    { path = "LICENSE.md", format = "sdist" },
+    { path = "COMMERCIAL-LICENSE.md", format = "sdist" },
+]
 strip = true

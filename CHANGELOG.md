@@ -1,8 +1,33 @@
 # Changelog
 
-Antweft is pre-release (`0.1.0-dev`).
+## 0.1.0
 
-## Unreleased
+The first release, on PyPI as `antweft`: wheels for Linux (manylinux, x86_64 and aarch64), macOS (arm64 and
+x86_64) and Windows (x86_64), and the sdist, built by the release workflow from a `v0.1.0` tag, with Sigstore
+attestations, and published by PyPI trusted publishing.
+
+### Project settings and packages
+- **`antweft.toml`**: the Python, C compiler, zig, Go, Windows toolchain, C++ standard, files to leave out, and a
+  GIL choice or `skip` per function. Environment variables win over it; mistakes name their line.
+- **Python packages**: a script's PEP 723 metadata, or `pyproject.toml` dependencies, installed with uv (pip
+  without it) into `.antweft/venv`, which runs the program. Recorded in `antweft.lock` and the SBOM.
+
+### Calling across languages
+- **`@antweft.export`**: Rust, C and Go call Python functions by name (numbers, bool, strings), from any thread.
+- **C++ classes** are Python classes (public constructor and C-typed methods), each object deleted once; C++
+  exceptions stop at the boundary. C++ headers needn't guard their C++ for C.
+- **Rust statics** exist once in a file that is both a Python module and a C-ABI library.
+- **Go module folders**: a type's constructor and methods may be in any of its files.
+
+### Leaving and other targets
+- **`antweft eject`** handles the shared native core (CMake builds its C and C++ libraries); `--cmake` and
+  `--bazel` write those build files.
+- **Wasm** builds take C files (numbers, bool and strings).
+
+### Fixed
+- Windows: C-only projects' libraries exported nothing (msvc); C++ builds with zig's MinGW target; the ejected
+  extensions build with MSVC; a C file calling another links on Windows.
+- A declared function nothing defines is named on every linker, with `@antweft.export` as one way out.
 
 ### Licence
 - Antweft is now © 2026 RCT under the **PolyForm Noncommercial License 1.0.0**: free for personal and noncommercial

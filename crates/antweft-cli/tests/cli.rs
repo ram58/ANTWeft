@@ -9,8 +9,9 @@ fn version_names_the_build() {
     let out = antweft(&["--version"]);
     assert!(out.status.success());
     let text = stdout(&out);
-    // e.g. "antweft 0.1.0-dev (4e2d0df, aarch64-apple-darwin)"
-    assert!(text.starts_with("antweft 0.1.0-dev ("), "got: {text}");
+    // e.g. "antweft 0.1.0 (4e2d0df, aarch64-apple-darwin)"
+    let want = format!("antweft {} (", env!("CARGO_PKG_VERSION"));
+    assert!(text.starts_with(&want), "got: {text}");
     assert!(text.trim_end().ends_with(')'), "got: {text}");
 }
 
@@ -548,9 +549,10 @@ fn antweft_bugs_say_so_and_the_report_collects_them() {
     let (code, text) = run_in(&dir, &["bug-report"], &[]);
     assert_eq!(code, Some(0), "{text}");
     let report = std::fs::read_to_string(dir.join("antweft-bug-report.md")).unwrap();
+    let version = format!("- antweft {}", env!("CARGO_PKG_VERSION"));
     for want in [
         "## Environment",
-        "- antweft 0.1.0-dev",
+        version.as_str(),
         "## Last failure",
         "deliberately broken",
         "## Generated code",

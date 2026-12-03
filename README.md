@@ -16,11 +16,10 @@ $ antweft run main.py
 No bindings to write, no build files, no config. Antweft reads your function signatures, generates the glue, builds it,
 and runs your program. Calls run as fast as hand-written PyO3 (Rust) and cffi (C) bindings.
 
-> **Status: pre-release (`0.1.0-dev`).** Free for personal and noncommercial use; commercial use needs a licence
+> **Status: `0.1.0`, the first release.** Free for personal and noncommercial use; commercial use needs a licence
 > from RCT ([details](COMMERCIAL-LICENSE.md)).
-> - **Platforms:** Python calling Rust, C, C++ and Go works on macOS and Linux. Windows works for Rust and C; its
->   latest Go and shared-library fixes are waiting for a CI run.
-> - **Not yet:** a PyPI release, so install from source or a wheel (below).
+> - **Platforms:** Python calling Rust, C, C++ and Go works on macOS, Linux and Windows.
+> - **Install:** `pip install antweft` once 0.1.0 is on PyPI; until then, from a wheel or from source (below).
 > - **Records:** what's verified, and how, is in [Documents](#documents).
 
 **Contents:**
@@ -63,10 +62,16 @@ python3 -m venv .venv              # Windows: python -m venv .venv
 source .venv/bin/activate          # Windows: .venv\Scripts\activate
 ```
 
-**From a wheel file** (the easiest way, on any OS):
+**From PyPI:**
 
 ```sh
-pip install antweft-0.1.0.dev0-py3-none-<your-platform>.whl
+pip install antweft
+```
+
+**From a wheel file** (any OS):
+
+```sh
+pip install antweft-0.1.0-py3-none-<your-platform>.whl
 ```
 
 **From source:**
