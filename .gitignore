@@ -5,6 +5,3 @@ target/
 .antweft/
 .idea/
 .DS_Store
-spikes/*/ext/build/
-spikes/*/corpus/
-spikes/*/build/
