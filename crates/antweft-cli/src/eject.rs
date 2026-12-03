@@ -949,7 +949,7 @@ fn bazel_files(
         let deps: Vec<String> = uses.iter().map(|u| format!("\":{u}\"")).collect();
         let _ = write!(
             b,
-            "\ncc_library(\n    name = \"{lib}\",\n    srcs = [{}],\n    hdrs = {headers},\n    includes = [\"{include}\"],{copts}\n    deps = [{}],\n)\n\n\
+            "\ncc_library(\n    name = \"{lib}\",\n    srcs = [{}],\n    hdrs = {headers},\n    includes = [\"{include}\"],{copts}\n    deps = [{}],\n    # Only the cc_shared_library below makes lib{lib}.so; without this, both would.\n    linkstatic = True,\n)\n\n\
              cc_shared_library(\n    name = \"lib{lib}\",\n    deps = [\":{lib}\"],\n    dynamic_deps = [{}],\n\
              \x20   shared_lib_name = select({{\n        \"@platforms//os:windows\": \"lib{lib}.dll\",\n\
              \x20       \"@platforms//os:macos\": \"lib{lib}.dylib\",\n        \"//conditions:default\": \"lib{lib}.so\",\n    }}),\n)\n",
