@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.1 (3 December 2026)
 
 ### NumPy arrays and wheels for every platform
 - **NumPy arrays** cross without copying, in every language: Rust `ndarray` views and arrays and `&mut [T]`;

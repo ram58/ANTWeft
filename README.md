@@ -29,13 +29,13 @@ without being copied, so the pre- and post-processing around a model can be a na
 Apple M4 Pro, Python 3.13, NumPy 2.5, one thread; [how it's measured](guide/benchmarks.md). Then `antweft package
 --abi3` makes one wheel per platform for CPython 3.11 to 3.14, `manylinux_2_17` on Linux.
 
-> **Status: `0.1.0`, the first release.** Free for personal and noncommercial use, for a **30-day commercial
+> **Status: `0.1.1`.** Free for personal and noncommercial use, for a **30-day commercial
 > evaluation** at any company, and for companies with **fewer than 5 developers** using it. Other commercial use
 > needs a licence from RCT ([details](COMMERCIAL-LICENSE.md)).
 > - **Platforms:** Python calling Rust, C, C++ and Go works on macOS, Linux and Windows.
 > - **Wheels:** `antweft package --abi3` builds wheels that work on every CPython from 3.11, and `--ci` writes the
 >   GitHub workflow that builds them for Linux, macOS and Windows.
-> - **Install:** `pip install antweft` once 0.1.0 is on PyPI; until then, from a wheel or from source (below).
+> - **Install:** `pip install antweft` (macOS, Linux and Windows; Python 3.11 or newer).
 > - **Records:** what's verified, and how, is in [Documents](#documents).
 
 **Contents:**
@@ -70,8 +70,7 @@ prints the exact fix for anything missing.
 
 ## 2. Install
 
-Antweft isn't on PyPI yet, so you build it from source or install a wheel someone gave you. A virtual environment
-keeps things tidy:
+Install it from PyPI, from a wheel file, or from source. A virtual environment keeps things tidy:
 
 ```sh
 python3 -m venv .venv              # Windows: python -m venv .venv
@@ -87,7 +86,7 @@ pip install antweft
 **From a wheel file** (any OS):
 
 ```sh
-pip install antweft-0.1.0-py3-none-<your-platform>.whl
+pip install antweft-0.1.1-py3-none-<your-platform>.whl
 ```
 
 **From source:**
