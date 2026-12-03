@@ -55,9 +55,12 @@ func GoIngestBatch(
 	wg.Wait()
 
 	// Verify shared C global state consistency between Go and Rust
-	goSeen := uint64(C.core_get_global_counter())
+	// Other callers may still be adding to the counter, so Rust's reading must fall between two
+	// readings through Go; a separate copy of the counter would fall outside them.
+	goBefore := uint64(C.core_get_global_counter())
 	rustSeen := uint64(C.rust_read_c_global_counter())
-	if goSeen != rustSeen {
+	goAfter := uint64(C.core_get_global_counter())
+	if rustSeen < goBefore || rustSeen > goAfter {
 		// Split-brain static linking detected! Return sentinel error code
 		return C.uint64_t(0xFFFFFFFFFFFFFFFF)
 	}
