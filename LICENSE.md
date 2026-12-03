@@ -1,7 +1,9 @@
 Required Notice: Copyright (c) 2026 RCT (https://github.com/ram58)
 
 Antweft is licensed under the PolyForm Noncommercial License 1.0.0, below: free for personal and other
-noncommercial use. Commercial use needs a separate licence from RCT; see COMMERCIAL-LICENSE.md.
+noncommercial use. RCT also grants, in COMMERCIAL-LICENSE.md, free commercial use for a 30-day evaluation and for
+organisations with fewer than 5 developers using Antweft. Other commercial use needs a separate licence from RCT;
+see COMMERCIAL-LICENSE.md.
 
 ---
 

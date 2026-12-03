@@ -16,8 +16,9 @@ $ antweft run main.py
 No bindings to write, no build files, no config. Antweft reads your function signatures, generates the glue, builds it,
 and runs your program. Calls run as fast as hand-written PyO3 (Rust) and cffi (C) bindings.
 
-> **Status: `0.1.0`, the first release.** Free for personal and noncommercial use; commercial use needs a licence
-> from RCT ([details](COMMERCIAL-LICENSE.md)).
+> **Status: `0.1.0`, the first release.** Free for personal and noncommercial use, for a **30-day commercial
+> evaluation** at any company, and for companies with **fewer than 5 developers** using it. Other commercial use
+> needs a licence from RCT ([details](COMMERCIAL-LICENSE.md)).
 > - **Platforms:** Python calling Rust, C, C++ and Go works on macOS, Linux and Windows.
 > - **Install:** `pip install antweft` once 0.1.0 is on PyPI; until then, from a wheel or from source (below).
 > - **Records:** what's verified, and how, is in [Documents](#documents).
@@ -622,7 +623,10 @@ The tests that need the network (crates.io, the Go proxy) skip themselves, sayin
 
 - **Free** for personal use (study, hobby projects, research, experiments) and for the noncommercial organisations the
   licence names: charities, schools and universities, public research, and government.
-- **Commercial use needs a separate licence from RCT**: use at or for a company, in paid work, or in a product or
-  service. See [COMMERCIAL-LICENSE.md](COMMERCIAL-LICENSE.md) for how to get one.
+- **Free to evaluate at work for 30 days**, including in CI, with nothing to sign: any company may try it.
+- **Free for small teams**: a company with fewer than 5 developers using Antweft may use it commercially, including
+  in production.
+- **Other commercial use needs a separate licence from RCT.** See [COMMERCIAL-LICENSE.md](COMMERCIAL-LICENSE.md),
+  which has an FAQ.
 
 Versions published before 2 December 2026 were under MIT OR Apache-2.0, and keep those terms.
