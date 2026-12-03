@@ -867,7 +867,8 @@ fn bazel_files(
          load(\"@rules_cc//cc:defs.bzl\", \"cc_library\", \"cc_shared_library\")\n",
         crate::VERSION
     );
-    let headers = "glob([\"src/**/*.h\", \"src/**/*.hh\", \"src/**/*.hpp\"])";
+    // A project of plain C files may have no headers: Bazel refuses an empty glob unless told.
+    let headers = "glob([\"src/**/*.h\", \"src/**/*.hh\", \"src/**/*.hpp\"], allow_empty = True)";
     // Every C or C++ file: as the core describes it, or a plain module's file on its own.
     let mut entries: Vec<BazelLib> = Vec::new();
     for l in libs {
