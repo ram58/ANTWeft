@@ -113,7 +113,7 @@ pub(super) fn in_converter(t: &Type) -> String {
     };
     format!(
         "\n/* {py} from Python. */\nstatic int aw_in_{m}(PyObject *o, const char *fn, const char *path, aw_arena *a, aw_list *out) {{\n{buffer}    \
-         PyObject *s = aw_seq(o, fn, path, {what}, a);\n    if (!s) return -1;\n    Py_ssize_t n = PySequence_Fast_GET_SIZE(s);\n    PyObject **items = PySequence_Fast_ITEMS(s);\n    \
+         PyObject *s = aw_seq(o, fn, path, {what}, a);\n    if (!s) return -1;\n    Py_ssize_t n = AW_SEQ_SIZE(s);\n    PyObject **items = aw_seq_items(s, a);\n    if (n && !items) return -1; /* an empty list may have no item array */\n    \
          {cty} *arr = aw_alloc_n(a, (size_t)n, sizeof({cty}));\n    if (!arr) return -1;\n    for (Py_ssize_t i = 0; i < n; i++) {{\n        PyObject *it = items[i];\n{body}    }}\n    \
          a->bytes += sizeof({cty}) * (size_t)n;\n    out->ptr = arr;\n    out->len = (size_t)n;\n    return 0;\n}}\n",
         py = t.python(),
@@ -185,7 +185,7 @@ pub(super) fn map_in_converter(t: &Type, key: &Type, value: &Type) -> String {
     };
     format!(
         "\n/* {py} from Python. */\nstatic int aw_in_{m}(PyObject *o, const char *fn, const char *path, aw_arena *a, aw_map *out) {{\n    \
-         if (!PyDict_Check(o)) {{\n        PyErr_Format(PyExc_TypeError, \"%s() argument '%s' must be dict, not %.100s\", fn, path, Py_TYPE(o)->tp_name);\n        return -1;\n    }}\n    \
+         if (!PyDict_Check(o)) {{\n        PyErr_Format(PyExc_TypeError, \"%s() argument '%s' must be dict, not %.100s\", fn, path, AW_TNAME(Py_TYPE(o)));\n        return -1;\n    }}\n    \
          PyObject *k, *v;\n    if (aw_dict_split(o, a, &k, &v) < 0) return -1;\n    \
          char p[256];\n    snprintf(p, sizeof p, \"%s.keys()\", path);\n    if (aw_in_{lk}(k, fn, p, a, &out->keys) < 0) return -1;\n    \
          snprintf(p, sizeof p, \"%s.values()\", path);\n    return aw_in_{lv}(v, fn, p, a, &out->values);\n}}\n",
@@ -204,7 +204,7 @@ pub(super) fn set_in_converter(t: &Type, item: &Type) -> String {
     });
     format!(
         "\n/* {py} from Python. */\nstatic int aw_in_{m}(PyObject *o, const char *fn, const char *path, aw_arena *a, aw_list *out) {{\n    \
-         if (!PySet_Check(o) && !PyFrozenSet_Check(o)) {{\n        PyErr_Format(PyExc_TypeError, \"%s() argument '%s' must be set or frozenset, not %.100s\", fn, path, Py_TYPE(o)->tp_name);\n        return -1;\n    }}\n    \
+         if (!PySet_Check(o) && !PyFrozenSet_Check(o)) {{\n        PyErr_Format(PyExc_TypeError, \"%s() argument '%s' must be set or frozenset, not %.100s\", fn, path, AW_TNAME(Py_TYPE(o)));\n        return -1;\n    }}\n    \
          PyObject *l = PySequence_List(o);\n    if (!l) return -1;\n    if (aw_hold(a, 1, l) < 0) {{\n        Py_DECREF(l);\n        return -1;\n    }}\n    \
          return aw_in_{list}(l, fn, path, a, out);\n}}\n",
         py = t.python(),
@@ -445,6 +445,7 @@ pub(super) fn c_type(t: &Type) -> String {
         Type::Map { .. } => "aw_map".into(),
         Type::Set { .. } => "aw_list".into(),
         Type::Callback { .. } => "aw_callback".into(),
+        Type::Array { .. } => "aw_array".into(),
     }
 }
 

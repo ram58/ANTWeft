@@ -99,29 +99,32 @@ pub fn user_crate_manifest(names: &Names, source: &Path, cdylib: bool, deps: Opt
     )
 }
 
-/// The shim crate: `(Cargo.toml, lib.rs)`.
-pub fn shim_crate(names: &Names, module: &Module, user_dir: &str, cdylib: bool) -> (String, String) {
+/// The shim crate: `(Cargo.toml, lib.rs)`. `deps`: the file's `[dependencies]` lines, if any.
+pub fn shim_crate(
+    names: &Names,
+    module: &Module,
+    user_dir: &str,
+    cdylib: bool,
+    deps: Option<&str>,
+) -> (String, String) {
     shim_crate_on(
         names,
         module,
         &names.user_crate,
         &format!("../{user_dir}"),
         cdylib,
-        false,
+        deps,
     )
 }
 
-/// [`shim_crate`] for a file whose dependencies include Tokio: its `async fn`s run on a Tokio
-/// runtime, which Tokio's timers and I/O need.
-pub fn shim_crate_tokio(names: &Names, module: &Module, user_dir: &str, cdylib: bool) -> (String, String) {
-    shim_crate_on(
-        names,
-        module,
-        &names.user_crate,
-        &format!("../{user_dir}"),
-        cdylib,
-        true,
-    )
+/// The line naming dependency `name` in `deps` (`[dependencies]` lines or a whole
+/// `Cargo.toml`): `ndarray = "0.16"`, for the shim to name the same crate.
+pub fn dependency_line(deps: &str, name: &str) -> Option<String> {
+    deps.lines().map(str::trim).find_map(|l| {
+        let rest = l.strip_prefix(name)?.trim_start();
+        let value = rest.strip_prefix('=')?.trim();
+        Some(format!("{name} = {value}"))
+    })
 }
 
 /// The shim crate over any user crate: `package` is its Cargo package name and `path` its folder,
@@ -133,8 +136,20 @@ pub fn shim_crate_on(
     package: &str,
     path: &str,
     cdylib: bool,
-    tokio: bool,
+    deps: Option<&str>,
 ) -> (String, String) {
+    // Async functions with Tokio run on a Tokio runtime, which its timers and I/O need.
+    let tokio = deps.is_some_and(|d| {
+        d.lines().any(|l| {
+            let t = l.trim_start();
+            t.starts_with("tokio ") || t.starts_with("tokio=") || t.starts_with("[dependencies.tokio]")
+        })
+    });
+    // `ndarray` arrays: the shim makes views and takes results apart with the user's own version.
+    let ndarray = module_uses_ndarray(module).then(|| {
+        deps.and_then(|d| dependency_line(d, "ndarray"))
+            .unwrap_or_else(|| "ndarray = \"0.16\"".into())
+    });
     let mut manifest = format!(
         "# {HEADER}\n\
          [package]\n\
@@ -157,6 +172,10 @@ pub fn shim_crate_on(
     // Async functions with Tokio: the runtime they run on (cargo unifies it with the file's own).
     if tokio {
         manifest.push_str("tokio = { version = \"1\", features = [\"rt-multi-thread\"] }\n");
+    }
+    if let Some(line) = &ndarray {
+        manifest.push_str(line);
+        manifest.push('\n');
     }
 
     let mut lib = format!(
@@ -192,6 +211,18 @@ pub fn shim_crate_on(
          pub extern \"C\" fn {}(buf: AwBuf) {{\n    buf.free();\n}}\n",
         names.free_symbol()
     ));
+    lib.push_str(&format!(
+        "\n/// Frees an array Rust handed to the extension module (a boxed slice of `bytes` bytes).\n\
+         #[unsafe(no_mangle)]\n\
+         pub extern \"C\" fn {}(ptr: *mut u8, bytes: usize, align: usize) {{\n    \
+         if !ptr.is_null() && bytes != 0 {{\n        \
+         // SAFETY: made by `aw_array_from_vec` from a boxed slice with exactly this layout.\n        \
+         unsafe {{ std::alloc::dealloc(ptr, std::alloc::Layout::from_size_align_unchecked(bytes, align)) }};\n    }}\n}}\n",
+        names.array_free_symbol()
+    ));
+    if ndarray.is_some() {
+        lib.push_str(NDARRAY_HELPERS);
+    }
     let path = module.path.to_string_lossy().replace('\\', "/");
     for d in module.definitions() {
         match d {
@@ -315,6 +346,7 @@ fn raw_type(t: &Type) -> String {
         Type::Map { .. } => "AwMap".into(),
         Type::Set { .. } => "AwList".into(),
         Type::Callback { .. } => "AwCallback".into(),
+        Type::Array { .. } => "AwArray".into(),
     }
 }
 
@@ -385,6 +417,54 @@ fn free_fn(names: &Names, t: &Type) -> String {
 }
 
 /// The shared part of every shim crate: the boundary types, panic capture and conversions.
+/// Making `ndarray` views of array arguments and taking array results apart (ndarray 0.16+).
+const NDARRAY_HELPERS: &str = r#"
+/// A read-only view of an array argument; its dimension type comes from the user's signature.
+unsafe fn aw_nd_view<'a, T, D: ::ndarray::Dimension>(a: AwArray) -> ::ndarray::ArrayView<'a, T, D> {
+    // SAFETY: the extension module checked the item type and that the memory is contiguous.
+    let v = unsafe { ::ndarray::ArrayView::from_shape_ptr(::ndarray::IxDyn(&a.shape[..a.ndim]), aw_arr_ptr::<T>(a) as *const T) };
+    v.into_dimensionality::<D>().expect("the extension module checked the number of dimensions")
+}
+/// A view of an array argument the function writes into.
+unsafe fn aw_nd_view_mut<'a, T, D: ::ndarray::Dimension>(a: AwArray) -> ::ndarray::ArrayViewMut<'a, T, D> {
+    // SAFETY: as above, and the caller's buffer is writable.
+    let v = unsafe { ::ndarray::ArrayViewMut::from_shape_ptr(::ndarray::IxDyn(&a.shape[..a.ndim]), aw_arr_ptr::<T>(a)) };
+    v.into_dimensionality::<D>().expect("the extension module checked the number of dimensions")
+}
+/// An array result: its own memory when it's one row-major block, otherwise a row-major copy.
+fn aw_nd_out<T: Clone, D: ::ndarray::Dimension>(a: ::ndarray::Array<T, D>) -> AwArray {
+    let shape: Vec<usize> = a.shape().to_vec();
+    let n: usize = shape.iter().product();
+    let v: Vec<T> = if a.is_standard_layout() {
+        let (v, off) = a.into_raw_vec_and_offset();
+        let off = off.unwrap_or(0);
+        if off == 0 && v.len() == n { v } else { v[off..off + n].to_vec() }
+    } else {
+        a.iter().cloned().collect()
+    };
+    aw_array_from_vec(v, &shape)
+}
+"#;
+
+/// Does the module use `ndarray` types (arrays other than `&mut [T]`)?
+fn module_uses_ndarray(module: &Module) -> bool {
+    let nd = |t: &Type, native: &str| {
+        matches!(t, Type::Array { .. }) && !native.replace(' ', "").starts_with("&mut[")
+    };
+    let f_uses = |f: &Function| {
+        f.params.iter().any(|p| nd(&p.ty, &p.native))
+            || f.result
+                .as_ref()
+                .is_some_and(|t| nd(t, f.native_result.as_deref().unwrap_or("")))
+    };
+    module.functions.iter().any(f_uses)
+        || module.classes.iter().any(|c| {
+            c.methods.iter().any(|m| f_uses(&m.function))
+                || c.statics.iter().any(f_uses)
+                || c.constructor.iter().any(f_uses)
+        })
+}
+
 const SHIM_PRELUDE: &str = r#"//! Every shim returns a status: 0 ok, 1 panic, 2 `Err`. On 1 and 2 it fills `err`.
 // Warnings here would be about Antweft's code, not the user's: keep them out of sight.
 #![allow(warnings, clippy::all)]
@@ -489,6 +569,37 @@ unsafe fn text<'a>(ptr: *const u8, len: usize) -> &'a str {
 pub struct AwList {
     ptr: *mut u8,
     len: usize,
+}
+/// An array: C-contiguous items and their shape. As a parameter it points at the caller's
+/// memory; as a result, at a boxed slice of `bytes` bytes the extension frees with
+/// `antweft_<module>_free_array`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct AwArray {
+    ptr: *mut u8,
+    ndim: usize,
+    shape: [usize; 8],
+    bytes: usize,
+    align: usize,
+}
+/// An array argument's first item, or a dangling (aligned) pointer when it has none.
+fn aw_arr_ptr<T>(a: AwArray) -> *mut T {
+    if a.ptr.is_null() { std::ptr::NonNull::<T>::dangling().as_ptr() } else { a.ptr as *mut T }
+}
+/// A one-dimensional array the function writes into: `&mut [T]` over the caller's memory.
+unsafe fn aw_mut_slice<'a, T>(a: AwArray) -> &'a mut [T] {
+    let n = if a.ndim == 0 { 1 } else { a.shape[0] };
+    // SAFETY: the extension module checked the item type and that it's writable and contiguous.
+    unsafe { std::slice::from_raw_parts_mut(aw_arr_ptr::<T>(a), n) }
+}
+/// A result array from a `Vec` of its items in row-major order.
+fn aw_array_from_vec<T>(v: Vec<T>, shape: &[usize]) -> AwArray {
+    assert!(shape.len() <= 8, "an array with {} dimensions can't cross; at most 8 can", shape.len());
+    let b = v.into_boxed_slice();
+    let bytes = std::mem::size_of_val(&*b);
+    let mut s = [0usize; 8];
+    s[..shape.len()].copy_from_slice(shape);
+    AwArray { ptr: Box::into_raw(b) as *mut u8, ndim: shape.len(), shape: s, bytes, align: std::mem::align_of::<T>() }
 }
 /// Parameters, from the extension module's boundary form (borrowed for the call).
 trait FromAw: Sized {
@@ -746,7 +857,8 @@ fn rust_type(t: &Type) -> String {
         | Type::Object { .. }
         | Type::Map { .. }
         | Type::Set { .. }
-        | Type::Callback { .. } => raw_type(t),
+        | Type::Callback { .. }
+        | Type::Array { .. } => raw_type(t),
     }
 }
 
@@ -771,6 +883,7 @@ fn ret(t: &Type, expr: &str) -> String {
             format!("IntoRaw::into_raw({expr})")
         }
         Type::Callback { .. } => unreachable!("callbacks are never returned"),
+        Type::Array { .. } => format!("aw_nd_out({expr})"),
         Type::Result { ok, .. } => {
             let ok = match ok.as_deref() {
                 Some(t) => ret(t, "v"),
@@ -1015,6 +1128,18 @@ fn shim_fn(names: &Names, f: &Function, path: &str, target: Target) -> String {
                 params.push(format!("{a}: i64"));
                 args.push(format!("unsafe {{ FromAw::from_raw({a}) }}"));
             }
+            // An array over the caller's memory: `&mut [T]`, or an `ndarray` view.
+            Type::Array { mutable, .. } => {
+                params.push(format!("{a}: AwArray"));
+                let helper = if p.native.replace(' ', "").starts_with("&mut[") {
+                    "aw_mut_slice"
+                } else if *mutable {
+                    "aw_nd_view_mut"
+                } else {
+                    "aw_nd_view"
+                };
+                args.push(format!("unsafe {{ {helper}({a}) }}"));
+            }
             Type::Record(_) => {
                 params.push(format!("{a}: {}", raw_type(&p.ty)));
                 if p.native.trim_start().starts_with('&') {
@@ -1150,6 +1275,8 @@ mod tests {
             length: None,
             callback: Default::default(),
             out: false,
+            dims: Vec::new(),
+            shape: None,
         };
         Module {
             go_package: None,
@@ -1177,7 +1304,7 @@ mod tests {
     #[test]
     fn shim_calls_the_user_crate_and_catches_panics() {
         let names = Names::new("fast").unwrap();
-        let (manifest, lib) = shim_crate(&names, &module(), "fast", false);
+        let (manifest, lib) = shim_crate(&names, &module(), "fast", false, None);
         assert!(manifest.contains("crate-type = [\"staticlib\"]"));
         assert!(manifest.contains("user = { package = \"fast\", path = \"../fast\" }"));
         assert!(lib.contains(
@@ -1222,6 +1349,8 @@ mod tests {
             length: None,
             callback: Default::default(),
             out: false,
+            dims: Vec::new(),
+            shape: None,
         };
         let mut m = module();
         m.functions = vec![
@@ -1246,7 +1375,7 @@ mod tests {
                 2,
             ),
         ];
-        let (_, lib) = shim_crate(&Names::new("fast").unwrap(), &m, "fast", false);
+        let (_, lib) = shim_crate(&Names::new("fast").unwrap(), &m, "fast", false, None);
         // rustc checks every value the scanner read; unchecked values can't reach a variant.
         assert!(lib.contains("    assert!(user::Color::Green as i64 == -5);"));
         assert!(lib.contains("            -5 => user::Color::Green,"));
@@ -1291,12 +1420,14 @@ mod tests {
                 length: None,
                 callback: Default::default(),
                 out: false,
+                dims: Vec::new(),
+                shape: None,
             }],
             Some(point),
             Some("Point".into()),
             2,
         )];
-        let (_, lib) = shim_crate(&Names::new("fast").unwrap(), &m, "fast", false);
+        let (_, lib) = shim_crate(&Names::new("fast").unwrap(), &m, "fast", false, None);
         assert!(lib.contains("#[repr(C)]\npub struct AwRec_Point {\n    f_x: f64,\n    f_type: AwBuf,\n}"));
         // Keyword field names work through raw identifiers.
         assert!(lib.contains("            r#type: unsafe { FromAw::from_raw(r.f_type) },"));
@@ -1325,6 +1456,8 @@ mod tests {
             length: None,
             callback: Default::default(),
             out: false,
+            dims: Vec::new(),
+            shape: None,
         };
         let mut m = module();
         m.functions = vec![Function::new(
@@ -1358,7 +1491,7 @@ mod tests {
             statics: vec![],
             drop: None,
         }];
-        let (_, lib) = shim_crate(&Names::new("fast").unwrap(), &m, "fast", false);
+        let (_, lib) = shim_crate(&Names::new("fast").unwrap(), &m, "fast", false, None);
         assert!(lib.contains("pub extern \"C\" fn antweft_fast_drop_Counter(h: *mut std::ffi::c_void)"));
         assert!(lib.contains("pub extern \"C\" fn antweft_fast__Counter__new(a_start: i64, out: *mut *mut std::ffi::c_void, err: *mut AwError)"));
         assert!(lib.contains("Ok(aw_box(user::Counter::r#new((a_start as _))))"));

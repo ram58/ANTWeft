@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+### NumPy arrays and wheels for every platform
+- **NumPy arrays** cross without copying, in every language: Rust `ndarray` views and arrays and `&mut [T]`;
+  C, C++ and Go name arrays and their sizes in `// antweft: array img[h][w][3], mut out[h][w], return[n]`.
+  Sizes come from the shapes (Python doesn't pass them) and are checked across arrays. Results are NumPy arrays that
+  own the native memory. Parameters also take DLPack objects (PyTorch tensors on the CPU) and nested lists.
+- **`antweft package --abi3`**: one wheel for every CPython from 3.11 (the stable ABI).
+- **manylinux**: Linux wheels are built against glibc 2.17 (`manylinux_2_17`), and their tag comes from what the
+  built files need (musllinux on Alpine).
+- **`antweft package --ci`** writes a GitHub Actions workflow building the wheels on Linux, macOS and Windows.
+- **examples/08-ml-pipeline**: C++ image pre-processing, Rust tokenising and Go non-maximum suppression around a
+  model, 13-25x faster than the NumPy or Python versions.
+
 ### New since the last notes
 - **Async Rust**: a `pub async fn` is awaitable from Python (it runs on a worker thread with the GIL released);
   a crate naming Tokio gets a Tokio runtime. The stubs show `async def`.

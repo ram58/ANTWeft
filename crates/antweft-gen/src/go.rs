@@ -81,6 +81,8 @@ typedef struct { uint8_t *ptr; size_t len; bool owned; } aw_buf;
 typedef struct { aw_buf msg; aw_buf file; uint32_t line; } aw_error;
 typedef struct { void *ptr; size_t len; } aw_list;
 typedef struct { aw_list keys; aw_list values; } aw_map;
+// An array: C-contiguous items and their shape, as the extension's aw_array.
+typedef struct { void *ptr; size_t ndim; size_t shape[8]; size_t bytes; size_t align; } aw_array;
 // A Python callable for one call: the extension's trampoline takes the GIL itself.
 typedef struct { int32_t (*call)(void *, const void *, void *); void *ctx; } aw_callback;
 static inline int32_t aw_cb_invoke(aw_callback cb, const void *args, void *out) { return cb.call(cb.ctx, args, out); }
@@ -156,6 +158,38 @@ func freeBuf(b C.aw_buf) {
 	if b.owned {
 		C.free(unsafe.Pointer(b.ptr))
 	}
+}
+
+// An array argument as a slice over the caller's memory: no copy. Go code must not keep it
+// after the call returns.
+func awSlice[T any](a C.aw_array) []T {
+	n := 1
+	for k := 0; k < int(a.ndim); k++ {
+		n *= int(a.shape[k])
+	}
+	if n == 0 || a.ptr == nil {
+		return []T{}
+	}
+	return unsafe.Slice((*T)(a.ptr), n)
+}
+
+// An array result: the slice copied into C memory the NumPy array owns, with its shape.
+func awArrayOut[T any](v []T, shape []int) C.aw_array {
+	var r C.aw_array
+	r.ndim = C.size_t(len(shape))
+	for k, d := range shape {
+		r.shape[k] = C.size_t(d)
+	}
+	var zero T
+	size := int(unsafe.Sizeof(zero))
+	r.align = C.size_t(size)
+	if len(v) > 0 {
+		p := C.malloc(C.size_t(len(v) * size))
+		copy(unsafe.Slice((*T)(p), len(v)), v)
+		r.ptr = p
+		r.bytes = C.size_t(len(v) * size)
+	}
+	return r
 }
 
 func b2u(b bool) C.uint8_t {
@@ -332,6 +366,7 @@ impl<'a> Gen<'a> {
             Type::Map { .. } => "aw_map".into(),
             Type::Set { .. } => "aw_list".into(),
             Type::Callback { .. } => "aw_callback".into(),
+            Type::Array { .. } => "aw_array".into(),
         }
     }
 
@@ -387,6 +422,13 @@ impl<'a> Gen<'a> {
             "\n// --- {shown} ---\n\n//export {free}\nfunc {free}(b C.aw_buf) {{\n\tfreeBuf(b)\n}}\n",
             free = names.free_symbol()
         );
+        if crate::pyext::returns_array(m) {
+            let _ = write!(
+                s,
+                "\n//export {sym}\nfunc {sym}(p unsafe.Pointer, bytes C.size_t, align C.size_t) {{\n\tC.free(p)\n}}\n",
+                sym = names.array_free_symbol()
+            );
+        }
         // rustc-style proof that the scanner read every enum value right: an index that only
         // compiles when the constant equals the value.
         for t in &types {
@@ -483,8 +525,23 @@ impl<'a> Gen<'a> {
                 qualify(c, &m.name)
             );
         }
+        // A size taken from an array: read from it, not passed.
+        let size_of = |q: &antweft_core::Param| -> Option<String> {
+            let sh = q.shape.as_ref()?;
+            let j = f.params.iter().position(|x| x.name == sh.array)?;
+            Some(format!("{}(a{j}.shape[{}])", q.native.trim(), sh.axis))
+        };
         for (i, p) in f.params.iter().enumerate() {
+            if let Some(expr) = size_of(p) {
+                args.push(expr);
+                continue;
+            }
             match &p.ty {
+                Type::Array { .. } => {
+                    params.push(format!("a{i} C.aw_array"));
+                    let elem = p.native.trim().trim_start_matches("[]");
+                    args.push(format!("awSlice[{elem}](a{i})"));
+                }
                 Type::Object { name, mutable } => {
                     params.push(format!("a{i} C.uintptr_t"));
                     let (lock, unlock) = if *mutable {
@@ -547,8 +604,42 @@ impl<'a> Gen<'a> {
             }
             _ => String::new(),
         };
+        // An array result: its length checked against the shape the comment names.
+        let shape: Vec<String> = f
+            .result_dims
+            .iter()
+            .map(|d| match d {
+                antweft_core::Dim::Fixed(n) => n.to_string(),
+                antweft_core::Dim::Any => "0".into(),
+                antweft_core::Dim::Param(name) => {
+                    let (j, q) = f
+                        .params
+                        .iter()
+                        .enumerate()
+                        .find(|(_, q)| q.name == *name)
+                        .expect("checked by the scanner");
+                    size_of(q).map_or_else(|| format!("int(a{j})"), |e| format!("int({e})"))
+                }
+            })
+            .collect();
+        let result_shape = f
+            .result_dims
+            .iter()
+            .map(antweft_core::Dim::shown)
+            .collect::<Vec<_>>()
+            .join(", ");
         let store = |g: &mut Gen, v: &str| match ok {
             None => String::new(),
+            Some(Type::Array { item, .. }) => {
+                let elem = ok_native.trim().trim_start_matches("[]").to_string();
+                let _ = item;
+                format!(
+                    "\tshape := []int{{{}}}\n\tn := 1\n\tfor _, d := range shape {{\n\t\tif d < 0 {{\n\t\t\tfail(e, \"a negative size for its result\")\n\t\t\treturn 2\n\t\t}}\n\t\tn *= d\n\t}}\n\
+                     \tif len({v}) != n {{\n\t\tfail(e, fmt.Sprintf(\"returned %d items; its result's shape ({result_shape}) = %v needs %d\", len({v}), shape, n))\n\t\treturn 2\n\t}}\n\
+                     \t*out = awArrayOut[{elem}]({v}, shape)\n",
+                    shape.join(", ")
+                )
+            }
             Some(t) => format!("\t*out = {}\n", g.go_out(t, &ok_native, v)),
         };
         let body = match &f.result {

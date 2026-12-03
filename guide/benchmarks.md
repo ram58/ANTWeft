@@ -56,6 +56,24 @@ Enums and options, against the same call with a plain `i64` (PyO3 has no IntEnum
 | buffer: total 1M f64, read-only view | 539.1 µs | 535.8 µs | 0.99x |
 | buffer: total 1M f64, writable array (copy-then-release) | 536.7 µs | 643.2 µs | 1.20x |
 
+## Pre- and post-processing around a model
+
+The kernels of [examples/08-ml-pipeline](https://github.com/ram58/ANTWeft/tree/main/examples/08-ml-pipeline) against
+what people write without Antweft: NumPy for the image and the boxes, plain Python for the tokeniser. Each gives
+the same result as its NumPy or Python version (checked before timing). NumPy arrays cross without copying.
+Reproduce with `antweft run bench.py` in that folder.
+
+Measured on 3 Dec 2026 on an Apple M4 Pro (12 CPUs), macOS, Python 3.13.5, NumPy 2.5.5.
+
+| Kernel | Without Antweft | Time | Antweft | Speed-up |
+| --- | --- | --- | --- | --- |
+| resize + normalise a 1080p frame to 3x224x224 (C++) | NumPy | 3.86 ms | 213.5 µs | 18.1x |
+| non-maximum suppression, 2000 boxes (Go) | NumPy | 146.58 ms | 5.90 ms | 24.8x |
+| tokenise 10,000 captions to a 10000x16 array (Rust) | Python | 40.22 ms | 3.04 ms | 13.2x |
+
+Four frames on four threads take 348.4 µs, against 215.2 µs for one: 2.5x the throughput of one thread, as the call
+releases the GIL.
+
 ## Big inputs run in parallel
 
 Calls on big inputs release the GIL, so other Python threads keep running. Each check measures how far a

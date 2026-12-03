@@ -6,6 +6,7 @@ argv[1] is a JSON object:
   stubs    the generated .pyi files
   python   the project's own .py files, relative to root
   out      the folder to write the wheel into
+  abi3     the modules use only the stable ABI: one wheel for every CPython from 3.11
 Prints the wheel's path, then one "note: ..." line per thing the user should know.
 """
 
@@ -23,7 +24,7 @@ root = args["root"]
 notes = []
 
 # Name and version: the project's pyproject.toml if it says, else the folder name and 0.0.0.
-name, version = None, None
+name, version, requires = None, None, []
 pyproject = os.path.join(root, "pyproject.toml")
 if os.path.isfile(pyproject):
     import tomllib
@@ -31,6 +32,7 @@ if os.path.isfile(pyproject):
     with open(pyproject, "rb") as f:
         project = tomllib.load(f).get("project", {})
     name, version = project.get("name"), project.get("version")
+    requires = [d for d in project.get("dependencies", []) if isinstance(d, str)]
 if not name:
     name = os.path.basename(os.path.normpath(root))
     notes.append(f"named `{name}` after the folder; set [project] name in pyproject.toml to choose")
@@ -46,6 +48,9 @@ py_major, py_minor = sys.version_info[:2]
 free = bool(sysconfig.get_config_var("Py_GIL_DISABLED"))
 py_tag = f"cp{py_major}{py_minor}"
 abi_tag = py_tag + ("t" if free else "")
+abi3 = bool(args.get("abi3"))
+if abi3:
+    py_tag, abi_tag = "cp311", "abi3"
 plat = sysconfig.get_platform().replace("-", "_").replace(".", "_")
 
 
@@ -97,9 +102,85 @@ if sys.platform == "darwin":
         arch = "universal2" if archs >= {"arm64", "x86_64"} else sorted(archs)[0]
         major, minor_os = oldest
         plat = f"macosx_{major}_{0 if major >= 11 else minor_os}_{arch}"
+# Libraries a manylinux wheel may need from the system (PEP 600, the libraries every glibc
+# distribution has); anything else must be inside the wheel.
+MANYLINUX_LIBS = {
+    "libc.so.6", "libm.so.6", "libdl.so.2", "librt.so.1", "libpthread.so.0", "libutil.so.1",
+    "libnsl.so.1", "libresolv.so.2", "libgcc_s.so.1", "ld-linux-x86-64.so.2", "ld-linux-aarch64.so.1",
+}
+
+
+def elf_needs(path):
+    """(libraries it needs, symbol versions it needs) of a 64-bit little-endian ELF file."""
+    import struct
+
+    with open(path, "rb") as f:
+        data = f.read()
+    if data[:4] != b"\x7fELF" or data[4] != 2 or data[5] != 1:
+        raise SystemExit(f"error: {os.path.basename(path)} isn't a 64-bit little-endian ELF file")
+    shoff, = struct.unpack_from("<Q", data, 0x28)
+    shentsize, shnum = struct.unpack_from("<HH", data, 0x3A)
+    sections = [struct.unpack_from("<IIQQQQIIQQ", data, shoff + i * shentsize) for i in range(shnum)]
+
+    def string(sec, off):
+        start = sections[sec][4] + off
+        return data[start:data.index(b"\0", start)].decode()
+
+    needed, versions = set(), set()
+    for name, kind, _, _, off, size, link, _, _, entsize in sections:
+        if kind == 6:  # SHT_DYNAMIC: DT_NEEDED entries
+            for at in range(off, off + size, 16):
+                tag, val = struct.unpack_from("<qQ", data, at)
+                if tag == 1:
+                    needed.add(string(link, val))
+        elif kind == 0x6FFFFFFE:  # SHT_GNU_verneed: the versions each library must provide
+            at = off
+            while True:
+                _, cnt, _, aux, nxt = struct.unpack_from("<HHIII", data, at)
+                a = at + aux
+                for _ in range(cnt):
+                    _, _, _, vname, anext = struct.unpack_from("<IHHII", data, a)
+                    versions.add(string(link, vname))
+                    a += anext
+                if not nxt:
+                    break
+                at += nxt
+    return needed, versions
+
+
 if plat.startswith("linux_"):
-    notes.append(f"platform tag {plat}: installs here and on similar Linux machines; "
-                 "PyPI needs a manylinux wheel, which this doesn't make yet")
+    # The tag is what the built files actually need, as auditwheel decides it: the newest
+    # GLIBC_x.y symbol version any of them uses, and only libraries every distribution has.
+    arch = plat[len("linux_"):]
+    ours = set()
+    for dirpath, _, filenames in os.walk(args["py_dir"]):
+        ours.update(fn for fn in filenames if ".so" in fn)
+    newest, musl, outside = (2, 5), False, set()
+    for dirpath, _, filenames in os.walk(args["py_dir"]):
+        for fn in filenames:
+            if fn.endswith(".so") or ".so." in fn:
+                needed, versions = elf_needs(os.path.join(dirpath, fn))
+                for v in versions:
+                    m = re.fullmatch(r"GLIBC_(\d+)\.(\d+)(?:\.\d+)?", v)
+                    if m:
+                        newest = max(newest, (int(m.group(1)), int(m.group(2))))
+                for lib in needed:
+                    if lib.startswith(("libc.musl", "ld-musl")):
+                        musl = True
+                    elif lib not in MANYLINUX_LIBS and lib not in ours:
+                        outside.add(lib)
+    if outside:
+        notes.append(
+            f"platform tag {plat}: the built files need {', '.join(sorted(outside))}, which isn't on every "
+            "Linux, so this isn't a manylinux wheel (PyPI refuses it); build C++ with zig (the default), "
+            "which links its C++ library in"
+        )
+    elif musl:
+        plat = f"musllinux_1_2_{arch}"
+    else:
+        plat = f"manylinux_{newest[0]}_{newest[1]}_{arch}"
+        if newest > (2, 17):
+            notes.append(f"{plat}: the built files need glibc {newest[0]}.{newest[1]} or newer")
 tag = f"{py_tag}-{abi_tag}-{plat}"
 info = f"{dist}-{version}.dist-info"
 wheel_path = os.path.join(args["out"], f"{dist}-{version}-{tag}.whl")
@@ -135,11 +216,13 @@ for rel in args["python"]:
     with open(os.path.join(root, rel), "rb") as f:
         files.append((rel.replace(os.sep, "/"), f.read()))
 
+requires_python = ">=3.11" if abi3 else f"=={py_major}.{py_minor}.*"
 metadata = (
     f"Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n"
-    f"Requires-Python: =={py_major}.{py_minor}.*\n"
+    f"Requires-Python: {requires_python}\n"
     f"Requires-Dist: antweft-runtime=={runtime_version}\n"
-    "Summary: Built by Antweft from Python, Rust, C and Go sources.\n"
+    + "".join(f"Requires-Dist: {r}\n" for r in requires)
+    + "Summary: Built by Antweft from Python, Rust, C and Go sources.\n"
 )
 
 

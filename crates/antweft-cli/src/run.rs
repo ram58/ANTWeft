@@ -248,6 +248,30 @@ pub(crate) fn prepare(root: &Path, yes: bool, baseline: bool) -> Result<Prepared
             },
         }
     };
+    // A Linux package is linked against glibc 2.17 by zig, so it's a manylinux_2_17 wheel that
+    // installs on every Linux from 2014 on. Without zig, offer to download it; declined (or
+    // ANTWEFT_CC chosen), the system compiler builds it and the tag says the glibc it needs.
+    let mut tc = tc;
+    if baseline
+        && cfg!(target_os = "linux")
+        && antweft_core::config::setting("ANTWEFT_CC").is_none()
+        && matches!(
+            tc.as_ref().map(|t| &t.cc),
+            Some(toolchain::CCompiler::System { .. })
+        )
+    {
+        let mut e = BuildError::new(
+            "zig isn't here; a Linux package is built with zig so it installs on every Linux from 2014 on (manylinux_2_17)",
+            "antweft package",
+            "run with --yes to download it, or set ANTWEFT_CC=system to build with this machine's compiler",
+        );
+        e.fix = Some(antweft_build::Fix::DownloadZig);
+        if matches!(crate::doctor::offer_fix(&e, &py, yes), Fixed::Retry)
+            && let Ok(t) = toolchain::detect(Some(&py), has_rust)
+        {
+            tc = Some(t);
+        }
+    }
     let tc = tc.map(|tc| {
         if baseline {
             tc.for_package(py.macos_min())

@@ -45,6 +45,10 @@ pub struct Python {
 impl Python {
     /// The import library extensions link against on Windows, e.g. `...\libs\python313.lib`.
     pub fn windows_import_lib(&self) -> PathBuf {
+        if crate::toolchain::abi3() {
+            // The stable ABI's import library, the same for every Python 3.
+            return self.base_prefix.join("libs").join("python3.lib");
+        }
         let t = if self.gil_disabled { "t" } else { "" };
         self.base_prefix
             .join("libs")
@@ -215,6 +219,20 @@ pub fn find(root: &Path) -> Result<Python, BuildError> {
                 "finding Python",
                 "install a 64-bit Python, or set ANTWEFT_PYTHON to one",
             ));
+        }
+        if crate::toolchain::abi3() {
+            if py.gil_disabled {
+                return Err(BuildError::new(
+                    format!("{} is free-threaded, which has no stable ABI yet", py.describe()),
+                    "antweft package --abi3",
+                    "package without --abi3 (one wheel per Python), or use a Python with the GIL",
+                ));
+            }
+            py.ext_suffix = if cfg!(windows) {
+                ".pyd".into()
+            } else {
+                ".abi3.so".into()
+            };
         }
         return Ok(py);
     }

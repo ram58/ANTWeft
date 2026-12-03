@@ -94,7 +94,8 @@ pub fn scan_with(module: &str, path: &Path, source: &str, c_type: CTypeLookup) -
                 let exported = exported_as(&lines, node).filter(|_| uses_c_types(source, node));
                 let scanned = match &exported {
                     Some(sym) => c_export_function(&decls, node, name, sym, line, c_type),
-                    None => function(&decls, node, name, line),
+                    None => function(&decls, node, name, line)
+                        .and_then(|f| with_arrays(f, &array_comment(&lines, node))),
                 };
                 match scanned {
                     Ok(mut f) => {
@@ -1151,6 +1152,129 @@ fn truncate(s: &str, max: usize) -> String {
     } else {
         format!("{}…", s.chars().take(max).collect::<String>())
     }
+}
+
+/// The text after `antweft: array` in the comment lines directly above the declaration.
+fn array_comment(lines: &[&str], node: Node) -> Vec<String> {
+    let start = node.start_position().row;
+    lines[..start.min(lines.len())]
+        .iter()
+        .rev()
+        .map(|l| l.trim())
+        .take_while(|l| l.starts_with("//"))
+        .filter_map(|l| {
+            l.find("antweft: array")
+                .map(|at| l[at + "antweft: array".len()..].to_string())
+        })
+        .collect()
+}
+
+/// Slices named in `// antweft: array img[h][w][3], mut out[h][w], return[n]` become NumPy
+/// arrays: a parameter's slice is the caller's memory (no copy; `mut` lets the function write
+/// into it), and its sizes (`h`, `w`) come from the array, so Python doesn't pass them. A
+/// returned slice becomes a NumPy array of the shape named, its sizes `int` parameters.
+fn with_arrays(mut f: Function, comments: &[String]) -> Result<Function, Why> {
+    if comments.is_empty() {
+        return Ok(f);
+    }
+    let mut specs = Vec::new();
+    for c in comments {
+        specs.extend(
+            antweft_core::parse_array_specs(c)
+                .map_err(|e| (format!("its `antweft: array` comment: {e}"), None))?,
+        );
+    }
+    let number = |t: &Type| {
+        matches!(
+            t,
+            Type::Int {
+                bits: 8 | 16 | 32 | 64,
+                ..
+            } | Type::Float { .. }
+                | Type::Bool
+        )
+    };
+    for spec in &specs {
+        let ndim = Some(spec.dims.len() as u8);
+        if spec.name == "return" {
+            match &f.result {
+                Some(Type::List { item, .. }) if number(item) => {
+                    f.result = Some(Type::Array {
+                        item: item.clone(),
+                        ndim,
+                        mutable: false,
+                    });
+                    f.result_dims = spec.dims.clone();
+                }
+                _ => {
+                    return Err((
+                        "`antweft: array return[...]` needs a slice of numbers or bool as the result".into(),
+                        None,
+                    ));
+                }
+            }
+            continue;
+        }
+        let p = f.params.iter_mut().find(|p| p.name == spec.name).ok_or((
+            format!("`antweft: array` names `{}`, which isn't a parameter", spec.name),
+            None,
+        ))?;
+        match &p.ty {
+            Type::List { item, .. } if number(item) => {
+                p.ty = Type::Array {
+                    item: item.clone(),
+                    ndim,
+                    mutable: spec.mutable,
+                };
+                p.dims = spec.dims.clone();
+            }
+            _ => {
+                return Err((
+                    format!(
+                        "parameter `{}` is in `antweft: array` but isn't a slice of numbers or bool",
+                        spec.name
+                    ),
+                    None,
+                ));
+            }
+        }
+    }
+    // The sizes the arrays name: taken from them, and hidden from Python.
+    for spec in specs.iter().filter(|s| s.name != "return") {
+        for (axis, d) in spec.dims.iter().enumerate() {
+            let antweft_core::Dim::Param(name) = d else {
+                continue;
+            };
+            let q = f.params.iter_mut().find(|q| q.name == *name).ok_or((
+                format!("`antweft: array` names the size `{name}`, which isn't a parameter"),
+                None,
+            ))?;
+            if !matches!(q.ty, Type::Int { .. }) {
+                return Err((format!("the size `{name}` isn't an integer parameter"), None));
+            }
+            if q.shape.is_none() {
+                q.shape = Some(antweft_core::ShapeOf {
+                    array: spec.name.clone(),
+                    axis,
+                });
+            }
+        }
+    }
+    for d in &f.result_dims {
+        if let antweft_core::Dim::Param(name) = d
+            && !f
+                .params
+                .iter()
+                .any(|q| q.name == *name && matches!(q.ty, Type::Int { .. }))
+        {
+            return Err((
+                format!("the result's size `{name}` isn't an integer parameter"),
+                None,
+            ));
+        }
+    }
+    f.gil = antweft_core::Gil::for_params(&f.params);
+    Ok(f)
 }
 
 #[cfg(test)]

@@ -57,6 +57,13 @@ pub fn stub(module: &Module) -> String {
         // typing_extensions ships with every type checker, so this needs nothing installed.
         s.push_str("from typing_extensions import Buffer\n");
     }
+    let arrays = all.iter().any(|f| {
+        f.params.iter().any(|p| matches!(p.ty, Type::Array { .. }))
+            || matches!(f.result, Some(Type::Array { .. }))
+    });
+    if arrays {
+        s.push_str("import numpy\nimport numpy.typing as npt\n");
+    }
     for t in &types {
         match t {
             Type::Enum(e) => {
@@ -157,7 +164,7 @@ fn function(f: &Function, path: &str) -> String {
     let mut params: Vec<String> = f
         .params
         .iter()
-        .filter(|p| !p.out)
+        .filter(|p| p.is_python_arg())
         .map(|p| {
             let name = if is_keyword(&p.name) {
                 format!("{}_", p.name)
@@ -213,9 +220,23 @@ fn function(f: &Function, path: &str) -> String {
 
 /// What a parameter accepts: any sequence for a list, a buffer of the exact type for a list of
 /// numbers, anything bytes-like for bytes.
+/// `numpy.typing.NDArray[numpy.float32]` for an array of `item`.
+fn ndarray(item: &Type) -> String {
+    let dtype = match item {
+        Type::Bool => "bool_".to_string(),
+        t => t.numpy_dtype(),
+    };
+    format!("npt.NDArray[numpy.{dtype}]")
+}
+
 fn param_type(t: &Type) -> String {
     match t {
         Type::Bytes => "Buffer".into(),
+        // A read-only array takes anything NumPy can read as one; one written into must be an array.
+        Type::Array {
+            item, mutable: true, ..
+        } => ndarray(item),
+        Type::Array { .. } => "npt.ArrayLike".into(),
         Type::List { item, .. } => {
             let seq = format!("Sequence[{}]", param_type(item));
             if matches!(**item, Type::Int { .. } | Type::Float { .. }) {
@@ -234,6 +255,7 @@ fn param_type(t: &Type) -> String {
 /// What a function returns: always the concrete types.
 fn result_type(t: &Type) -> String {
     match t {
+        Type::Array { item, .. } => ndarray(item),
         Type::Result { ok, .. } => ok.as_deref().map_or("None".into(), Type::python),
         t => t.python(),
     }
@@ -265,6 +287,8 @@ mod tests {
             length: None,
             callback: Default::default(),
             out: false,
+            dims: Vec::new(),
+            shape: None,
         }
     }
 

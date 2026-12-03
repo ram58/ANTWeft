@@ -115,7 +115,7 @@ pub(super) fn member_doc(f: &Function, method: bool) -> String {
     let params: Vec<&str> = f
         .params
         .iter()
-        .filter(|p| !p.out)
+        .filter(|p| p.is_python_arg())
         .map(|p| p.name.as_str())
         .collect();
     let sig = if method {
@@ -159,7 +159,7 @@ pub(super) fn class_inits(module: &Module) -> String {
             let mut spec: Vec<String> = f
                 .params
                 .iter()
-                .filter(|p| !p.out)
+                .filter(|p| p.is_python_arg())
                 .enumerate()
                 .filter_map(|(i, p)| codec_kind(&p.native).map(|k| format!("{i}:{k}")))
                 .collect();
@@ -209,7 +209,7 @@ pub(super) fn doc(f: &Function) -> String {
     let params: Vec<&str> = f
         .params
         .iter()
-        .filter(|p| !p.out)
+        .filter(|p| p.is_python_arg())
         .map(|p| p.name.as_str())
         .collect();
     let sig = if params.is_empty() {

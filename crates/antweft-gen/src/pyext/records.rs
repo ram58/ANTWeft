@@ -138,7 +138,10 @@ pub(super) fn record_type(r: &antweft_core::Record, module: &str) -> String {
     if gc {
         let _ = writeln!(s, "    aw_clear_{n}(self);");
     }
-    let _ = writeln!(s, "    tp->tp_free(self);\n    Py_DECREF(tp);\n}}");
+    let _ = writeln!(
+        s,
+        "    ((freefunc)PyType_GetSlot(tp, Py_tp_free))(self);\n    Py_DECREF(tp);\n}}"
+    );
     let _ = writeln!(s, "static PyGetSetDef aw_getset_{n}[] = {{");
     for f in &r.fields {
         let _ = writeln!(
@@ -219,7 +222,7 @@ pub(super) fn rec_in_converter(t: &Type, r: &antweft_core::Record) -> String {
     };
     format!(
         "\n/* {n} from Python. */\nstatic int aw_in_{m}(PyObject *o, const char *fn, const char *path, aw_arena *a, aw_rec_{n} *out) {{\n{p}    \
-         if (!PyObject_TypeCheck(o, aw_base_{n})) {{\n        PyErr_Format(PyExc_TypeError, \"%s() argument '%s' must be {n}, not %.100s\", fn, path, Py_TYPE(o)->tp_name);\n        return -1;\n    }}\n    \
+         if (!PyObject_TypeCheck(o, aw_base_{n})) {{\n        PyErr_Format(PyExc_TypeError, \"%s() argument '%s' must be {n}, not %.100s\", fn, path, AW_TNAME(Py_TYPE(o)));\n        return -1;\n    }}\n    \
          aw_obj_{n} *r = (aw_obj_{n} *)o;\n{body}    return 0;\n}}\n",
         m = mangle(t),
     )
@@ -270,7 +273,7 @@ pub(super) fn union_in_converter(t: &Type, r: &antweft_core::Record) -> String {
     format!(
         "\n/* {n} (a union) from Python. */\nstatic int aw_in_{m}(PyObject *o, const char *fn, const char *path, aw_arena *a, aw_rec_{n} *out) {{\n    \
          char p[256];\n    (void)a;\n    \
-         if (!PyObject_TypeCheck(o, aw_base_{n})) {{\n        PyErr_Format(PyExc_TypeError, \"%s() argument '%s' must be {n}, not %.100s\", fn, path, Py_TYPE(o)->tp_name);\n        return -1;\n    }}\n    \
+         if (!PyObject_TypeCheck(o, aw_base_{n})) {{\n        PyErr_Format(PyExc_TypeError, \"%s() argument '%s' must be {n}, not %.100s\", fn, path, AW_TNAME(Py_TYPE(o)));\n        return -1;\n    }}\n    \
          aw_obj_{n} *r = (aw_obj_{n} *)o;\n    \
          if (r->has_raw) {{\n        memcpy(out, &r->raw, sizeof *out);\n        return 0;\n    }}\n    \
          int set = 0;\n{count}    \
@@ -297,7 +300,7 @@ pub(super) fn union_out_converter(t: &Type, r: &antweft_core::Record) -> String 
     }
     format!(
         "\n/* {n} (a union) to Python. */\nstatic PyObject *aw_out_{m}(aw_rec_{n} v) {{\n    PyTypeObject *t = (PyTypeObject *)aw_cls_{n};\n    \
-         aw_obj_{n} *o = (aw_obj_{n} *)t->tp_alloc(t, 0);\n    if (!o) return NULL;\n{body}    o->raw = v;\n    o->has_raw = 1;\n    return (PyObject *)o;\n\
+         aw_obj_{n} *o = (aw_obj_{n} *)((allocfunc)PyType_GetSlot(t, Py_tp_alloc))(t, 0);\n    if (!o) return NULL;\n{body}    o->raw = v;\n    o->has_raw = 1;\n    return (PyObject *)o;\n\
          fail:\n    Py_DECREF(o);\n    return NULL;\n}}\n",
         m = mangle(t),
     )
@@ -338,7 +341,7 @@ pub(super) fn rec_out_converter(t: &Type, r: &antweft_core::Record) -> String {
     };
     format!(
         "\n/* {n} to Python. */\nstatic PyObject *aw_out_{m}(aw_rec_{n} v) {{\n    PyTypeObject *t = (PyTypeObject *)aw_cls_{n};\n    \
-         aw_obj_{n} *o = (aw_obj_{n} *)t->tp_alloc(t, 0);\n    if (!o) return NULL;\n{body}    return (PyObject *)o;\n{fail}}}\n",
+         aw_obj_{n} *o = (aw_obj_{n} *)((allocfunc)PyType_GetSlot(t, Py_tp_alloc))(t, 0);\n    if (!o) return NULL;\n{body}    return (PyObject *)o;\n{fail}}}\n",
         m = mangle(t),
     )
 }

@@ -24,7 +24,7 @@ pub use go::{GO_MODULE, go_import_path, go_library_name, go_mod, go_mod_with, go
 pub use pyext::python_extension;
 pub use pyext::python_extension_with;
 pub use rust::{
-    MARKER, cargo_config, remap_arg, shim_crate, shim_crate_on, shim_crate_tokio, user_crate_manifest,
+    MARKER, cargo_config, dependency_line, remap_arg, shim_crate, shim_crate_on, user_crate_manifest,
     workspace_manifest,
 };
 pub use stubs::{STUB_HEADER, stub};
@@ -88,6 +88,11 @@ impl Names {
     /// The C symbol that drops one object of `class`.
     pub fn drop_symbol(&self, class: &str) -> String {
         format!("antweft_{}_drop_{class}", self.module)
+    }
+
+    /// The C symbol that frees an array this module's Rust code returned.
+    pub fn array_free_symbol(&self) -> String {
+        format!("antweft_{}_free_array", self.module)
     }
 
     /// The C symbol that frees a list or option of type `t` this module's Rust code returned.
@@ -333,6 +338,8 @@ mod tests {
                 length: None,
                 callback: Default::default(),
                 out: false,
+                dims: Vec::new(),
+                shape: None,
             })
             .collect();
         let (result, native) = match result {

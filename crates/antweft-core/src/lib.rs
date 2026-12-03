@@ -85,6 +85,106 @@ pub enum Type {
         name: String,
         mutable: bool,
     },
+    /// An N-dimensional array of numbers, C-contiguous: a NumPy array in Python. A parameter
+    /// borrows the caller's memory without copying (`mutable`: native code writes into it); a
+    /// result hands its memory to the NumPy array. `ndim`: the number of dimensions, `None` for
+    /// any (Rust `ArrayViewD`). Its parameters' sizes are in [`Param::dims`] and
+    /// [`Function::result_dims`].
+    Array {
+        item: Box<Type>,
+        ndim: Option<u8>,
+        mutable: bool,
+    },
+}
+
+/// The most dimensions an array may have.
+pub const MAX_DIMS: usize = 8;
+
+/// One dimension of an array, as the source names it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Dim {
+    /// Whatever the array has (Rust `ndarray` types carry their own shape).
+    Any,
+    /// A fixed size: `img[h][w][3]`.
+    Fixed(u64),
+    /// The function's integer parameter of this name: filled from the array (and hidden from
+    /// Python), or for a result, the value passed or a `size_t *` the function fills.
+    Param(String),
+}
+
+impl Dim {
+    pub fn shown(&self) -> String {
+        match self {
+            Dim::Any => "...".into(),
+            Dim::Fixed(n) => n.to_string(),
+            Dim::Param(p) => p.clone(),
+        }
+    }
+}
+
+/// One array a function names in `antweft: array`: `mut out[h][w]`, or `return[n]`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ArraySpec {
+    pub name: String,
+    pub mutable: bool,
+    pub dims: Vec<Dim>,
+}
+
+/// Parses `img[h][w][3], mut out[h][w], return[n]`: the text after `antweft: array` in a C, C++
+/// or Go comment.
+pub fn parse_array_specs(text: &str) -> Result<Vec<ArraySpec>, String> {
+    let mut out = Vec::new();
+    for part in text.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+        let (mutable, rest) = match part.strip_prefix("mut ") {
+            Some(r) => (true, r.trim_start()),
+            None => (false, part),
+        };
+        let open = rest
+            .find('[')
+            .ok_or_else(|| format!("`{part}` needs its sizes, e.g. `{rest}[n]`"))?;
+        let name = rest[..open].trim().to_string();
+        if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            return Err(format!("`{part}`: expected a parameter name before `[`"));
+        }
+        let mut dims = Vec::new();
+        let mut r = &rest[open..];
+        while let Some(t) = r.strip_prefix('[') {
+            let close = t
+                .find(']')
+                .ok_or_else(|| format!("`{part}`: a `[` without its `]`"))?;
+            let d = t[..close].trim();
+            dims.push(match d.parse::<u64>() {
+                Ok(n) => Dim::Fixed(n),
+                Err(_) if !d.is_empty() && d.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') => {
+                    Dim::Param(d.to_string())
+                }
+                Err(_) => {
+                    return Err(format!(
+                        "`{part}`: a size is a parameter name or a number, not `{d}`"
+                    ));
+                }
+            });
+            r = t[close + 1..].trim_start();
+        }
+        if !r.is_empty() {
+            return Err(format!("`{part}`: unexpected `{r}` after the sizes"));
+        }
+        if dims.len() > MAX_DIMS {
+            return Err(format!("`{part}`: at most {} dimensions cross", MAX_DIMS));
+        }
+        out.push(ArraySpec { name, mutable, dims });
+    }
+    Ok(out)
+}
+
+/// A parameter Python doesn't pass because its value comes from an array's shape: `array` is
+/// the array parameter's name, or `return` for a `size_t *` the function fills with its
+/// result's size along `axis`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ShapeOf {
+    pub array: String,
+    pub axis: usize,
 }
 
 /// A record (struct) definition, carried inside every type that uses it.
@@ -152,6 +252,16 @@ pub fn kebab(name: &str) -> String {
 
 impl Type {
     /// How the type looks from Python.
+    /// A number's NumPy dtype name: `float32`, `uint8`, `bool`.
+    pub fn numpy_dtype(&self) -> String {
+        match self {
+            Type::Bool => "bool".into(),
+            Type::Int { signed, bits } => format!("{}int{bits}", if *signed { "" } else { "u" }),
+            Type::Float { bits } => format!("float{bits}"),
+            t => t.python(),
+        }
+    }
+
     pub fn python(&self) -> String {
         match self {
             Type::Bool => "bool".into(),
@@ -165,6 +275,7 @@ impl Type {
             Type::Record(r) => r.name.clone(),
             Type::Enum(e) => e.name.clone(),
             Type::Object { name, .. } => name.clone(),
+            Type::Array { item, .. } => format!("NDArray[{}]", item.numpy_dtype()),
             Type::Map { key, value } => format!("dict[{}, {}]", key.python(), value.python()),
             Type::Set { item } => format!("set[{}]", item.python()),
             Type::Callback { params, result } => format!(
@@ -198,6 +309,8 @@ impl Type {
             // A WIT resource: borrowed for the call, or owned when returned.
             Type::Object { name, .. } => kebab(name),
             Type::Map { key, value } => format!("list<tuple<{}, {}>>", key.wit(), value.wit()),
+            // Not carried into Wasm; shown as its flat list.
+            Type::Array { item, .. } => format!("list<{}>", item.wit()),
             Type::Set { item } => format!("list<{}>", item.wit()),
             // Not in WIT 0.2; a component would import it as a function.
             Type::Callback { params, result } => format!(
@@ -214,7 +327,12 @@ impl Type {
     /// options or records holding them.
     pub fn is_sized_data(&self) -> bool {
         match self {
-            Type::String | Type::Bytes | Type::List { .. } | Type::Map { .. } | Type::Set { .. } => true,
+            Type::String
+            | Type::Bytes
+            | Type::List { .. }
+            | Type::Map { .. }
+            | Type::Set { .. }
+            | Type::Array { .. } => true,
             Type::Option { some } => some.is_sized_data(),
             Type::Record(r) => r.fields.iter().any(|f| f.ty.is_sized_data()),
             _ => false,
@@ -357,6 +475,13 @@ pub struct Param {
     /// it; the function returns it, after its own result.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub out: bool,
+    /// An array parameter's sizes, one per dimension (C and Go name them in
+    /// `antweft: array img[h][w][3]`; Rust's are [`Dim::Any`]).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub dims: Vec<Dim>,
+    /// A size Python doesn't pass: it comes from an array's shape.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shape: Option<ShapeOf>,
 }
 
 /// How a callback parameter carries a Python function.
@@ -395,6 +520,27 @@ impl Param {
             length: None,
             callback: Default::default(),
             out: false,
+            dims: Vec::new(),
+            shape: None,
+        }
+    }
+
+    /// Does Python pass it? Not out-parameters, nor sizes taken from an array's shape.
+    pub fn is_python_arg(&self) -> bool {
+        !self.out && self.shape.is_none()
+    }
+
+    /// Its Python type, as `check` shows it: an array with its shape, `NDArray[float32, (h, w, 3)]`.
+    pub fn python_type(&self) -> String {
+        match &self.ty {
+            Type::Array { item, .. }
+                if !self.dims.is_empty() && !self.dims.iter().all(|d| *d == Dim::Any) =>
+            {
+                let dims: Vec<String> = self.dims.iter().map(Dim::shown).collect();
+                let comma = if dims.len() == 1 { "," } else { "" };
+                format!("NDArray[{}, ({}{comma})]", item.numpy_dtype(), dims.join(", "))
+            }
+            t => codec_python(&self.native).unwrap_or_else(|| t.python()),
         }
     }
 }
@@ -499,6 +645,10 @@ pub struct Function {
     /// thread, with the GIL released.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub is_async: bool,
+    /// An array result's sizes, one per dimension (see [`Dim`]); empty for Rust, whose arrays
+    /// carry their shape.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub result_dims: Vec<Dim>,
 }
 
 impl Function {
@@ -528,6 +678,7 @@ impl Function {
             closes: None,
             file: None,
             is_async: false,
+            result_dims: Vec::new(),
         }
     }
 
@@ -571,11 +722,10 @@ impl Function {
         let params: Vec<String> = self
             .params
             .iter()
-            .filter(|p| !p.out)
+            .filter(|p| p.is_python_arg())
             .map(|p| {
                 let none = if p.callback.nullable() { " | None" } else { "" };
-                let ty = codec_python(&p.native).unwrap_or_else(|| p.ty.python());
-                format!("{}: {ty}{none}", p.name)
+                format!("{}: {}{none}", p.name, p.python_type())
             })
             .collect();
         let ret = self.python_result();
@@ -603,6 +753,15 @@ impl Function {
             .collect();
         let own = match &self.result {
             None | Some(Type::Result { ok: None, .. }) => None,
+            Some(Type::Array { item, .. }) if !self.result_dims.is_empty() => {
+                let dims: Vec<String> = self.result_dims.iter().map(Dim::shown).collect();
+                let comma = if dims.len() == 1 { "," } else { "" };
+                Some(format!(
+                    "NDArray[{}, ({}{comma})]",
+                    item.numpy_dtype(),
+                    dims.join(", ")
+                ))
+            }
             Some(Type::Result { ok: Some(t), .. }) => Some(t.python()),
             Some(t) => Some(t.python()),
         };
@@ -1174,5 +1333,32 @@ mod tests {
         assert!(go_requires("// antweft: require a.b/c\npackage x\n").is_err_and(|(l, _)| l == 1));
         assert!(go_requires("// antweft: require a.b/c 1.0\npackage x\n").is_err());
         assert_eq!(go_requires("package x\n"), Ok(vec![]));
+    }
+}
+
+#[cfg(test)]
+mod array_spec_tests {
+    use super::*;
+
+    #[test]
+    fn array_specs_parse_names_sizes_and_mut() {
+        let got = parse_array_specs(" img[h][w][3], mut out[h][w], return[n]").unwrap();
+        assert_eq!(got.len(), 3);
+        assert_eq!(
+            got[0].dims,
+            vec![Dim::Param("h".into()), Dim::Param("w".into()), Dim::Fixed(3)]
+        );
+        assert!(got[1].mutable && !got[0].mutable);
+        assert_eq!(got[2].name, "return");
+        for bad in [
+            "img",
+            "img[h",
+            "img[h+1]",
+            "[n]",
+            "img[n] x",
+            "a[1][2][3][4][5][6][7][8][9]",
+        ] {
+            assert!(parse_array_specs(bad).is_err(), "{bad}");
+        }
     }
 }

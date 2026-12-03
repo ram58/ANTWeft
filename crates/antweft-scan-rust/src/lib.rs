@@ -479,14 +479,7 @@ fn signature(
             let ty =
                 ty.map_err(|(why, hint)| skip(&name, line, format!("parameter `{pname}`: {why}"), hint))?;
             length_of_previous = true;
-            params.push(Param {
-                name: pname,
-                ty,
-                native: pretty(&pt.ty),
-                length: None,
-                callback: Default::default(),
-                out: false,
-            });
+            params.push(Param::new(pname, ty, pretty(&pt.ty)));
             continue;
         }
         if let Some(found) = bare_callback(&pt.ty, cx) {
@@ -501,14 +494,7 @@ fn signature(
         let ty = callback_type(&pt.ty, &generics, cx)
             .unwrap_or_else(|| param_type(&pt.ty, cx))
             .map_err(|(why, hint)| skip(&name, line, format!("parameter `{pname}`: {why}"), hint))?;
-        params.push(Param {
-            name: pname,
-            ty,
-            native: pretty(&pt.ty),
-            length: None,
-            callback: Default::default(),
-            out: false,
-        });
+        params.push(Param::new(pname, ty, pretty(&pt.ty)));
     }
 
     let (result, native_result) = match &sig.output {
@@ -1241,6 +1227,71 @@ fn single_arg(args: &PathArguments) -> Option<&syn::Type> {
     }
 }
 
+/// An `ndarray` array type, by its last path segment: `ArrayView2<f32>`, `ArrayViewMutD<u8>`,
+/// `Array<f64, Ix3>`, `Array1<i32>`. `(view, mutable, ndim, item)`; `ndim` `None` is dynamic.
+/// An `ndarray` type's parts: `(view, mutable, ndim, item)`.
+type NdParts = (bool, bool, Option<u8>, Type);
+
+fn ndarray_type(ty: &syn::Type) -> Option<Result<NdParts, Why>> {
+    let syn::Type::Path(p) = ty else { return None };
+    let seg = p.path.segments.last()?;
+    let name = seg.ident.to_string();
+    let (view, mutable, rest) = if let Some(r) = name.strip_prefix("ArrayViewMut") {
+        (true, true, r)
+    } else if let Some(r) = name.strip_prefix("ArrayView") {
+        (true, false, r)
+    } else {
+        (false, false, name.strip_prefix("Array")?)
+    };
+    let PathArguments::AngleBracketed(a) = &seg.arguments else {
+        return None;
+    };
+    let types: Vec<&syn::Type> = a
+        .args
+        .iter()
+        .filter_map(|g| match g {
+            syn::GenericArgument::Type(t) => Some(t),
+            _ => None,
+        })
+        .collect();
+    let ndim_of = |s: &str| -> Option<Option<u8>> {
+        match s {
+            "D" | "IxDyn" => Some(None),
+            s => s
+                .trim_start_matches("Ix")
+                .parse::<u8>()
+                .ok()
+                .filter(|n| (1..=6).contains(n))
+                .map(Some),
+        }
+    };
+    let (item, ndim) = match (rest, types.as_slice()) {
+        ("", [item, dim]) => {
+            let syn::Type::Path(d) = dim else { return None };
+            let d = d.path.segments.last()?.ident.to_string();
+            (*item, ndim_of(&d)?)
+        }
+        (r, [item]) if !r.is_empty() => (*item, ndim_of(r)?),
+        _ => return None,
+    };
+    let item = match path_type(item) {
+        Some(Ok(t @ (Type::Bool | Type::Int { .. } | Type::Float { .. }))) => t,
+        _ => {
+            return Some(Err((
+                format!("`{}`: an array's items must be numbers or `bool`", pretty(ty)),
+                None,
+            )));
+        }
+    };
+    if matches!(item, Type::Int { bits: 128, .. }) {
+        return Some(Err((
+            format!("`{}`: 128-bit integers don't cross", pretty(ty)),
+            None,
+        )));
+    }
+    Some(Ok((view, mutable, ndim, item)))
+}
+
 fn param_type(ty: &syn::Type, cx: &Types) -> Result<Type, Why> {
     match ty {
         syn::Type::Paren(p) => param_type(&p.elem, cx),
@@ -1259,6 +1310,38 @@ fn param_type(ty: &syn::Type, cx: &Types) -> Result<Type, Why> {
                 mutable: r.mutability.is_some(),
             })
         }
+        // `&mut [f32]`: a NumPy array (or other writable buffer) the function writes into.
+        syn::Type::Reference(r)
+            if r.mutability.is_some()
+                && matches!(&*r.elem, syn::Type::Slice(s) if matches!(path_type(&s.elem), Some(Ok(Type::Int { bits: 8 | 16 | 32 | 64, .. } | Type::Float { .. } | Type::Bool)))) =>
+        {
+            let syn::Type::Slice(sl) = &*r.elem else {
+                unreachable!()
+            };
+            let Some(Ok(item)) = path_type(&sl.elem) else {
+                unreachable!()
+            };
+            Ok(Type::Array {
+                item: Box::new(item),
+                ndim: Some(1),
+                mutable: true,
+            })
+        }
+        // `ndarray` views over the caller's memory: `ArrayView2<f32>`, `ArrayViewMut3<u8>`, ...
+        t if ndarray_type(t).is_some() => match ndarray_type(t).expect("checked") {
+            Ok((true, mutable, ndim, item)) => Ok(Type::Array {
+                item: Box::new(item),
+                ndim,
+                mutable,
+            }),
+            Ok((false, ..)) => Err((
+                format!("`{}`, an owned array", pretty(ty)),
+                Some(
+                    "take a view (`ArrayView2<f32>`, or `ArrayViewMut2<f32>` to write into it); views don't copy",
+                ),
+            )),
+            Err(e) => Err(e),
+        },
         syn::Type::Reference(r) => {
             if r.mutability.is_some() {
                 return Err((
@@ -1373,6 +1456,19 @@ fn map_key(t: Type, ty: &syn::Type) -> Result<Type, Why> {
 /// `Ok(None)` means "returns nothing".
 fn return_type(ty: &syn::Type, cx: &Types) -> Result<Option<Type>, Why> {
     match ty {
+        // An owned `ndarray` array: its memory becomes the NumPy array's.
+        t if ndarray_type(t).is_some() => match ndarray_type(t).expect("checked") {
+            Ok((false, _, ndim, item)) => Ok(Some(Type::Array {
+                item: Box::new(item),
+                ndim,
+                mutable: false,
+            })),
+            Ok((true, ..)) => Err((
+                format!("`{}`, a view that can't outlive the call", pretty(ty)),
+                Some("return an owned array (`Array2<f32>`, e.g. `view.to_owned()`)"),
+            )),
+            Err(e) => Err(e),
+        },
         syn::Type::Paren(p) => return_type(&p.elem, cx),
         syn::Type::Group(g) => return_type(&g.elem, cx),
         syn::Type::Tuple(t) if t.elems.is_empty() => Ok(None),
@@ -1815,6 +1911,72 @@ mod tests {
     }
 
     #[test]
+    fn ndarray_views_results_and_mut_slices_are_arrays() {
+        let m = scan_src(
+            "use ndarray::*;\n\
+             pub fn a(x: ArrayView2<f32>, y: ArrayViewMutD<u8>, z: &mut [i64]) -> Array3<f64> { todo!() }\n\
+             pub fn b(x: ndarray::ArrayView<'_, bool, Ix1>) -> ndarray::Array<u16, IxDyn> { todo!() }\n\
+             pub fn owned_in(x: Array2<f32>) {}\n\
+             pub fn view_out(x: ArrayView1<f32>) -> ArrayView1<f32> { x }\n\
+             pub fn strings(x: ArrayView1<String>) {}\n",
+        );
+        assert_eq!(
+            sigs(&m),
+            vec![
+                "a(x: NDArray[float32], y: NDArray[uint8], z: NDArray[int64]) -> NDArray[float64]",
+                "b(x: NDArray[bool]) -> NDArray[uint16]",
+            ]
+        );
+        let a = &m.functions[0];
+        assert_eq!(
+            a.params[0].ty,
+            Type::Array {
+                item: Box::new(Type::Float { bits: 32 }),
+                ndim: Some(2),
+                mutable: false
+            }
+        );
+        assert_eq!(
+            a.params[1].ty,
+            Type::Array {
+                item: Box::new(Type::Int {
+                    signed: false,
+                    bits: 8
+                }),
+                ndim: None,
+                mutable: true
+            }
+        );
+        assert_eq!(
+            a.params[2].ty,
+            Type::Array {
+                item: Box::new(Type::Int {
+                    signed: true,
+                    bits: 64
+                }),
+                ndim: Some(1),
+                mutable: true
+            }
+        );
+        let why: Vec<String> = skips(&m)
+            .into_iter()
+            .map(|(n, _, r)| format!("{n}: {r}"))
+            .collect();
+        assert!(
+            why[0].starts_with("owned_in: parameter `x`: `Array2<f32>`, an owned array"),
+            "{why:?}"
+        );
+        assert!(
+            why[1].starts_with("view_out: returns `ArrayView1<f32>`, a view"),
+            "{why:?}"
+        );
+        assert!(
+            why[2].contains("an array's items must be numbers or `bool`"),
+            "{why:?}"
+        );
+    }
+
+    #[test]
     fn every_m1_type() {
         let m = scan_src(
             "pub fn add(a: i64, b: i64) -> i64 { a + b }
@@ -1884,7 +2046,7 @@ pub fn generic<T: Copy>(x: T) -> T { x }
 pub async fn later() {}
 pub unsafe fn raw(p: *const u8) {}
 pub fn borrowed(s: &str) -> &str { s }
-pub fn mutate(buf: &mut [u8]) {}
+pub fn mutate(buf: &mut String) {}
 pub fn letter(c: char) {}
 pub fn big(x: u128) {}
 pub fn point(p: Point) {}
@@ -1925,7 +2087,7 @@ pub fn forever() -> ! { loop {} }
                 (
                     "mutate",
                     8,
-                    "parameter `buf`: `&mut [u8]`; mutable references (in/out parameters) arrive later"
+                    "parameter `buf`: `&mut String`; mutable references (in/out parameters) arrive later"
                 ),
                 (
                     "letter",

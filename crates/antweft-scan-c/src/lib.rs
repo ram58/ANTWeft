@@ -9,14 +9,15 @@
 //! Annotations are ordinary comments in the user's source, on the declaration or the line above:
 //! - `// antweft: skip` hides a function;
 //! - `/* antweft: owned */` on a `char *` return: Antweft frees it after copying;
-//! - `/* antweft: status */` on an `int` return: nonzero raises `antweft.NativeError`.
+//! - `/* antweft: status */` on an `int` return: nonzero raises `antweft.NativeError`;
+//! - `// antweft: array img[h][w][3], mut out[h][w], return[n]`: NumPy arrays (see [`arrays`]).
 //!
 //! Records and enums are the `struct`s and `enum`s defined in the `.c` file or its `.h`,
 //! named by their tag (`struct point`) or their typedef (`Point`).
 
 use antweft_core::{
-    CallbackStyle, Class, Enum, Field, Function, Lang, Length, Method, Module, Param, Receiver, Record,
-    Skipped, Type, Variant,
+    ArraySpec, CallbackStyle, Class, Dim, Enum, Field, Function, Lang, Length, Method, Module, Param,
+    Receiver, Record, ShapeOf, Skipped, Type, Variant, parse_array_specs,
 };
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
@@ -1775,13 +1776,14 @@ fn scan_impl(
         if let Some((k, receiver)) = method_of {
             let mut rest = d.clone();
             rest.params.remove(0);
-            match map(
+            match map_arrays(
                 &rest,
                 &types,
                 long_bits,
                 has("owned", d, h),
                 has("status", d, h),
                 has("out", d, h),
+                &array_specs_of(c.original, d, h.zip(header).map(|(h, hf)| (hf.original, h))),
             ) {
                 Ok(mut f) => {
                     f.doc = doc_of(c.original, d)
@@ -1809,13 +1811,14 @@ fn scan_impl(
             }
             continue;
         }
-        match map(
+        match map_arrays(
             d,
             &types,
             long_bits,
             has("owned", d, h),
             has("status", d, h),
             has("out", d, h),
+            &array_specs_of(c.original, d, h.zip(header).map(|(h, hf)| (hf.original, h))),
         ) {
             Ok(mut f) => {
                 f.apply_gil_marks(has("keep-gil", d, h), has("release-gil", d, h));
@@ -1940,6 +1943,259 @@ fn pair_buffer_destructors(m: &mut Module, defs: &BTreeMap<String, CSig>) {
     });
 }
 
+/// The text of `antweft: array ...` comments on a declaration or the lines above it, in the
+/// source file and its header.
+fn array_specs_of(original: &str, d: &CSig, header: Option<(&str, &CSig)>) -> Result<Vec<ArraySpec>, String> {
+    let mut specs = Vec::new();
+    for (text, sig) in std::iter::once((original, d)).chain(header) {
+        let lines: Vec<&str> = text.lines().collect();
+        let mut picked: Vec<&str> = (sig.start_line.max(1)..=sig.line)
+            .filter_map(|l| lines.get(l - 1).copied())
+            .collect();
+        picked.extend(
+            lines[..sig.start_line.saturating_sub(1).min(lines.len())]
+                .iter()
+                .rev()
+                .map(|l| l.trim())
+                .take_while(|l| {
+                    l.starts_with("//") || l.starts_with("/*") || l.starts_with('*') || l.ends_with("*/")
+                }),
+        );
+        for l in picked {
+            if let Some(at) = l.find("antweft: array") {
+                let rest = &l[at + "antweft: array".len()..];
+                let rest = rest.split("*/").next().unwrap_or(rest);
+                for spec in parse_array_specs(rest)? {
+                    if !specs.iter().any(|s: &ArraySpec| s.name == spec.name) {
+                        specs.push(spec);
+                    }
+                }
+            }
+        }
+    }
+    Ok(specs)
+}
+
+/// [`map`] for a function with `antweft: array` arrays: the arrays and the sizes taken from them
+/// are set aside, the rest of the signature is read as usual, and they're put back where they
+/// were, so the C call is unchanged.
+#[allow(clippy::too_many_arguments)]
+fn map_arrays(
+    sig: &CSig,
+    types: &CTypes,
+    long_bits: u8,
+    owned: bool,
+    status: bool,
+    out_marked: bool,
+    specs: &Result<Vec<ArraySpec>, String>,
+) -> Result<Function, (String, Option<&'static str>)> {
+    let specs = specs
+        .as_ref()
+        .map_err(|e| (format!("its `antweft: array` comment: {e}"), None))?;
+    if specs.is_empty() {
+        return map(sig, types, long_bits, owned, status, out_marked);
+    }
+    let index = |name: &str| sig.params.iter().position(|p| p.name.as_deref() == Some(name));
+    let numeric = |ty: &CType| match scalar(&ty.base, long_bits, &mut Vec::new()) {
+        Some(Ok(t @ (Type::Bool | Type::Int { .. } | Type::Float { .. }))) => Some(t),
+        _ => None,
+    };
+    // Each parameter set aside: its index and its Param.
+    let mut set_aside: BTreeMap<usize, Param> = BTreeMap::new();
+    let mut result_dims = Vec::new();
+    let mut result = None;
+    for spec in specs {
+        if spec.name == "return" {
+            if sig.ret.pointers != 1 {
+                return Err((
+                    "`antweft: array return[...]` needs a pointer result, `T *`".into(),
+                    None,
+                ));
+            }
+            let item = numeric(&sig.ret).ok_or((
+                format!(
+                    "its result `{} *` isn't an array of numbers or bool",
+                    sig.ret.base
+                ),
+                None,
+            ))?;
+            result = Some(Type::Array {
+                item: Box::new(item),
+                ndim: Some(spec.dims.len() as u8),
+                mutable: false,
+            });
+            result_dims = spec.dims.clone();
+            continue;
+        }
+        let i = index(&spec.name).ok_or((
+            format!("`antweft: array` names `{}`, which isn't a parameter", spec.name),
+            None,
+        ))?;
+        let p = &sig.params[i];
+        if p.ty.pointers != 1 {
+            return Err((
+                format!(
+                    "parameter `{}` is in `antweft: array` but isn't a pointer",
+                    spec.name
+                ),
+                None,
+            ));
+        }
+        let item = numeric(&p.ty).ok_or((
+            format!(
+                "parameter `{}`: `{} *` isn't an array of numbers or bool",
+                spec.name, p.ty.base
+            ),
+            None,
+        ))?;
+        if p.ty.is_const && spec.mutable {
+            return Err((
+                format!("parameter `{}` is `const`, so it can't be `mut`", spec.name),
+                None,
+            ));
+        }
+        // Non-const pointers are written into: say so, so it's never a surprise.
+        if !p.ty.is_const && !spec.mutable {
+            return Err((
+                format!(
+                    "parameter `{}` isn't `const`, so the function may write into it",
+                    spec.name
+                ),
+                Some(
+                    "write `mut` before it in `antweft: array` to say it's written into, or make it `const`",
+                ),
+            ));
+        }
+        let mut param = Param::new(
+            spec.name.clone(),
+            Type::Array {
+                item: Box::new(item),
+                ndim: Some(spec.dims.len() as u8),
+                mutable: spec.mutable,
+            },
+            format!("{}{} *", if p.ty.is_const { "const " } else { "" }, p.ty.base),
+        );
+        param.dims = spec.dims.clone();
+        set_aside.insert(i, param);
+    }
+    // The sizes: filled from the arrays, or (for a result) passed or written by the function.
+    let hide = |dim: &Dim,
+                of: &str,
+                axis: usize,
+                set_aside: &mut BTreeMap<usize, Param>|
+     -> Result<(), (String, Option<&'static str>)> {
+        let Dim::Param(name) = dim else { return Ok(()) };
+        let i = index(name).ok_or((
+            format!("`antweft: array` names the size `{name}`, which isn't a parameter"),
+            None,
+        ))?;
+        if set_aside
+            .get(&i)
+            .is_some_and(|p| matches!(p.ty, Type::Array { .. }))
+        {
+            return Err((format!("`{name}` is an array, not a size"), None));
+        }
+        let p = &sig.params[i];
+        let int = match scalar(&p.ty.base, long_bits, &mut Vec::new()) {
+            Some(Ok(t @ Type::Int { .. })) => t,
+            _ => return Err((format!("the size `{name}` isn't an integer parameter"), None)),
+        };
+        match (p.ty.pointers, of) {
+            (0, "return") => {} // a value Python passes
+            (0, _) => {
+                set_aside.entry(i).or_insert_with(|| {
+                    let mut q = Param::new(name.clone(), int, p.ty.base.clone());
+                    q.shape = Some(ShapeOf {
+                        array: of.to_string(),
+                        axis,
+                    });
+                    q
+                });
+            }
+            (1, "return") if !p.ty.is_const => {
+                let mut q = Param::new(name.clone(), int, format!("{} *", p.ty.base));
+                q.shape = Some(ShapeOf {
+                    array: "return".into(),
+                    axis,
+                });
+                set_aside.insert(i, q);
+            }
+            _ => {
+                return Err((
+                    format!(
+                        "the size `{name}` must be an integer (or, for a result, `size_t *` the function fills)"
+                    ),
+                    None,
+                ));
+            }
+        }
+        Ok(())
+    };
+    for spec in specs.iter().filter(|s| s.name != "return") {
+        for (axis, d) in spec.dims.iter().enumerate() {
+            hide(d, &spec.name, axis, &mut set_aside)?;
+        }
+    }
+    for (axis, d) in result_dims.iter().enumerate() {
+        hide(d, "return", axis, &mut set_aside)?;
+    }
+    // The rest, read as usual.
+    let mut rest = sig.clone();
+    rest.params = sig
+        .params
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| !set_aside.contains_key(i))
+        .map(|(_, p)| p.clone())
+        .collect();
+    if result.is_some() {
+        rest.ret = CType {
+            base: "void".into(),
+            is_const: false,
+            pointers: 0,
+            array: false,
+            sizes: Vec::new(),
+            function: false,
+        };
+    }
+    let mut f = map(&rest, types, long_bits, false, status, out_marked)?;
+    // Back in C order. A pointer + length pair read as one parameter takes two C slots, and a
+    // returned array's `size_t *out_len` isn't a parameter at all.
+    let mut params = f.params.clone().into_iter().peekable();
+    let mut all = Vec::new();
+    let mut i = 0;
+    while i < sig.params.len() {
+        if let Some(p) = set_aside.remove(&i) {
+            all.push(p);
+            i += 1;
+            continue;
+        }
+        match params.next() {
+            Some(p) => {
+                i += if p.length.is_some() { 2 } else { 1 };
+                all.push(p);
+            }
+            None => i += 1,
+        }
+    }
+    all.extend(params);
+    f.params = all;
+    if let Some(r) = result {
+        f.result = Some(r);
+        f.native_result = Some(format!("{} *", sig.ret.base));
+        f.result_dims = result_dims;
+        f.frees_result = owned;
+        if !owned {
+            f.warnings.push(
+                "its array result is copied, as it isn't marked `antweft: owned` (which frees it instead)"
+                    .into(),
+            );
+        }
+    }
+    f.gil = antweft_core::Gil::for_params(&f.params);
+    Ok(f)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1992,6 +2248,65 @@ mod tests {
             Some((7, r"C:\Users\me\m.c".to_string()))
         );
         assert_eq!(line_marker("#pragma once"), None);
+    }
+
+    #[test]
+    fn annotated_arrays_hide_their_sizes() {
+        let m = scan_src(
+            "// antweft: array img[h][w][3], mut out[h][w]\n\
+             void f(const uint8_t *img, size_t h, size_t w, float *out, double k) {}\n\
+             // antweft: array return[h][count]\n\
+             /* antweft: owned */\n\
+             int32_t *g(size_t h, size_t *count) { return 0; }\n\
+             // antweft: array xs[n]\n\
+             void writes(float *xs, size_t n) {}\n\
+             // antweft: array ys[n]\n\
+             void missing(const float *xs, size_t n) {}\n\
+             // antweft: array xs[q]\n\
+             void nosize(const float *xs, size_t n) {}\n",
+        );
+        let sigs: Vec<String> = m.functions.iter().map(|f| f.python_signature()).collect();
+        assert_eq!(
+            sigs,
+            vec![
+                "f(img: NDArray[uint8, (h, w, 3)], out: NDArray[float32, (h, w)], k: float) -> None",
+                "g(h: int) -> NDArray[int32, (h, count)]",
+            ]
+        );
+        let f = &m.functions[0];
+        assert_eq!(f.params.len(), 5, "every C parameter stays, in order");
+        assert_eq!(
+            f.params[1].shape,
+            Some(ShapeOf {
+                array: "img".into(),
+                axis: 0
+            })
+        );
+        assert_eq!(
+            f.params[2].shape,
+            Some(ShapeOf {
+                array: "img".into(),
+                axis: 1
+            })
+        );
+        assert!(m.functions[1].frees_result);
+        assert_eq!(
+            m.functions[1].params[1].shape,
+            Some(ShapeOf {
+                array: "return".into(),
+                axis: 1
+            })
+        );
+        let why: Vec<&str> = m.skipped.iter().map(|s| s.reason.as_str()).collect();
+        assert!(
+            why[0].contains("isn't `const`, so the function may write into it"),
+            "{why:?}"
+        );
+        assert!(why[1].contains("names `ys`, which isn't a parameter"), "{why:?}");
+        assert!(
+            why[2].contains("the size `q`, which isn't a parameter"),
+            "{why:?}"
+        );
     }
 
     #[test]

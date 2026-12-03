@@ -143,6 +143,48 @@ jobs:
       - name: Run every example
         run: python examples/run_all.py target/debug/antweft
 
+  # `antweft package --abi3` on Linux: one wheel for every CPython from 3.11, manylinux_2_17. The
+  # wheel is judged by auditwheel (manylinux) and abi3audit (the stable ABI), then installed into
+  # Python 3.11 and 3.14 and run.
+  wheel-abi3:
+    name: abi3 + manylinux wheel · ubuntu-latest
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install the pinned Rust toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: |
+            3.11
+            3.14
+            3.13
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: false
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
+      - run: cargo build --bin antweft
+      - name: Package the ML example with --abi3, and judge the wheel
+        working-directory: examples/08-ml-pipeline
+        run: |
+          ../../target/debug/antweft package --abi3 --yes
+          python -m pip install --quiet auditwheel abi3audit
+          ls dist
+          auditwheel show dist/ml_pipeline-*.whl | tee audit.txt
+          grep -q 'manylinux_2_17_x86_64' audit.txt
+          abi3audit --strict --assume-minimum-abi3 3.11 dist/ml_pipeline-*.whl
+      - name: The one wheel runs on Python 3.11 and 3.14
+        working-directory: examples/08-ml-pipeline
+        run: |
+          for v in 3.11 3.14; do
+            python$v -m venv /tmp/v$v
+            /tmp/v$v/bin/pip install --quiet numpy --find-links dist dist/ml_pipeline-*.whl
+            (cd /tmp && /tmp/v$v/bin/python -c "import numpy as np, vision, boxes, tokens; print(vision.preprocess(np.zeros((8, 8, 3), np.uint8), 4, 4).shape, tokens.encode(['a b'], 4).tolist())")
+          done
+
   # `antweft eject --bazel`: the C and C++ files' Bazel targets build with Bazel (bazelisk is on
   # the runner; the ejected .bazelversion pins Bazel).
   bazel:

@@ -144,6 +144,16 @@ impl Toolchain {
         match &mut self.cc {
             CCompiler::Zig { target, flags, .. } => {
                 flags.push("-mcpu=baseline".to_string());
+                // Linux: link against glibc 2.17's symbols, so the wheel is manylinux_2_17 and
+                // installs on every Linux from 2014 on (zig carries every glibc's stubs).
+                if cfg!(target_os = "linux") && target.is_none() && !cfg!(target_env = "musl") {
+                    let arch = if cfg!(target_arch = "aarch64") {
+                        "aarch64"
+                    } else {
+                        "x86_64"
+                    };
+                    *target = Some(format!("{arch}-linux-gnu.{MANYLINUX_GLIBC}"));
+                }
                 // zig ignores -mmacosx-version-min and the environment: the oldest macOS
                 // is part of its target (`aarch64-macos.11.0`).
                 if let (Some(v), None) = (&macos_min, &target) {
@@ -265,6 +275,24 @@ pub fn rust() -> Result<(String, String), BuildError> {
 
 /// The C compiler for the extension (and for C files), and on Windows the toolchain choice.
 /// `python` lets zig be found through the `ziglang` package too.
+static ABI3: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// `antweft package --abi3`: modules use only CPython's stable ABI, so one build runs on every
+/// CPython from 3.11 (`<name>.abi3.so`, or `.pyd` on Windows).
+pub fn set_abi3(on: bool) {
+    ABI3.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn abi3() -> bool {
+    ABI3.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The glibc a Linux package is linked against: `manylinux_2_17`, as old as Rust's std supports.
+pub const MANYLINUX_GLIBC: &str = "2.17";
+
+/// The define that limits generated C to the stable ABI of Python 3.11.
+pub const LIMITED_API: &str = "-DPy_LIMITED_API=0x030B0000";
+
 static SANITIZE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 const ADDRESS: u8 = 1;
 const UNDEFINED: u8 = 2;

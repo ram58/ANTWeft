@@ -29,6 +29,9 @@ pub(crate) fn build(
     if py.gil_disabled {
         cmd.push("-DPy_GIL_DISABLED=1".into());
     }
+    if crate::toolchain::abi3() {
+        cmd.push(crate::toolchain::LIMITED_API.into());
+    }
     cmd.push(format!("-I{}", s(&py.include)));
     cmd.push(s(&src));
     cmd.extend(["-o".into(), s(&fresh)]);

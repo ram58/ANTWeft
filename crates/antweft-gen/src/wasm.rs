@@ -73,7 +73,7 @@ pub fn not_in_wasm(f: &Function) -> Option<String> {
             Type::Callback { params, result } => {
                 params.iter().all(|(t, _)| callback_value(t)) && result.as_deref().is_none_or(callback_value)
             }
-            Type::Object { .. } | Type::Map { .. } | Type::Set { .. } => false,
+            Type::Object { .. } | Type::Map { .. } | Type::Set { .. } | Type::Array { .. } => false,
         }
     }
     if f.params

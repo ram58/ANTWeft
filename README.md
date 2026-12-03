@@ -228,6 +228,48 @@ Two flags work with any command:
     union defined inside a field is named after its place (`OrderPayload_limit`).
 - **Dicts and sets** cross as copies.
 
+### NumPy arrays
+
+N-dimensional arrays of numbers (or `bool`) cross without copying: a parameter reads (or writes) the caller's memory,
+and a result's memory becomes the NumPy array's. Results are NumPy arrays (a `memoryview` when NumPy isn't installed).
+
+- **Rust** uses [`ndarray`](https://docs.rs/ndarray) (0.16 or newer, named in the file's `cargo` block): views as
+  parameters, owned arrays as results. `&mut [f32]` is a one-dimensional array the function writes into.
+
+  ```rust
+  pub fn to_chw(img: ArrayView3<u8>) -> Array3<f32> { ... }     // read: any array NumPy can read as one
+  pub fn shift(mut m: ArrayViewMut2<f32>, k: f32) { m += k; }   // write into the caller's array
+  ```
+
+- **C, C++ and Go** name each array and its sizes in a comment above the function. A size that's a parameter is
+  filled from the array's shape, so Python doesn't pass it; a number is checked; `mut` arrays are written into; a
+  `return` array is the result (in C, `/* antweft: owned */` hands its `malloc`ed memory over; otherwise it's copied).
+
+  ```c
+  // antweft: array img[h][w][3], mut out[h][w]
+  void grey(const uint8_t *img, size_t h, size_t w, float *out);       // grey(img, out)
+
+  // antweft: array return[h][w]
+  /* antweft: owned */
+  float *zeros(size_t h, size_t w);                                     // zeros(2, 3) -> 2x3 array
+  ```
+
+  ```go
+  // antweft: array scores[n][k], return[n]
+  func Argmax(scores []float32, n, k int) []int64 { ... }              // Argmax(scores)
+  ```
+
+- **What a parameter takes:** a NumPy array (or any buffer) of exactly that item type; an object with `__dlpack__`
+  on the CPU, such as a PyTorch tensor; or, for one the function only reads, a nested list. A non-contiguous view
+  (a slice, a transpose) is copied for the call; an array the function writes into must be contiguous.
+- **Checked:** the item type, the number of dimensions, fixed sizes, and that arrays sharing a size agree:
+  `dot() argument 'b' has 4 along axis 0, but 'n' is 3 (from argument 'a')`.
+- **Threads:** arrays aren't copied before the GIL is released (as with NumPy itself), so don't change an array from
+  another thread while a call is using it.
+- **Stubs:** parameters are `npt.ArrayLike` (or `npt.NDArray[numpy.float32]` when written into), results
+  `npt.NDArray[...]`; `antweft check` shows the shapes: `grey(img: NDArray[uint8, (h, w, 3)], ...)`.
+- **Not yet:** arrays in class methods and records, in callbacks, and in Wasm.
+
 ### C outputs
 
 - **A `char *` return** is copied into a `str`, and `NULL` becomes `None`. Mark it `/* antweft: owned */` and
@@ -324,6 +366,7 @@ In C, declare `double scale(double x, const char *label);`, and in Go put that p
 | `//! ```cargo` block | opening doc comment of a `.rs` file | its `[dependencies]` |
 | `// antweft: require <module> <version>` | above `package` in a `.go` file | a Go module dependency |
 | `/* antweft: owned */`, `/* antweft: status */`, `/* antweft: out */` | above a C declaration | see [C outputs](#c-outputs) and the types table |
+| `// antweft: array img[h][w][3], mut out[n], return[n]` | above a C, C++ or Go function | NumPy arrays; see [NumPy arrays](#numpy-arrays) |
 
 ### Folders and dependencies
 
@@ -443,8 +486,15 @@ python -m main
   after the folder, version `0.0.0`.
 - **For other machines:** C is compiled for the architecture's baseline CPU, not yours. On macOS the modules support
   the same oldest macOS as your Python.
-- **One wheel per Python version and platform.** On Linux the tag is `linux_<arch>`: right for your own machines,
-  but PyPI needs `manylinux` wheels, which Antweft doesn't make yet.
+- **One wheel per Python version and platform**, or with **`--abi3`** one wheel per platform for every CPython from
+  3.11 (`cp311-abi3`): the modules use only CPython's stable ABI. Not for free-threaded Python, which has none yet.
+- **Linux:** the wheel is built with zig against glibc 2.17, so it's `manylinux_2_17` and installs on every Linux
+  from 2014 on, and PyPI takes it. The tag comes from what the built files actually need, as auditwheel decides it:
+  with `ANTWEFT_CC=system` it's the newer glibc of your machine, on Alpine it's `musllinux_1_2`, and a file needing
+  a library that isn't on every Linux keeps `linux_<arch>` with a note naming it.
+- **Every platform from one command:** `antweft package --ci` (with `--abi3` if you like) writes
+  `.github/workflows/wheels.yml`, which builds the wheels on Linux (x86_64 and arm64), macOS and Windows when you push
+  a `v*` tag.
 
 ### Leaving Antweft: `antweft eject`
 
@@ -576,7 +626,8 @@ The same settings as environment variables win over the file:
   were picked (versions you wrote down are kept).
 - **Free-threaded Python** (3.14t): writable buffers (`bytearray`, a writable NumPy array) are copied for each call
   instead of shared, so other threads can't change them mid-call.
-- **Packages:** wheels only, no single-file executable, and no `manylinux` wheels yet.
+- **Packages:** wheels only, no single-file executable; a wheel is built on the platform it's for (`--ci` does that
+  for you on GitHub).
 - **Windows:** `--sanitize` isn't available. Callbacks cost more there (within 2.5x of PyO3, against 2x elsewhere).
 - **Memory on Linux with many threads:** glibc gives each thread its own memory pool and keeps memory freed there,
   so a program whose native code keeps starting threads can grow without leaking. If yours does, start it with

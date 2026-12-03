@@ -1617,3 +1617,250 @@ fn go_in_wasm() {
         "{wasm}"
     );
 }
+
+/// NumPy arrays in every language: Rust `ndarray` views and results and `&mut [f32]`, C and
+/// C++ with `antweft: array`, Go slices; DLPack, strided input, lists, errors naming the
+/// argument, and results freed with their arrays (memory stays flat). Needs NumPy and
+/// ndarray from the network.
+#[test]
+fn numpy_arrays_cross_in_every_language() {
+    if !network("numpy_arrays_cross_in_every_language") {
+        return;
+    }
+    let dir = temp_project(
+        "numpy-arrays",
+        &[
+            (
+                "img.rs",
+                "//! ```cargo\n//! [dependencies]\n//! ndarray = \"0.16\"\n//! ```\nuse ndarray::{Array2, Array3, ArrayView3, ArrayViewD, ArrayViewMut2, Axis};\n\n/// Normalises an HxWxC u8 image to float32 in [0, 1], channel-first (CxHxW).\npub fn to_chw(img: ArrayView3<u8>) -> Array3<f32> {\n    img.permuted_axes([2, 0, 1]).mapv(|v| v as f32 / 255.0)\n}\n\n/// Mean over the last axis of any array.\npub fn total(x: ArrayViewD<f64>) -> f64 {\n    x.sum()\n}\n\n/// Adds `k` to every item, in place.\npub fn shift(mut m: ArrayViewMut2<f32>, k: f32) {\n    m += k;\n}\n\n/// A 2x3 matrix of i64, rows then columns.\npub fn grid(rows: usize, cols: usize) -> Array2<i64> {\n    Array2::from_shape_fn((rows, cols), |(r, c)| (r * 10 + c) as i64)\n}\n\n/// The column sums of a matrix (a transposed, non-contiguous result internally).\npub fn col_sums(m: ndarray::ArrayView2<f32>) -> ndarray::Array1<f32> {\n    m.sum_axis(Axis(0))\n}\n",
+            ),
+            (
+                "inplace.rs",
+                "/// Scales `xs` in place.\npub fn scale(xs: &mut [f32], k: f32) {\n    for x in xs.iter_mut() {\n        *x *= k;\n    }\n}\n",
+            ),
+            (
+                "pre.c",
+                "#include <stdint.h>\n#include <stdlib.h>\n#include <stddef.h>\n\n/// Mean of each row of an h x w float image.\n// antweft: array img[h][w], mut out[h]\nvoid row_means(const float *img, size_t h, size_t w, float *out) {\n    for (size_t r = 0; r < h; r++) {\n        float t = 0;\n        for (size_t c = 0; c < w; c++) t += img[r * w + c];\n        out[r] = t / (float)w;\n    }\n}\n\n/// An RGB u8 image to grey (h x w), newly allocated.\n// antweft: array rgb[h][w][3], return[h][w]\n/* antweft: owned */\nuint8_t *grey(const uint8_t *rgb, size_t h, size_t w) {\n    uint8_t *g = malloc(h * w ? h * w : 1);\n    for (size_t i = 0; i < h * w; i++) g[i] = (uint8_t)((rgb[3 * i] * 30 + rgb[3 * i + 1] * 59 + rgb[3 * i + 2] * 11) / 100);\n    return g;\n}\n\n/// The first n squares, and how many it made.\n// antweft: array return[count]\n/* antweft: owned */\nint64_t *squares(int64_t n, size_t *count) {\n    int64_t *s = malloc(sizeof(int64_t) * (size_t)(n > 0 ? n : 1));\n    for (int64_t i = 0; i < n; i++) s[i] = i * i;\n    *count = (size_t)(n > 0 ? n : 0);\n    return s;\n}\n\n/// Dot product of two equal-length vectors.\n// antweft: array a[n], b[n]\ndouble dot(const double *a, const double *b, size_t n) {\n    double t = 0;\n    for (size_t i = 0; i < n; i++) t += a[i] * b[i];\n    return t;\n}\n",
+            ),
+            (
+                "norm.hpp",
+                "#pragma once\n#include <cstddef>\n#include <cstdint>\n\nextern \"C\" {\n/// Normalises each row of an n x d matrix to unit length, in place.\n// antweft: array mut m[n][d]\nvoid normalize_rows(float *m, size_t n, size_t d);\n}\n",
+            ),
+            (
+                "norm.cpp",
+                "#include \"norm.hpp\"\n#include <cmath>\n#include <vector>\n\nextern \"C\" void normalize_rows(float *m, size_t n, size_t d) {\n    for (size_t r = 0; r < n; r++) {\n        double t = 0;\n        for (size_t c = 0; c < d; c++) t += double(m[r * d + c]) * m[r * d + c];\n        float k = t > 0 ? float(1.0 / std::sqrt(t)) : 0.f;\n        for (size_t c = 0; c < d; c++) m[r * d + c] *= k;\n    }\n}\n",
+            ),
+            (
+                "post.go",
+                "package post\n\n// Softmax over each row of an n x k matrix of scores, written into out.\n// antweft: array scores[n][k], mut out[n][k]\nfunc Softmax(scores []float32, out []float32, n, k int) {\n\tfor r := 0; r < n; r++ {\n\t\trow := scores[r*k : (r+1)*k]\n\t\tmx := row[0]\n\t\tfor _, v := range row {\n\t\t\tif v > mx {\n\t\t\t\tmx = v\n\t\t\t}\n\t\t}\n\t\tvar t float32\n\t\tfor c, v := range row {\n\t\t\te := exp32(v - mx)\n\t\t\tout[r*k+c] = e\n\t\t\tt += e\n\t\t}\n\t\tfor c := range row {\n\t\t\tout[r*k+c] /= t\n\t\t}\n\t}\n}\n\nfunc exp32(x float32) float32 {\n\tr, term := float32(1), float32(1)\n\tfor i := 1; i < 30; i++ {\n\t\tterm *= x / float32(i)\n\t\tr += term\n\t}\n\treturn r\n}\n\n// Argmax of each row.\n// antweft: array scores[n][k], return[n]\nfunc Argmax(scores []float32, n, k int) []int64 {\n\tout := make([]int64, n)\n\tfor r := 0; r < n; r++ {\n\t\tbest := 0\n\t\tfor c := 1; c < k; c++ {\n\t\t\tif scores[r*k+c] > scores[r*k+best] {\n\t\t\t\tbest = c\n\t\t\t}\n\t\t}\n\t\tout[r] = int64(best)\n\t}\n\treturn out\n}\n\n// A rows x cols identity-ish grid; the wrong length on purpose when rows is 7.\n// antweft: array return[rows][cols]\nfunc Grid(rows, cols int) []float64 {\n\tif rows == 7 {\n\t\treturn make([]float64, 3)\n\t}\n\treturn make([]float64, rows*cols)\n}\n",
+            ),
+            (
+                "main.py",
+                "# /// script\n# dependencies = [\"numpy\"]\n# ///\nimport gc, resource, sys\nimport numpy as np\nimport img, inplace, norm, post, pre\n\n# Rust: ndarray views in, owned arrays out; &mut [f32] written in place.\nim = np.arange(24, dtype=np.uint8).reshape(2, 3, 4)\nchw = img.to_chw(im)\nprint(\"rust\", chw.shape, chw.dtype, np.allclose(chw, im.transpose(2, 0, 1) / 255))\na = np.arange(4, dtype=np.float32); inplace.scale(a, 2); print(\"inplace\", a.tolist())\nprint(\"strided\", img.col_sums(np.arange(6, dtype=np.float32).reshape(2, 3)[:, ::-1]).tolist())\nprint(\"list\", img.col_sums([[1, 2], [3, 4]]).tolist())\n# C: sizes from shapes, a malloc'd result handed over.\nprint(\"c\", pre.grey(np.full((2, 3, 3), 200, dtype=np.uint8)).tolist(), pre.squares(4).tolist())\n# C++: written in place.\nm = np.array([[3, 4], [0, 5]], dtype=np.float32); norm.normalize_rows(m); print(\"cpp\", m.tolist())\n# Go: slices over the caller's memory, a slice result.\nprint(\"go\", post.Argmax(np.array([[1, 9, 3], [7, 0, 0]], dtype=np.float32)).tolist())\n\n# DLPack: an object with only __dlpack__ (as a PyTorch tensor has).\nclass Tensor:\n    def __init__(self, a): self.a = a\n    def __dlpack__(self, **kw): return self.a.__dlpack__(**kw)\n    def __dlpack_device__(self): return self.a.__dlpack_device__()\nprint(\"dlpack\", pre.dot(Tensor(np.arange(3.0)), np.ones(3)))\n\n# Errors name the argument.\nfor call in (lambda: pre.dot(np.arange(3.0), np.ones(4)),\n             lambda: inplace.scale(np.arange(3.0), 1),\n             lambda: img.to_chw(np.zeros((2, 2), dtype=np.uint8))):\n    try:\n        call()\n    except (TypeError, ValueError) as e:\n        print(type(e).__name__, e)\n\n# Results are freed with their arrays: memory stays flat over many big results.\ndef rss():\n    r = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss\n    return r / (1 << 20) if sys.platform == \"darwin\" else r / 1024\nfor _ in range(20):\n    img.grid(1000, 1000); pre.grey(np.zeros((1000, 1000, 3), dtype=np.uint8)); post.Grid(1000, 1000)\ngc.collect(); before = rss()\nfor _ in range(200):\n    img.grid(1000, 1000); pre.grey(np.zeros((1000, 1000, 3), dtype=np.uint8)); post.Grid(1000, 1000)\ngc.collect()\nprint(\"flat\", rss() - before < 64)\n",
+            ),
+        ],
+    );
+    let (code, text) = run_in(&dir, &["run", "main.py"], &[]);
+    assert_eq!(code, Some(0), "{text}");
+    for want in [
+        "rust (4, 2, 3) float32 True",
+        "inplace [0.0, 2.0, 4.0, 6.0]",
+        "strided [7.0, 5.0, 3.0]",
+        "list [4.0, 6.0]",
+        "c [[200, 200, 200], [200, 200, 200]] [0, 1, 4, 9]",
+        "cpp [[0.6000000238418579, 0.800000011920929], [0.0, 1.0]]",
+        "go [1, 0]",
+        "dlpack 3.0",
+        "ValueError dot() argument 'b' has 4 along axis 0, but `n` is 3 (from argument 'a')",
+        "TypeError scale() argument 'xs' is an array of float64 ('d'); it needs float32 ('f')",
+        "TypeError to_chw() argument 'img' has 2 dimensions; it needs 3",
+        "flat True",
+    ] {
+        assert!(text.contains(want), "missing {want:?} in:\n{text}");
+    }
+    let (_, check) = run_in(&dir, &["check"], &[]);
+    assert!(
+        check.contains("grey(rgb: NDArray[uint8, (h, w, 3)]) -> NDArray[uint8, (h, w)]"),
+        "{check}"
+    );
+    assert!(
+        check.contains("normalize_rows(m: NDArray[float32, (n, d)]) -> None"),
+        "{check}"
+    );
+    let stub = std::fs::read_to_string(dir.join("typings/pre.pyi")).unwrap();
+    assert!(
+        stub.contains("def row_means(img: npt.ArrayLike, out: npt.NDArray[numpy.float32]) -> None:"),
+        "{stub}"
+    );
+}
+
+/// `package --abi3`: one `cp311-abi3` wheel whose modules use only the stable ABI
+/// (`<name>.abi3.so`); it installs into a venv with no compilers and runs. On Linux the tag is
+/// a manylinux one, from what the built files need.
+#[test]
+fn package_abi3_makes_one_wheel_for_every_python() {
+    let dir = temp_project(
+        "package-abi3",
+        &[
+            (
+                "main.py",
+                "import fast, mathx, gox\nprint(fast.add(1, 2), mathx.twice(3), gox.Neg(4))\n",
+            ),
+            (
+                "fast.rs",
+                "/// Adds.\npub fn add(a: i64, b: i64) -> i64 { a + b }\n",
+            ),
+            ("mathx.c", "int twice(int x) { return x * 2; }\n"),
+            ("gox.go", "package gox\n\nfunc Neg(x int64) int64 { return -x }\n"),
+            (
+                "pyproject.toml",
+                "[project]\nname = \"demo-app\"\nversion = \"1.2.0\"\n",
+            ),
+        ],
+    );
+    let (code, text) = run_in(&dir, &["package", "--abi3"], &[]);
+    if text.contains("free-threaded, which has no stable ABI") {
+        return; // a free-threaded Python: no abi3 to make
+    }
+    assert_eq!(code, Some(0), "{text}");
+    let wheel = project_wheel(&dir.join("dist")).unwrap_or_else(|| panic!("no wheel: {text}"));
+    let name = wheel.file_name().unwrap().to_string_lossy().into_owned();
+    assert!(name.starts_with("demo_app-1.2.0-cp311-abi3-"), "{name}");
+    if cfg!(target_os = "linux") {
+        assert!(
+            name.contains("-manylinux_2_") || name.contains("-musllinux_1_2_"),
+            "{name}"
+        );
+    }
+    let suffix = if cfg!(windows) { ".pyd" } else { ".abi3.so" };
+    for m in ["fast", "mathx", "gox"] {
+        assert!(
+            dir.join(".antweft/py").join(format!("{m}{suffix}")).is_file(),
+            "{m}{suffix}"
+        );
+    }
+    let py = std::env::var_os("ANTWEFT_PYTHON").map_or_else(python_path, PathBuf::from);
+    let venv = dir.join("venv-check");
+    assert!(
+        Command::new(&py)
+            .args(["-m", "venv"])
+            .arg(&venv)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let bin = venv.join(if cfg!(windows) { "Scripts" } else { "bin" });
+    let vpy = bin.join(if cfg!(windows) { "python.exe" } else { "python" });
+    let out = Command::new(&vpy)
+        .args(["-m", "pip", "install", "-q", "--no-index", "--find-links"])
+        .arg(dir.join("dist"))
+        .arg(&wheel)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    let empty = dir.join("empty-dir");
+    std::fs::create_dir_all(&empty).unwrap();
+    let out = Command::new(&vpy)
+        .args(["-m", "main"])
+        .current_dir(&empty)
+        .output()
+        .unwrap();
+    assert_eq!(stdout(&out), "3 6 -4\n", "{}", stderr(&out));
+    // A normal run afterwards builds the version-specific modules again.
+    let (code, ran) = run_in(&dir, &["run", "main.py"], &[]);
+    assert!(code == Some(0) && ran.lines().any(|l| l == "3 6 -4"), "{ran}");
+    assert!(!dir.join(".antweft/py").join(format!("fast{suffix}")).exists() || cfg!(windows));
+}
+
+/// `package --ci` writes a workflow building the wheels everywhere (Go set up when there's
+/// Go), and won't overwrite one.
+#[test]
+fn package_ci_writes_a_workflow_for_every_platform() {
+    let dir = temp_project(
+        "package-ci",
+        &[
+            ("fast.rs", "pub fn add(a: i64, b: i64) -> i64 { a + b }\n"),
+            ("gox.go", "package gox\n\nfunc One() int64 { return 1 }\n"),
+        ],
+    );
+    let (code, text) = run_in(&dir, &["package", "--ci", "--abi3"], &[]);
+    assert_eq!(code, Some(0), "{text}");
+    let wf = std::fs::read_to_string(dir.join(".github/workflows/wheels.yml")).unwrap();
+    for want in [
+        "antweft package --abi3 --yes",
+        "ubuntu-24.04-arm",
+        "windows-latest",
+        "macos-latest",
+        "actions/setup-go@v5",
+        "python: [\"3.11\"]",
+    ] {
+        assert!(wf.contains(want), "{want}:\n{wf}");
+    }
+    let (code, text) = run_in(&dir, &["package", "--ci"], &[]);
+    assert_eq!(code, Some(1), "{text}");
+    assert!(text.contains("already exists"), "{text}");
+}
+
+/// `package --abi3` across every kind of value (lists of str, dicts, sets, records, enums,
+/// options, callbacks, errors, a class, a C struct and callback, `@antweft.export`): the wheel's
+/// stable-ABI modules print what the normal build prints.
+#[test]
+fn abi3_wheel_carries_every_kind_of_value() {
+    let dir = temp_project(
+        "abi3-wide",
+        &[
+            (
+                "wide.rs",
+                "use std::collections::{HashMap, HashSet};\n\n/// A colour.\npub enum Color { Red = 1, Green = 2 }\n\n/// A point.\npub struct Point { pub x: f64, pub y: f64 }\n\npub fn words(s: &str) -> Vec<String> { s.split(' ').map(String::from).collect() }\npub fn counts(xs: Vec<String>) -> HashMap<String, i64> { let mut m = HashMap::new(); for x in xs { *m.entry(x).or_insert(0) += 1; } m }\npub fn uniq(xs: HashSet<i64>) -> usize { xs.len() }\npub fn mid(a: Point, b: Point) -> Point { Point { x: (a.x + b.x) / 2.0, y: (a.y + b.y) / 2.0 } }\npub fn flip(c: Color) -> Color { match c { Color::Red => Color::Green, Color::Green => Color::Red } }\npub fn maybe(x: Option<i64>) -> Option<String> { x.map(|v| v.to_string()) }\npub fn apply(xs: &[i64], f: impl Fn(i64) -> i64) -> Vec<i64> { xs.iter().map(|&x| f(x)).collect() }\npub fn fails(x: i64) -> Result<i64, String> { if x < 0 { Err(\"negative\".into()) } else { Ok(x) } }\n\npub struct Counter { n: i64 }\nimpl Counter {\n    pub fn new(start: i64) -> Self { Counter { n: start } }\n    pub fn add(&mut self, k: i64) { self.n += k; }\n    pub fn get(&self) -> i64 { self.n }\n}\n",
+            ),
+            (
+                "cside.c",
+                "#include <stddef.h>\n#include <stdint.h>\ntypedef struct { int32_t a; double b; } Pair;\ntypedef int64_t (*map_fn)(int64_t, void *);\ndouble pair_sum(Pair p) { return p.a + p.b; }\nint64_t each(const int64_t *xs, size_t n, map_fn f, void *ctx) { int64_t t = 0; for (size_t i = 0; i < n; i++) t += f(xs[i], ctx); return t; }\nint64_t py_double(int64_t);\nint64_t via_python(int64_t x) { return py_double(x); }\n",
+            ),
+            (
+                "main.py",
+                "import antweft\n\n@antweft.export\ndef py_double(x: int) -> int:\n    return 2 * x\n\nimport wide, cside\nprint(wide.words(\"a b a\"), sorted(wide.counts([\"a\", \"b\", \"a\"]).items()), wide.uniq({1, 2, 2}))\nprint(wide.mid(wide.Point(0, 0), wide.Point(2, 4)), wide.flip(wide.Color.Red), wide.maybe(3), wide.maybe(None))\nprint(wide.apply([1, 2], lambda v: v * 10))\ntry:\n    wide.fails(-1)\nexcept antweft.NativeError as e:\n    print(\"NativeError\", e)\nc = wide.Counter(5); c.add(2); print(c.get())\nprint(cside.pair_sum(cside.Pair(1, 0.5)), cside.each([1, 2, 3], lambda v: v + 1), cside.via_python(21))\n",
+            ),
+            (
+                "pyproject.toml",
+                "[project]\nname = \"wide\"\nversion = \"1.0.0\"\n",
+            ),
+        ],
+    );
+    let want = "['a', 'b', 'a'] [('a', 2), ('b', 1)] 2\nPoint(x=1.0, y=2.0) 2 3 None\n[10, 20]\nNativeError negative\n7\n1.5 9 42\n";
+    let (code, text) = run_in(&dir, &["run", "main.py"], &[]);
+    assert!(code == Some(0) && text.contains(want), "{text}");
+    let (code, text) = run_in(&dir, &["package", "--abi3"], &[]);
+    if text.contains("free-threaded, which has no stable ABI") {
+        return;
+    }
+    assert_eq!(code, Some(0), "{text}");
+    let wheel = project_wheel(&dir.join("dist")).unwrap_or_else(|| panic!("no wheel: {text}"));
+    let py = std::env::var_os("ANTWEFT_PYTHON").map_or_else(python_path, PathBuf::from);
+    let venv = dir.join("venv-check");
+    assert!(
+        Command::new(&py)
+            .args(["-m", "venv"])
+            .arg(&venv)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let bin = venv.join(if cfg!(windows) { "Scripts" } else { "bin" });
+    let vpy = bin.join(if cfg!(windows) { "python.exe" } else { "python" });
+    let out = Command::new(&vpy)
+        .args(["-m", "pip", "install", "-q", "--no-index", "--find-links"])
+        .arg(dir.join("dist"))
+        .arg(&wheel)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    let empty = dir.join("empty-dir");
+    std::fs::create_dir_all(&empty).unwrap();
+    let out = Command::new(&vpy)
+        .args(["-m", "main"])
+        .current_dir(&empty)
+        .output()
+        .unwrap();
+    assert_eq!(stdout(&out), want, "{}", stderr(&out));
+}

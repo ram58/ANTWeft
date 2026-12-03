@@ -249,7 +249,7 @@ pub(super) fn trampolines(f: &Function, shown: &str) -> String {
              aw_gil g = aw_gil_take(); /* a callback takes the GIL */\n    int32_t rc = 0;\n    \
              PyObject *pa[{cap}] = {{0}};\n    PyObject *r = NULL;\n    \
              if (c->type) {{\n        rc = 1; /* it already failed: stop the others too */\n        goto end;\n    }}\n    {{\n{body}        \
-             r = PyObject_Vectorcall(c->fn, pa, {n}, NULL);\n        if (!r) goto fail;\n{convert}        goto end;\n    }}\n\
+             r = aw_vectorcall(c->fn, pa, {n});\n        if (!r) goto fail;\n{convert}        goto end;\n    }}\n\
              {bad_label}\
              fail:\n    rc = 1;\n    aw_cb_fail(c);\n\
              end:\n    Py_XDECREF(r);\n    for (int k = 0; k < {cap}; k++) Py_XDECREF(pa[k]);\n    aw_gil_give(g);\n    return rc;\n}}\n\n",
@@ -275,7 +275,8 @@ pub(super) fn pass_arg(t: &Type, i: usize) -> String {
         | Type::Record(_)
         | Type::Map { .. }
         | Type::Set { .. }
-        | Type::Callback { .. } => format!("v{i}"),
+        | Type::Callback { .. }
+        | Type::Array { .. } => format!("v{i}"),
         t => format!("({})v{i}", c_type(t)),
     }
 }

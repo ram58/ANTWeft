@@ -105,7 +105,8 @@ so editors and type checkers see the real signatures.")]
 Builds for a baseline CPU and writes dist/<name>-<version>-<tags>.whl with the built modules,
 Antweft's small runtime package, the type stubs and the folder's .py files. Name and version
 come from pyproject.toml's [project] table, or default to the folder name and 0.0.0. The wheel
-fits this Python version and platform; build one per Python version you support.")]
+fits this Python version and platform; with --abi3 it fits every CPython from 3.11. On Linux
+the platform tag is the manylinux (or musllinux) tag the built files actually need.")]
     Package {
         /// The project folder (or a file in it, e.g. main.py)
         #[arg(default_value = ".")]
@@ -116,6 +117,13 @@ fits this Python version and platform; build one per Python version you support.
         /// Download zig if it's needed, without asking
         #[arg(long)]
         yes: bool,
+        /// One wheel for every CPython from 3.11 (the stable ABI), instead of one per version
+        #[arg(long)]
+        abi3: bool,
+        /// Write a GitHub Actions workflow that builds the wheels on Linux, macOS and Windows,
+        /// instead of building here
+        #[arg(long)]
+        ci: bool,
     },
     /// Write a standard Python package (setup.py, Cargo workspace, Go module) that builds the
     /// same modules without Antweft
@@ -243,7 +251,19 @@ fn main() -> ExitCode {
             args,
         } => run::run(file, args, *yes, *wasm),
         Command::Build { path, yes, wasm } => run::build(path, *yes, *wasm),
-        Command::Package { path, out, yes } => package::run(path, out.as_deref(), *yes),
+        Command::Package {
+            path,
+            out,
+            yes,
+            abi3,
+            ci,
+        } => {
+            if *ci {
+                package::write_ci(path, *abi3)
+            } else {
+                package::run(path, out.as_deref(), *yes, *abi3)
+            }
+        }
         Command::Eject {
             path,
             out,

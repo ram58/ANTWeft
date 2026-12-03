@@ -16,6 +16,7 @@ use crate::{Names, buildable, compound_types, mangle, needs_free};
 use antweft_core::{Function, Gil, Lang, Module, Type};
 use std::fmt::Write;
 
+mod arrays;
 mod callbacks;
 mod classes;
 mod convert;
@@ -81,6 +82,13 @@ pub fn python_extension_with(names: &Names, module: &Module, go_stem: &str) -> S
     match module.lang {
         Lang::Rust => {
             let _ = writeln!(s, "\nextern void {}(aw_buf);", names.free_symbol());
+            if returns_array(module) {
+                let _ = writeln!(
+                    s,
+                    "extern void {}(void *, size_t, size_t);",
+                    names.array_free_symbol()
+                );
+            }
             for t in outs.iter().filter(|t| needs_free(t)) {
                 let _ = writeln!(s, "extern void {}({});", names.list_free_symbol(t), c_type(t));
             }
@@ -98,6 +106,14 @@ pub fn python_extension_with(names: &Names, module: &Module, go_stem: &str) -> S
             s.push_str(GO_LOADER);
             let _ = writeln!(s, "\nstatic void (*{})(aw_buf);", names.free_symbol());
             go_symbols.push(names.free_symbol());
+            if returns_array(module) {
+                let _ = writeln!(
+                    s,
+                    "static void (*{})(void *, size_t, size_t);",
+                    names.array_free_symbol()
+                );
+                go_symbols.push(names.array_free_symbol());
+            }
             for t in outs.iter().filter(|t| needs_free(t)) {
                 let _ = writeln!(s, "static void (*{})({});", names.list_free_symbol(t), c_type(t));
                 go_symbols.push(names.list_free_symbol(t));
@@ -274,6 +290,17 @@ fn async_init(module: &Module) -> String {
     )
 }
 
+/// Does any function or method of the module return an array?
+pub(crate) fn returns_array(module: &Module) -> bool {
+    let is = |f: &Function| matches!(f.result, Some(Type::Array { .. }));
+    module.functions.iter().any(is)
+        || module.classes.iter().any(|c| {
+            c.methods.iter().any(|m| is(&m.function))
+                || c.statics.iter().any(is)
+                || c.constructor.iter().any(is)
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -288,6 +315,8 @@ mod tests {
             length: None,
             callback: Default::default(),
             out: false,
+            dims: Vec::new(),
+            shape: None,
         }
     }
 

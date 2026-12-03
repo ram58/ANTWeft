@@ -26,7 +26,7 @@ pub(super) fn gil_release(s: &mut String, f: &Function, bytes: Option<usize>) ->
     }
     let mut sizes = Vec::new();
     let mut read_only = Vec::new();
-    for (i, p) in f.params.iter().enumerate().filter(|(_, p)| !p.out) {
+    for (i, p) in f.params.iter().enumerate().filter(|(_, p)| p.is_python_arg()) {
         match p.ty {
             Type::String => sizes.push(format!("(size_t)v{i}_n")),
             Type::Bytes => {
@@ -104,6 +104,7 @@ pub(super) fn uses_arena(f: &Function) -> bool {
                 | Type::Map { .. }
                 | Type::Set { .. }
                 | Type::Object { .. }
+                | Type::Array { .. }
         )
     })
 }
@@ -122,6 +123,7 @@ pub(super) fn declare_arg(s: &mut String, t: &Type, i: usize) {
         }
         Type::Enum(_) => writeln!(s, "    {} v{i} = 0;", c_type(t)),
         Type::Object { .. } => writeln!(s, "    void *v{i} = NULL;"),
+        Type::Array { .. } => writeln!(s, "    aw_array v{i};\n    memset(&v{i}, 0, sizeof v{i});"),
         Type::Callback { .. } => writeln!(
             s,
             "    aw_cb_ctx cb{i};\n    memset(&cb{i}, 0, sizeof cb{i});\n    aw_callback v{i} = {{0}};"
@@ -133,8 +135,12 @@ pub(super) fn declare_arg(s: &mut String, t: &Type, i: usize) {
 /// C statements that convert `args[i]` into `v<i>`; `goto done` on error.
 pub(super) fn convert_arg(s: &mut String, f: &Function, i: usize, shown: &str) {
     // Python's argument index: output parameters (v3, v5) aren't passed, and may sit anywhere.
-    let a = f.params[..i].iter().filter(|p| !p.out).count();
+    let a = f.params[..i].iter().filter(|p| p.is_python_arg()).count();
     let p = &f.params[i];
+    if matches!(p.ty, Type::Array { .. }) {
+        arrays::convert(s, f, i, a, shown);
+        return;
+    }
     let fname = c_str(shown);
     let aname = c_str(&p.name);
     let call = match &p.ty {
@@ -193,7 +199,7 @@ pub(super) fn convert_arg(s: &mut String, f: &Function, i: usize, shown: &str) {
             };
             let _ = writeln!(
                 s,
-                "{none}{{\n        if (!PyCallable_Check(args[{a}])) {{\n            PyErr_Format(PyExc_TypeError, \"%s() argument '%s' must be {what}, not %.100s\", {fname}, {aname}, Py_TYPE(args[{a}])->tp_name);\n            goto done;\n        }}\n        \
+                "{none}{{\n        if (!PyCallable_Check(args[{a}])) {{\n            PyErr_Format(PyExc_TypeError, \"%s() argument '%s' must be {what}, not %.100s\", {fname}, {aname}, AW_TNAME(Py_TYPE(args[{a}])));\n            goto done;\n        }}\n        \
                  if (!(cb{i}s = aw_slotted_new(args[{a}]))) goto done;\n        \
                  if ((k{i} = aw_slot_take(aw_slots_{id}, cb{i}s, {fname}, {aname})) < 0) goto done;\n        \
                  v{i} = (void *)aw_bare_{id}_fns[k{i}];\n    }}"
@@ -203,13 +209,14 @@ pub(super) fn convert_arg(s: &mut String, f: &Function, i: usize, shown: &str) {
         Type::Callback { .. } => {
             let _ = writeln!(
                 s,
-                "    if (!PyCallable_Check(args[{a}])) {{\n        PyErr_Format(PyExc_TypeError, \"%s() argument '%s' must be callable, not %.100s\", {fname}, {aname}, Py_TYPE(args[{a}])->tp_name);\n        goto done;\n    }}\n    \
+                "    if (!PyCallable_Check(args[{a}])) {{\n        PyErr_Format(PyExc_TypeError, \"%s() argument '%s' must be callable, not %.100s\", {fname}, {aname}, AW_TNAME(Py_TYPE(args[{a}])));\n        goto done;\n    }}\n    \
                  cb{i}.fn = args[{a}];\n    v{i}.call = aw_tramp_{}_{i};\n    v{i}.ctx = &cb{i};",
                 c_ident(shown)
             );
             return;
         }
         Type::Result { .. } => unreachable!("Result is never a parameter"),
+        Type::Array { .. } => unreachable!("converted above"),
     };
     let _ = writeln!(s, "    if ({call} < 0) goto done;");
 }
@@ -279,6 +286,13 @@ pub(super) fn to_python(t: &Type, names: &Names) -> String {
             "result = PyBytes_FromStringAndSize((const char *)out.ptr, (Py_ssize_t)out.len);\n    {free}(out);"
         ),
         Type::Callback { .. } => unreachable!("callbacks are never returned"),
+        Type::Array { item, .. } => {
+            let (k, size) = arrays::kind(item);
+            format!(
+                "result = aw_array_out(&out, '{k}', {size}, {}, AW_WHERE);",
+                names.array_free_symbol()
+            )
+        }
         Type::Result { ok, .. } => match ok.as_deref() {
             Some(t) => to_python(t, names),
             None => "result = Py_NewRef(Py_None);".into(),
@@ -369,7 +383,7 @@ impl Callee {
 }
 
 pub(super) fn wrapper(names: &Names, f: &Function, path: &str, go: bool, callee: &Callee) -> String {
-    let n = f.params.len();
+    let n = f.params.iter().filter(|p| p.is_python_arg()).count();
     let mut s = trampolines(f, &callee.shown);
     s.push_str(&bare_pools(f, &callee.shown));
     let _ = writeln!(s, "/* {} */", f.python_signature());
@@ -417,10 +431,11 @@ pub(super) fn wrapper(names: &Names, f: &Function, path: &str, go: bool, callee:
             if matches!(p.callback, antweft_core::CallbackStyle::Kept { .. }) {
                 let _ = writeln!(s, "    int committed{i} = 0;");
             }
-        } else {
+        } else if p.shape.is_none() {
             declare_arg(&mut s, &p.ty, i);
         }
     }
+    arrays::declare_sizes(&mut s, f);
     if n == 0 {
         let _ = writeln!(s, "    if (nargs || kwnames) {{");
         let _ = writeln!(
@@ -430,7 +445,12 @@ pub(super) fn wrapper(names: &Names, f: &Function, path: &str, go: bool, callee:
         );
         let _ = writeln!(s, "    }}");
     } else {
-        let list: Vec<String> = f.params.iter().map(|p| c_str(&p.name)).collect();
+        let list: Vec<String> = f
+            .params
+            .iter()
+            .filter(|p| p.is_python_arg())
+            .map(|p| c_str(&p.name))
+            .collect();
         let _ = writeln!(
             s,
             "    static const char *const names[{n}] = {{{}}};",
@@ -453,15 +473,20 @@ pub(super) fn wrapper(names: &Names, f: &Function, path: &str, go: bool, callee:
             c_str(&callee.shown)
         );
     }
-    for i in 0..n {
-        convert_arg(&mut s, f, i, &callee.shown);
+    for (i, p) in f.params.iter().enumerate() {
+        if p.is_python_arg() {
+            convert_arg(&mut s, f, i, &callee.shown);
+        }
     }
+    arrays::check_dims(&mut s, f, &callee.shown);
     same_object_checks(&mut s, f, callee);
 
+    // Sizes taken from arrays aren't passed: the shim reads them from the arrays.
     let mut call_args: Vec<String> = f
         .params
         .iter()
         .enumerate()
+        .filter(|(_, p)| p.shape.is_none())
         .map(|(i, p)| pass_arg(&p.ty, i))
         .collect();
     if callee.receiver.is_some() {
@@ -510,7 +535,7 @@ pub(super) fn wrapper(names: &Names, f: &Function, path: &str, go: bool, callee:
             let _ = writeln!(s, "    result = Py_NewRef(Py_None);");
         }
         Some(t) => {
-            let _ = writeln!(s, "    {}", to_python(t, names));
+            let _ = writeln!(s, "    {}", to_python(t, names).replace("AW_WHERE", &where_));
         }
     }
     let _ = writeln!(s, "done:");
@@ -548,6 +573,17 @@ pub(super) fn c_prototype(f: &Function, native: &str, receiver: bool) -> String 
     }
     for p in &f.params {
         match &p.ty {
+            Type::Array { item, mutable, .. } => {
+                ps.push(format!(
+                    "{}{} *",
+                    if *mutable { "" } else { "const " },
+                    c_type(item)
+                ));
+                continue;
+            }
+            t if p.shape.as_ref().is_some_and(|sh| sh.array == "return") => {
+                ps.push(format!("{} *", c_type(t)))
+            }
             Type::String if p.out => ps.push("char *".to_string()),
             Type::String => ps.push("const char *".to_string()),
             Type::Bytes => ps.push("const void *".to_string()),
@@ -574,7 +610,7 @@ pub(super) fn c_prototype(f: &Function, native: &str, receiver: bool) -> String 
     let ret = match &f.result {
         None => "void".to_string(),
         Some(Type::String) => "char *".to_string(),
-        Some(Type::List { item, .. }) => format!("{} *", c_type(item)),
+        Some(Type::List { item, .. } | Type::Array { item, .. }) => format!("{} *", c_type(item)),
         Some(Type::Option { some }) if matches!(**some, Type::Object { .. }) => "void *".to_string(),
         Some(Type::Option { some }) if **some == Type::Bytes => "uint8_t *".to_string(),
         Some(Type::Option { some }) => format!("{} *", c_type(some)),
@@ -595,8 +631,8 @@ pub(super) fn c_prototype(f: &Function, native: &str, receiver: bool) -> String 
 
 /// A wrapper calling the user's C function directly: there's no shim on the C path.
 pub(super) fn wrapper_c(names: &Names, f: &Function, path: &str, callee: &Callee) -> String {
-    // Out-parameters are last, and aren't Python arguments.
-    let n = f.params.iter().filter(|p| !p.out).count();
+    // Out-parameters and sizes taken from arrays aren't Python arguments.
+    let n = f.params.iter().filter(|p| p.is_python_arg()).count();
     let fname = c_str(&callee.shown);
     // The C function itself: `counter_add` for the method `Counter.add`.
     let native = f.native_name.as_deref().unwrap_or(&f.name);
@@ -607,6 +643,7 @@ pub(super) fn wrapper_c(names: &Names, f: &Function, path: &str, callee: &Callee
     let _ = writeln!(s, "{}", c_prototype(f, native, callee.receiver.is_some()));
     if let Some(d) = &f.free_with {
         let _ = writeln!(s, "extern void {d}(void *);");
+        s.push_str(&arrays::free_with_adapter(f));
     }
     let _ = writeln!(
         s,
@@ -656,10 +693,11 @@ pub(super) fn wrapper_c(names: &Names, f: &Function, path: &str, callee: &Callee
                 "    {} out{i};\n    memset(&out{i}, 0, sizeof out{i});",
                 c_type(&p.ty)
             );
-        } else {
+        } else if p.shape.is_none() {
             declare_arg(&mut s, &p.ty, i);
         }
     }
+    arrays::declare_sizes(&mut s, f);
     if n == 0 {
         let _ = writeln!(s, "    if (nargs || kwnames) {{");
         let _ = writeln!(
@@ -671,7 +709,7 @@ pub(super) fn wrapper_c(names: &Names, f: &Function, path: &str, callee: &Callee
         let list: Vec<String> = f
             .params
             .iter()
-            .filter(|p| !p.out)
+            .filter(|p| p.is_python_arg())
             .map(|p| c_str(&p.name))
             .collect();
         let _ = writeln!(
@@ -696,7 +734,22 @@ pub(super) fn wrapper_c(names: &Names, f: &Function, path: &str, callee: &Callee
         );
         call_args.push("h_self".to_string());
     }
+    // Arrays first, so the sizes taken from them are known before the other arguments use them.
     for (i, p) in f.params.iter().enumerate() {
+        if matches!(p.ty, Type::Array { .. }) {
+            convert_arg(&mut s, f, i, &callee.shown);
+        }
+    }
+    for (i, p) in f.params.iter().enumerate() {
+        if p.shape.is_some() {
+            call_args.push(arrays::size_arg(p, i));
+            continue;
+        }
+        if let Type::Array { item, mutable, .. } = &p.ty {
+            let c = if *mutable { "" } else { "const " };
+            call_args.push(format!("({c}{} *)v{i}.ptr", c_type(item)));
+            continue;
+        }
         if p.out && p.ty == Type::String {
             let cap = p.length.as_ref().map_or("size_t".into(), |l| c_type(&l.ty));
             call_args.push(format!("out{i}"));
@@ -779,6 +832,7 @@ pub(super) fn wrapper_c(names: &Names, f: &Function, path: &str, callee: &Callee
             }
         }
     }
+    arrays::check_dims(&mut s, f, &callee.shown);
     if f.result_len.is_some() {
         call_args.push("&rn".into());
     }
@@ -798,6 +852,7 @@ pub(super) fn wrapper_c(names: &Names, f: &Function, path: &str, callee: &Callee
             )
         }
         Some(Type::Result { err, .. }) => (format!("    {} r;\n", c_type(err)), format!("r = {call}")),
+        Some(Type::Array { item, .. }) => (format!("    {} *r;\n", c_type(item)), format!("r = {call}")),
         Some(Type::Object { .. }) => ("    void *r;\n".to_string(), format!("r = {call}")),
         Some(Type::Option { some }) if matches!(**some, Type::Object { .. }) => {
             ("    void *r;\n".to_string(), format!("r = {call}"))
@@ -897,6 +952,7 @@ pub(super) fn wrapper_c(names: &Names, f: &Function, path: &str, callee: &Callee
                 let _ = writeln!(s, "    free(r); /* antweft: owned */");
             }
         }
+        Some(Type::Array { .. }) => arrays::c_result(&mut s, f, &where_),
         // A new object: the class's free function releases it later.
         Some(Type::Object { name, .. }) => {
             let _ = writeln!(
@@ -1039,6 +1095,7 @@ pub(super) fn extern_params(f: &Function) -> String {
     let mut ps: Vec<String> = f
         .params
         .iter()
+        .filter(|p| p.shape.is_none())
         .map(|p| match p.ty {
             Type::String | Type::Bytes => "const uint8_t *, size_t".into(),
             // A plain function pointer: the shim casts it to the user's type.
@@ -1064,7 +1121,7 @@ pub(super) fn closing_wrapper(f: &Function, class: &str) -> String {
          if (kwnames || nargs != 1) {{\n        if (aw_parse({fname}, args, nargs, kwnames, names, 1, argv) < 0) return NULL;\n        args = argv;\n    }}\n    \
          if (args[0] == Py_None) Py_RETURN_NONE;\n    \
          if (!PyObject_TypeCheck(args[0], (PyTypeObject *)aw_cls_{class})) {{\n        \
-         PyErr_Format(PyExc_TypeError, \"%s() argument '%s' must be {class} or None, not %.100s\", {fname}, {pname}, Py_TYPE(args[0])->tp_name);\n        return NULL;\n    }}\n    \
+         PyErr_Format(PyExc_TypeError, \"%s() argument '%s' must be {class} or None, not %.100s\", {fname}, {pname}, AW_TNAME(Py_TYPE(args[0])));\n        return NULL;\n    }}\n    \
          return aw_obj_close(args[0], NULL);\n}}\n",
         sig = f.python_signature(),
         n = f.name

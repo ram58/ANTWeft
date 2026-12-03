@@ -1,0 +1,6 @@
+preprocess: (3, 224, 224) float32 matches NumPy: True
+nms: kept 45 of 50 matches NumPy: True
+tokens: int64 (3, 8)
+[[    1  1999   634 21955  1999  1696     2     0]
+ [    1 22508 19489     2     0     0     0     0]
+ [    1     2     0     0     0     0     0     0]]

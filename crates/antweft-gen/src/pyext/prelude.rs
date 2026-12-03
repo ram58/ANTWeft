@@ -8,8 +8,66 @@ pub(super) const PRELUDE: &str = r#"#define PY_SSIZE_T_CLEAN
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <stddef.h>
+/* The stable ABI (`antweft package --abi3`): one module for every CPython from 3.11. The fast
+   macros become the functions they stand for, and type names come through PyType_GetName. */
+#ifdef Py_LIMITED_API
+#undef PyTuple_GET_SIZE
+#undef PyTuple_GET_ITEM
+#undef PyTuple_SET_ITEM
+#undef PyList_GET_SIZE
+#undef PyList_GET_ITEM
+#undef PyList_SET_ITEM
+#define PyTuple_GET_SIZE(o) PyTuple_Size(o)
+#define PyTuple_GET_ITEM(o, i) PyTuple_GetItem(o, i)
+#define PyTuple_SET_ITEM(o, i, v) ((void)PyTuple_SetItem(o, i, v))
+#define PyList_GET_SIZE(o) PyList_Size(o)
+#define PyList_GET_ITEM(o, i) PyList_GetItem(o, i)
+#define PyList_SET_ITEM(o, i, v) ((void)PyList_SetItem(o, i, v))
+#define PyFloat_AS_DOUBLE(o) PyFloat_AsDouble(o)
+#define PyDict_GET_SIZE(o) PyDict_Size(o)
+#define PyUnicode_AsUTF8(o) PyUnicode_AsUTF8AndSize(o, NULL)
+#define PyObject_CallOneArg(f, a) PyObject_CallFunctionObjArgs(f, a, NULL)
+#if Py_LIMITED_API < 0x030D0000
+#define PyMem_RawMalloc malloc
+#define PyMem_RawCalloc calloc
+#define PyMem_RawFree free
+#endif
+#ifndef Py_XSETREF
+#define Py_XSETREF(dst, src) do { PyObject *aw_old_ = (PyObject *)(dst); (dst) = (src); Py_XDECREF(aw_old_); } while (0)
+#endif
+/* A type's name for messages: copied, as PyType_GetName may make a new string. Four rotate, so
+   one message can name two types. */
+static const char *aw_tname(PyTypeObject *t) {
+    static char names[4][128];
+    static int next;
+    char *buf = names[next++ & 3];
+    PyObject *n = PyType_GetName(t);
+    const char *s = n ? PyUnicode_AsUTF8AndSize(n, NULL) : NULL;
+    snprintf(buf, sizeof names[0], "%s", s ? s : "?");
+    Py_XDECREF(n);
+    if (!s) PyErr_Clear();
+    return buf;
+}
+#define AW_TNAME(t) aw_tname((PyTypeObject *)(t))
+#else
+#define AW_TNAME(t) (((PyTypeObject *)(t))->tp_name)
+#endif
+/* `PyObject_Vectorcall` with positional arguments only (in the stable ABI from 3.12). */
+#if !defined(Py_LIMITED_API) || Py_LIMITED_API >= 0x030C0000
+#define aw_vectorcall(f, args, n) PyObject_Vectorcall(f, args, n, NULL)
+#else
+static PyObject *aw_vectorcall(PyObject *f, PyObject *const *args, size_t n) {
+    PyObject *t = PyTuple_New((Py_ssize_t)n);
+    if (!t) return NULL;
+    for (size_t i = 0; i < n; i++) PyTuple_SET_ITEM(t, (Py_ssize_t)i, Py_NewRef(args[i]));
+    PyObject *r = PyObject_Call(f, t, NULL);
+    Py_DECREF(t);
+    return r;
+}
+#endif
 #ifndef Py_T_PYSSIZET /* before Python 3.12 */
 #include <structmember.h>
 #define Py_T_PYSSIZET T_PYSSIZET
@@ -68,7 +126,7 @@ static int aw_signed(PyObject *o, const char *fn, const char *arg, const char *t
                      long long hi, long long *out) {
     if (!PyLong_Check(o) && !PyIndex_Check(o)) {
         PyErr_Format(PyExc_TypeError, "%s() argument '%s' must be int, not %.100s", fn, arg,
-                     Py_TYPE(o)->tp_name);
+                     AW_TNAME(Py_TYPE(o)));
         return -1;
     }
     int overflow = 0;
@@ -87,7 +145,7 @@ static int aw_unsigned(PyObject *o, const char *fn, const char *arg, const char 
                        unsigned long long hi, unsigned long long *out) {
     if (!PyLong_Check(o) && !PyIndex_Check(o)) {
         PyErr_Format(PyExc_TypeError, "%s() argument '%s' must be int, not %.100s", fn, arg,
-                     Py_TYPE(o)->tp_name);
+                     AW_TNAME(Py_TYPE(o)));
         return -1;
     }
     PyObject *i = PyNumber_Index(o);
@@ -119,7 +177,7 @@ static int aw_float(PyObject *o, const char *fn, const char *arg, double *out) {
         if (!PyErr_ExceptionMatches(PyExc_TypeError)) return -1;
         PyErr_Clear();
         PyErr_Format(PyExc_TypeError, "%s() argument '%s' must be float, not %.100s", fn, arg,
-                     Py_TYPE(o)->tp_name);
+                     AW_TNAME(Py_TYPE(o)));
         return -1;
     }
     *out = v;
@@ -129,7 +187,7 @@ static int aw_float(PyObject *o, const char *fn, const char *arg, double *out) {
 static int aw_bool(PyObject *o, const char *fn, const char *arg, bool *out) {
     if (!PyBool_Check(o)) {
         PyErr_Format(PyExc_TypeError, "%s() argument '%s' must be bool, not %.100s", fn, arg,
-                     Py_TYPE(o)->tp_name);
+                     AW_TNAME(Py_TYPE(o)));
         return -1;
     }
     *out = o == Py_True;
@@ -139,7 +197,7 @@ static int aw_bool(PyObject *o, const char *fn, const char *arg, bool *out) {
 static int aw_str(PyObject *o, const char *fn, const char *arg, const char **p, Py_ssize_t *n) {
     if (!PyUnicode_Check(o)) {
         PyErr_Format(PyExc_TypeError, "%s() argument '%s' must be str, not %.100s", fn, arg,
-                     Py_TYPE(o)->tp_name);
+                     AW_TNAME(Py_TYPE(o)));
         return -1;
     }
     /* Cached on the str object and always valid UTF-8; raises on lone surrogates. The caller's
@@ -152,7 +210,7 @@ static int aw_bytes(PyObject *o, const char *fn, const char *arg, Py_buffer *vie
     if (PyUnicode_Check(o) || !PyObject_CheckBuffer(o)) {
         PyErr_Format(PyExc_TypeError,
                      "%s() argument '%s' must be bytes-like (bytes, bytearray, memoryview), not %.100s",
-                     fn, arg, Py_TYPE(o)->tp_name);
+                     fn, arg, AW_TNAME(Py_TYPE(o)));
         return -1;
     }
     return PyObject_GetBuffer(o, view, PyBUF_SIMPLE);
@@ -392,12 +450,12 @@ static Py_buffer *aw_pin(aw_arena *a, PyObject *o, int flags) {
 /* An object argument (or a method's `self`): an instance of `cls` that isn't closed. It's counted
    as busy for the call, so a close() from another thread waits for the call to finish. */
 static int aw_obj_in(PyObject *o, PyObject *cls, const char *fn, const char *path, aw_arena *a, void **out) {
-    const char *cname = ((PyTypeObject *)cls)->tp_name;
+    const char *cname = AW_TNAME(cls);
     const char *dot = strrchr(cname, '.');
     cname = dot ? dot + 1 : cname;
     if (!PyObject_TypeCheck(o, (PyTypeObject *)cls)) {
         PyErr_Format(PyExc_TypeError, "%s() argument '%s' must be %s, not %.100s", fn, path, cname,
-                     Py_TYPE(o)->tp_name);
+                     AW_TNAME(Py_TYPE(o)));
         return -1;
     }
     aw_object *ob = (aw_object *)o;
@@ -426,7 +484,7 @@ static int aw_obj_in(PyObject *o, PyObject *cls, const char *fn, const char *pat
 /* A returned object: a new Python object owning the handle. */
 static PyObject *aw_obj_out(void *h, PyObject *cls, void (*drop)(void *)) {
     PyTypeObject *t = (PyTypeObject *)cls;
-    aw_object *o = (aw_object *)t->tp_alloc(t, 0);
+    aw_object *o = (aw_object *)((allocfunc)PyType_GetSlot(t, Py_tp_alloc))(t, 0);
     if (!o) {
         drop(h);
         return NULL;
@@ -442,7 +500,7 @@ static void aw_obj_dealloc(PyObject *self) {
     if (o->weak) PyObject_ClearWeakRefs(self);
     if (o->h) o->drop(o->h);
     if (o->pending) o->drop(o->pending); /* can't happen: calls hold a reference */
-    tp->tp_free(self);
+    ((freefunc)PyType_GetSlot(tp, Py_tp_free))(self);
     Py_DECREF(tp);
 }
 
@@ -468,7 +526,7 @@ static PyObject *aw_obj_close(PyObject *self, PyObject *unused) {
 static PyObject *aw_obj_enter(PyObject *self, PyObject *unused) {
     (void)unused;
     if (!((aw_object *)self)->h) {
-        PyErr_Format(PyExc_ValueError, "this %s is closed", Py_TYPE(self)->tp_name);
+        PyErr_Format(PyExc_ValueError, "this %s is closed", AW_TNAME(Py_TYPE(self)));
         return NULL;
     }
     return Py_NewRef(self);
@@ -616,17 +674,34 @@ typedef PyObject *(*aw_fastcall)(PyObject *, PyObject *const *, Py_ssize_t, PyOb
 /* A class's constructor from tp_new's tuple and dict, through its fast-call wrapper. */
 static PyObject *aw_call_kw(aw_fastcall w, PyObject *args, PyObject *kw) {
     Py_ssize_t n = PyTuple_GET_SIZE(args);
+#ifdef Py_LIMITED_API
+    /* No direct access to a tuple's items: borrowed references, copied out. */
+    PyObject *pos_[16];
+    PyObject **pos = n <= 16 ? pos_ : PyMem_Malloc((size_t)n * sizeof *pos);
+    if (!pos) return PyErr_NoMemory();
+    for (Py_ssize_t q = 0; q < n; q++) pos[q] = PyTuple_GetItem(args, q);
+#define AW_POS_FREE() do { if (pos != pos_) PyMem_Free(pos); } while (0)
+#else
     PyObject **pos = ((PyTupleObject *)args)->ob_item;
-    if (!kw || PyDict_GET_SIZE(kw) == 0) return w(NULL, pos, n, NULL);
+#define AW_POS_FREE() ((void)0)
+#endif
+    if (!kw || PyDict_GET_SIZE(kw) == 0) {
+        PyObject *r0 = w(NULL, pos, n, NULL);
+        AW_POS_FREE();
+        return r0;
+    }
     Py_ssize_t k = PyDict_GET_SIZE(kw), i = 0, j = 0;
     PyObject **argv = PyMem_Malloc((size_t)(n + k) * sizeof *argv);
     PyObject *names = PyTuple_New(k);
     if (!argv || !names) {
         PyMem_Free(argv);
         Py_XDECREF(names);
+        AW_POS_FREE();
         return PyErr_NoMemory();
     }
     for (; i < n; i++) argv[i] = pos[i];
+    AW_POS_FREE();
+#undef AW_POS_FREE
     PyObject *key, *value;
     Py_ssize_t at = 0;
     while (PyDict_Next(kw, &at, &key, &value)) {
@@ -640,15 +715,33 @@ static PyObject *aw_call_kw(aw_fastcall w, PyObject *args, PyObject *kw) {
     return r;
 }
 
+/* A sequence's items from aw_seq, borrowed while it's held. */
+#ifdef Py_LIMITED_API
+#define AW_SEQ_SIZE(s) PyTuple_Size(s)
+static PyObject **aw_seq_items(PyObject *s, aw_arena *a) {
+    Py_ssize_t n = PyTuple_Size(s);
+    PyObject **v = aw_alloc(a, (size_t)(n > 0 ? n : 1) * sizeof *v);
+    if (!v) return NULL;
+    for (Py_ssize_t i = 0; i < n; i++) v[i] = PyTuple_GetItem(s, i);
+    return v;
+}
+#else
+#define AW_SEQ_SIZE(s) PySequence_Fast_GET_SIZE(s)
+#define aw_seq_items(s, a) PySequence_Fast_ITEMS(s)
+#endif
+
 /* A list argument as a sequence whose items stay alive for the call. A str or bytes is refused:
    it is a sequence, but never what a list parameter means. */
 static PyObject *aw_seq(PyObject *o, const char *fn, const char *path, const char *what, aw_arena *a) {
     if (PyUnicode_Check(o) || PyBytes_Check(o) || PyByteArray_Check(o) || !PySequence_Check(o)) {
         PyErr_Format(PyExc_TypeError, "%s() argument '%s' must be %s, not %.100s", fn, path, what,
-                     Py_TYPE(o)->tp_name);
+                     AW_TNAME(Py_TYPE(o)));
         return NULL;
     }
-#ifdef Py_GIL_DISABLED
+#if defined(Py_LIMITED_API)
+    /* The stable ABI has no direct access to a list's items: a tuple, read through aw_seq_items. */
+    PyObject *s = PySequence_Tuple(o);
+#elif defined(Py_GIL_DISABLED)
     /* No GIL: another thread may change a list while it's read, so read a snapshot of it. */
     PyObject *s = PyList_Check(o) ? PySequence_Tuple(o) : PySequence_Fast(o, "");
 #else
@@ -865,7 +958,7 @@ static int aw_buf_in(PyObject *o, const char *fn, const char *path, aw_arena *a,
     if (PyUnicode_Check(o) || !PyObject_CheckBuffer(o)) {
         PyErr_Format(PyExc_TypeError,
                      "%s() argument '%s' must be bytes-like (bytes, bytearray, memoryview), not %.100s", fn, path,
-                     Py_TYPE(o)->tp_name);
+                     AW_TNAME(Py_TYPE(o)));
         return -1;
     }
     Py_buffer *v = aw_pin(a, o, PyBUF_SIMPLE);
@@ -973,7 +1066,7 @@ static int aw_enum_in(PyObject *o, aw_enum *e, const char *fn, const char *path,
     }
     if (!PyLong_CheckExact(o)) {
         PyErr_Format(PyExc_TypeError, "%s() argument '%s' must be %s, not %.100s", fn, path, e->name,
-                     Py_TYPE(o)->tp_name);
+                     AW_TNAME(Py_TYPE(o)));
         return -1;
     }
     int overflow = 0, err;
@@ -1018,7 +1111,14 @@ static int aw_make_record(PyObject *mod, const char *modname, PyType_Spec *spec,
     if (PyDict_SetItemString(d, "__name__", n) < 0 || PyDict_SetItemString(d, "_base", b) < 0 ||
         PyDict_SetItemString(d, "__builtins__", PyEval_GetBuiltins()) < 0)
         goto out;
-    if (!(r = PyRun_String(src, Py_file_input, d, d))) goto out;
+    /* Compile, then run: PyRun_String isn't in the stable ABI. */
+    {
+        PyObject *code = Py_CompileString(src, modname, Py_file_input);
+        if (!code) goto out;
+        r = PyEval_EvalCode(code, d, d);
+        Py_DECREF(code);
+        if (!r) goto out;
+    }
     if (!(c = PyDict_GetItemString(d, name))) {
         PyErr_Format(PyExc_SystemError, "record %s wasn't defined", name);
         goto out;
@@ -1059,6 +1159,312 @@ typedef struct {
 typedef void (*aw_free_fn)(aw_buf);
 
 static PyObject *aw_RustPanic, *aw_GoPanic, *aw_NativeError;
+
+/* ---- Arrays (NumPy) ------------------------------------------------------------------------
+   An N-dimensional C-contiguous array of numbers. A parameter points at the caller's memory
+   (no copy); a result's memory is handed to the NumPy array, and freed with it through `free`
+   (`bytes` and `align` are what a Rust shim needs to free what it allocated). */
+#define AW_MAX_DIMS 8
+typedef struct {
+    void *ptr;
+    size_t ndim;
+    size_t shape[AW_MAX_DIMS];
+    size_t bytes;
+    size_t align;
+} aw_array;
+typedef void (*aw_array_free_fn)(void *ptr, size_t bytes, size_t align);
+
+static void aw_array_free_c(void *p, size_t bytes, size_t align) {
+    (void)bytes;
+    (void)align;
+    free(p);
+}
+static void aw_array_free_pymem(void *p, size_t bytes, size_t align) {
+    (void)bytes;
+    (void)align;
+    PyMem_Free(p);
+}
+
+/* The numpy module, imported once; NULL (no exception) if it isn't installed. */
+static PyObject *aw_numpy_mod;
+static int aw_numpy_tried;
+static PyObject *aw_numpy(void) {
+    if (!aw_numpy_tried) {
+        aw_numpy_tried = 1;
+        aw_numpy_mod = PyImport_ImportModule("numpy");
+        if (!aw_numpy_mod) PyErr_Clear();
+    }
+    return aw_numpy_mod;
+}
+
+/* The struct-module letter for a number: 'f', 'd', 'b', 'H', '?', ... */
+static char aw_array_letter(char kind, size_t size) {
+    return kind == 'b' ? '?' : aw_num_letter(kind, size);
+}
+
+/* What an array argument needs, for messages: "float32" and its letter. */
+static const char *aw_array_need(char kind, size_t size) {
+    return kind == 'b' ? "bool" : aw_num_name(kind, size);
+}
+
+/* An array argument: `kind` 'i', 'u', 'f' or 'b' (bool), `size` bytes per item, `ndim` dimensions
+   (-1 for any), `writable` for an array the function writes into. Takes a NumPy array or any
+   buffer of exactly that item type, an object with `__dlpack__` (a PyTorch tensor on the CPU),
+   or, for a read-only array when NumPy is installed, a nested list. Read-only arrays that aren't
+   contiguous or aligned are copied for the call; a writable one must be both. -1 with an
+   exception on failure. */
+static int aw_array_in(PyObject *o, const char *fn, const char *path, char kind, size_t size, int ndim,
+                       int writable, aw_arena *a, aw_array *out) {
+    const char *need = aw_array_need(kind, size);
+    char letter = aw_array_letter(kind, size);
+    if (PyUnicode_Check(o) || PyBytes_Check(o)) {
+        PyErr_Format(PyExc_TypeError, "%s() argument '%s' must be an array of %s, not %.100s", fn, path, need,
+                     AW_TNAME(Py_TYPE(o)));
+        return -1;
+    }
+    if (!PyObject_CheckBuffer(o)) {
+        PyObject *np = aw_numpy();
+        PyObject *conv = NULL;
+        int dl = PyObject_HasAttrString(o, "__dlpack__");
+        if (np && dl) {
+            conv = PyObject_CallMethod(np, "from_dlpack", "O", o);
+        } else if (np && !writable && PySequence_Check(o)) {
+            conv = PyObject_CallMethod(np, "ascontiguousarray", "Os", o, need);
+        } else {
+            PyErr_Format(PyExc_TypeError,
+                         "%s() argument '%s' must be an array of %s (a NumPy array or another buffer%s), not %.100s",
+                         fn, path, need, np ? "" : "; install numpy to pass lists or tensors", AW_TNAME(Py_TYPE(o)));
+            return -1;
+        }
+        if (!conv) {
+            /* Say which argument it was, keeping NumPy's reason. */
+#if PY_VERSION_HEX >= 0x030C0000 && (!defined(Py_LIMITED_API) || Py_LIMITED_API >= 0x030C0000)
+            PyObject *v = PyErr_GetRaisedException();
+#else
+            PyObject *t, *v, *tb;
+            PyErr_Fetch(&t, &v, &tb);
+            Py_XDECREF(t);
+            Py_XDECREF(tb);
+#endif
+            PyObject *why = v ? PyObject_Str(v) : NULL;
+            PyErr_Format(PyExc_TypeError, "%s() argument '%s' can't be read as an array of %s: %S", fn, path, need,
+                         why ? why : Py_None);
+            Py_XDECREF(why);
+            Py_XDECREF(v);
+            return -1;
+        }
+        if (aw_hold(a, 1, conv) < 0) {
+            Py_DECREF(conv);
+            return -1;
+        }
+        o = conv;
+    }
+    Py_buffer *v = aw_pin(a, o, writable ? PyBUF_RECORDS : PyBUF_RECORDS_RO);
+    if (!v) {
+        if (writable && (PyErr_ExceptionMatches(PyExc_BufferError) || PyErr_ExceptionMatches(PyExc_ValueError))) {
+            PyErr_Clear();
+            PyErr_Format(PyExc_TypeError,
+                         "%s() argument '%s' must be a writable array of %s: the function writes into it", fn,
+                         path, need);
+        }
+        return -1;
+    }
+    const char *fmt = v->format ? v->format : "B";
+    int native = 1;
+    char got;
+    if (kind == 'b') {
+        const char *f = fmt;
+        if (*f == '@' || *f == '=' || *f == '<' || *f == '>' || *f == '!') f++;
+        got = (f[0] == '?' && !f[1]) ? 'b' : 0;
+    } else {
+        got = aw_format_kind(v->format, &native);
+    }
+    if (got != kind || (size_t)v->itemsize != size) {
+        if (got && got != 'b')
+            PyErr_Format(PyExc_TypeError, "%s() argument '%s' is an array of %s ('%s'); it needs %s ('%c')", fn,
+                         path, aw_num_name(got, (size_t)v->itemsize), fmt, need, letter);
+        else
+            PyErr_Format(PyExc_TypeError, "%s() argument '%s' is an array of format '%.50s'; it needs %s ('%c')",
+                         fn, path, fmt, need, letter);
+        return -1;
+    }
+    if (!native) {
+        PyErr_Format(PyExc_TypeError,
+                     "%s() argument '%s' is an array of %s in the other byte order ('%s'); it needs the machine's",
+                     fn, path, need, fmt);
+        return -1;
+    }
+    if ((ndim >= 0 && v->ndim != ndim) || v->ndim > AW_MAX_DIMS) {
+        if (ndim >= 0)
+            PyErr_Format(PyExc_TypeError, "%s() argument '%s' has %d dimension%s; it needs %d", fn, path, v->ndim,
+                         v->ndim == 1 ? "" : "s", ndim);
+        else
+            PyErr_Format(PyExc_TypeError, "%s() argument '%s' has %d dimensions; at most %d can cross", fn, path,
+                         v->ndim, AW_MAX_DIMS);
+        return -1;
+    }
+    out->ndim = (size_t)v->ndim;
+    for (int k = 0; k < v->ndim; k++) out->shape[k] = (size_t)v->shape[k];
+    if (v->ndim == 0) out->ndim = 0;
+    out->bytes = (size_t)v->len;
+    out->align = size;
+    a->bytes += (size_t)v->len;
+    int contiguous = PyBuffer_IsContiguous(v, 'C');
+    if (contiguous && (uintptr_t)v->buf % size == 0) {
+        out->ptr = v->buf;
+        return 0;
+    }
+    if (writable) {
+        PyErr_Format(PyExc_TypeError,
+                     "%s() argument '%s' isn't one contiguous, aligned block, so the function can't write into "
+                     "it; pass numpy.ascontiguousarray(...) and use that",
+                     fn, path);
+        return -1;
+    }
+    /* A slice, a transposed view or a misaligned buffer: a contiguous copy for the call. */
+    void *p = aw_alloc(a, (size_t)v->len);
+    if (!p) return -1;
+    if (PyBuffer_ToContiguous(p, v, v->len, 'C') < 0) return -1;
+    out->ptr = p;
+    return 0;
+}
+
+/* A dimension's size, checked against what the function names it: a fixed size, or a parameter
+   another array (or the caller) already set. */
+static int aw_dim_fixed(const aw_array *x, size_t axis, size_t want, const char *fn, const char *path) {
+    if (x->shape[axis] == want) return 0;
+    PyErr_Format(PyExc_ValueError, "%s() argument '%s' has %zu along axis %zu; it needs %zu", fn, path,
+                 x->shape[axis], axis, want);
+    return -1;
+}
+static int aw_dim_param(const aw_array *x, size_t axis, unsigned long long *slot, int *set, unsigned long long max,
+                        const char *fn, const char *path, const char *dim, const char *from) {
+    unsigned long long n = (unsigned long long)x->shape[axis];
+    if (!*set) {
+        if (n > max) {
+            PyErr_Format(PyExc_OverflowError, "%s() argument '%s' has %llu along axis %zu, too many for `%s`", fn,
+                         path, n, axis, dim);
+            return -1;
+        }
+        *slot = n;
+        *set = 1;
+        return 0;
+    }
+    if (*slot == n) return 0;
+    PyErr_Format(PyExc_ValueError, "%s() argument '%s' has %llu along axis %zu, but `%s` is %llu (from %s)", fn,
+                 path, n, axis, dim, *slot, from);
+    return -1;
+}
+
+/* A result's memory, owned until the NumPy array (or memoryview) made from it is gone. */
+typedef struct {
+    PyObject_HEAD
+    void *ptr;
+    int ndim;
+    Py_ssize_t shape[AW_MAX_DIMS];
+    Py_ssize_t strides[AW_MAX_DIMS];
+    Py_ssize_t itemsize, len;
+    char format[2];
+    size_t bytes, align;
+    aw_array_free_fn free;
+} aw_ndowner;
+
+static char aw_nd_empty[16];
+
+static int aw_nd_getbuffer(PyObject *self, Py_buffer *view, int flags) {
+    aw_ndowner *o = (aw_ndowner *)self;
+    view->buf = o->ptr ? o->ptr : (void *)aw_nd_empty;
+    view->obj = Py_NewRef(self);
+    view->len = o->len;
+    view->readonly = 0;
+    view->itemsize = o->itemsize;
+    view->format = (flags & PyBUF_FORMAT) ? o->format : NULL;
+    view->ndim = o->ndim;
+    view->shape = (flags & PyBUF_ND) == PyBUF_ND ? o->shape : NULL;
+    view->strides = (flags & PyBUF_STRIDES) == PyBUF_STRIDES ? o->strides : NULL;
+    view->suboffsets = NULL;
+    view->internal = NULL;
+    if (!view->shape) view->ndim = 1;
+    return 0;
+}
+
+static void aw_nd_dealloc(PyObject *self) {
+    aw_ndowner *o = (aw_ndowner *)self;
+    PyTypeObject *tp = Py_TYPE(self);
+    if (o->ptr && o->free) o->free(o->ptr, o->bytes, o->align);
+    freefunc tp_free = (freefunc)PyType_GetSlot(tp, Py_tp_free);
+    tp_free(self);
+    Py_DECREF(tp);
+}
+
+static PyType_Slot aw_nd_slots[] = {
+    {Py_bf_getbuffer, (void *)aw_nd_getbuffer},
+    {Py_tp_dealloc, (void *)aw_nd_dealloc},
+    {0, NULL},
+};
+static PyType_Spec aw_nd_spec = {"antweft.NativeArray", sizeof(aw_ndowner), 0, Py_TPFLAGS_DEFAULT, aw_nd_slots};
+static PyObject *aw_nd_type;
+
+/* A result array: a NumPy array over the native memory when NumPy is installed, otherwise a
+   memoryview. `free` frees `r->ptr` when it's no longer used (NULL: the memory isn't ours, so
+   it is copied first). The memory is freed here on failure. */
+static PyObject *aw_array_out(const aw_array *r, char kind, size_t size, aw_array_free_fn free_, const char *where) {
+    size_t total = 1;
+    int overflow = 0;
+    for (size_t k = 0; k < r->ndim; k++) {
+        if (r->shape[k] && total > (size_t)PY_SSIZE_T_MAX / r->shape[k]) overflow = 1;
+        total *= r->shape[k];
+    }
+    if (overflow || (size && total > (size_t)PY_SSIZE_T_MAX / size) || r->ndim > AW_MAX_DIMS) {
+        if (r->ptr && free_) free_(r->ptr, r->bytes, r->align);
+        PyErr_Format(aw_NativeError, "%s returned an array too big to describe", where);
+        return NULL;
+    }
+    size_t len = total * size;
+    if (!r->ptr && len) {
+        PyErr_Format(aw_NativeError, "%s returned NULL for an array of %zu items", where, total);
+        return NULL;
+    }
+    void *ptr = r->ptr;
+    if (ptr && !free_) {
+        /* Not ours to keep: a copy the array owns. */
+        void *c = PyMem_Malloc(len ? len : 1);
+        if (!c) return PyErr_NoMemory();
+        memcpy(c, ptr, len);
+        ptr = c;
+        free_ = aw_array_free_pymem;
+    }
+    if (!aw_nd_type && !(aw_nd_type = PyType_FromSpec(&aw_nd_spec))) {
+        if (ptr && free_) free_(ptr, r->bytes, r->align);
+        return NULL;
+    }
+    aw_ndowner *o = PyObject_New(aw_ndowner, (PyTypeObject *)aw_nd_type);
+    if (!o) {
+        if (ptr && free_) free_(ptr, r->bytes, r->align);
+        return NULL;
+    }
+    o->ptr = ptr;
+    o->free = free_;
+    o->bytes = r->bytes;
+    o->align = r->align;
+    o->ndim = (int)r->ndim;
+    o->itemsize = (Py_ssize_t)size;
+    o->len = (Py_ssize_t)len;
+    o->format[0] = aw_array_letter(kind, size);
+    o->format[1] = 0;
+    Py_ssize_t stride = (Py_ssize_t)size;
+    for (int k = o->ndim; k-- > 0;) {
+        o->shape[k] = (Py_ssize_t)r->shape[k];
+        o->strides[k] = stride;
+        stride *= (Py_ssize_t)r->shape[k];
+    }
+    PyObject *np = aw_numpy();
+    PyObject *res = np ? PyObject_CallMethod(np, "asarray", "O", (PyObject *)o)
+                       : PyMemoryView_FromObject((PyObject *)o);
+    Py_DECREF(o);
+    return res;
+}
+
 static PyObject *aw_Panic; /* RustPanic or GoPanic: this module's language */
 
 /* A crash in native code can't be caught, but it can be named. Each call records the native function it enters; if the process then crashes,
