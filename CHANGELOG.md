@@ -1,5 +1,25 @@
 # Changelog
 
+## Unreleased
+
+### C++ and Rust, deeper
+- **C++ classes** take and return `std::string`, `std::string_view` and `std::vector` of numbers, `const T&` of
+  numbers, have static member functions, and map `==`, `!=`, `<`, `<=`, `>`, `>=`, `+`, `-`, `*`, `/` to Python's
+  operators.
+- **Rust**: generic functions cross with `// antweft: instantiate <i64>, <f64>`; `impl Iterator` results come back
+  as lists; a `pub trait`'s methods join the class that implements it.
+- **C calls Rust**: a C file can call a Rust file's `extern "C"` functions (built after Rust; cycles are refused).
+
+### Python called from native code
+- `@antweft.export` takes and returns `bytes`, `list[int]` and `list[float]`, and an `async def` runs to completion.
+
+### Wasm
+- Rust classes (as component resources), callbacks, and C++ files' `extern "C"` functions run in `--wasm` builds.
+
+### Ecosystem
+- `examples/`: seven runnable projects, checked in CI. A guide site (MkDocs) and published benchmarks.
+- `eject --bazel` output is built with Bazel in CI. Release wheels for musllinux and Windows arm64.
+
 ## 0.1.0
 
 The first release, on PyPI as `antweft`: wheels for Linux (manylinux, x86_64 and aarch64), macOS (arm64 and
