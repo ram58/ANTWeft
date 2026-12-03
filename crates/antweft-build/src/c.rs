@@ -315,6 +315,10 @@ pub(crate) fn build_c(
                 if let Some((_, used)) = n.c_uses.iter().find(|(mm, _)| *mm == m.name) {
                     lib_extra.extend(n.link_flags(used.iter().map(String::as_str)));
                 }
+                // The Rust files' C-ABI libraries it calls (built before it).
+                if let Some((_, used)) = n.c_rust_uses.iter().find(|(mm, _)| *mm == m.name) {
+                    lib_extra.extend(n.link_flags(used.iter().map(String::as_str)));
+                }
                 // The `@antweft.export` Python functions it may call.
                 if n.c_names().any(|l| l == crate::core::EXPORTS_LIB) {
                     lib_extra.extend(n.link_flags([crate::core::EXPORTS_LIB]));

@@ -352,8 +352,9 @@ In C, declare `double scale(double x, const char *label);`, and in Go put that p
 
 ### Code that calls across languages: the shared native core
 
-Rust, Go and C files can call the project's C and C++ files, Go can call Rust, and C files can call each other, all
-through the C ABI. Antweft sees this and links everything to **one copy** of each library, with no build files or
+Rust, Go and C files can call the project's C and C++ files, Go and C can call Rust, and C files can call each other,
+all through the C ABI. A C file calling Rust is built after it; Rust calling back into such a file is a cycle, which
+Antweft refuses with what to do. Antweft sees this and links everything to **one copy** of each library, with no build files or
 environment variables:
 
 - **Rust** declares C functions in an `extern "C"` block. **Go** includes the C file's header and calls `C.name(...)`.

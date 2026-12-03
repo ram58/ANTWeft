@@ -26,6 +26,11 @@ pub struct NativeCore {
     /// C modules calling other C modules' functions: (module, the libraries it
     /// uses). `c_libs` is in dependency order: a library comes after those it uses.
     pub c_uses: Vec<(String, Vec<String>)>,
+    /// C modules calling Rust files' C-ABI functions: (module, the Rust libraries it uses).
+    pub c_rust_uses: Vec<(String, Vec<String>)>,
+    /// C libraries built after Rust: they call Rust, directly or through another C library.
+    /// Rust doesn't link them.
+    pub after_rust: Vec<String>,
 }
 
 /// `core_ring` for `core_ring.c` and for `libcore_ring.c`.
@@ -120,6 +125,56 @@ impl NativeCore {
         for m in exporters {
             core.rust_libs.push((m.clone(), lib_name(m)));
         }
+        // C files calling Rust's C-ABI functions: built after Rust, as is any C library calling
+        // them. Rust calling one of those would be a cycle.
+        for m in modules.iter().filter(|m| m.lang == Lang::C) {
+            let src = std::fs::read_to_string(root.join(&m.path)).unwrap_or_default();
+            let calls = antweft_scan_c::called_functions(&src);
+            let used: Vec<String> = rust_abi
+                .iter()
+                .filter(|(_, abi)| abi.exports.iter().any(|e| calls.contains(e)))
+                .map(|(rm, _)| lib_name(rm))
+                .collect();
+            if !used.is_empty() {
+                core.c_rust_uses.push((m.name.clone(), used));
+            }
+        }
+        let mut late: Vec<String> = core.c_rust_uses.iter().map(|(m, _)| lib_name(m)).collect();
+        loop {
+            let more: Vec<String> = core
+                .c_uses
+                .iter()
+                .filter(|(m, used)| !late.contains(&lib_name(m)) && used.iter().any(|u| late.contains(u)))
+                .map(|(m, _)| lib_name(m))
+                .collect();
+            if more.is_empty() {
+                break;
+            }
+            late.extend(more);
+        }
+        for (rm, abi) in rust_abi {
+            let late_defines: Vec<(&Module, String)> = modules
+                .iter()
+                .filter(|m| m.lang == Lang::C && late.contains(&lib_name(&m.name)))
+                .flat_map(|m| c_defines(m).into_iter().map(move |d| (m, d)))
+                .collect();
+            if let Some((m, f)) = late_defines.iter().find(|(_, d)| abi.imports.contains(d)) {
+                let rust_path = modules
+                    .iter()
+                    .find(|x| &x.name == rm)
+                    .map(|x| antweft_core::project::display(&x.path))
+                    .unwrap_or_else(|| rm.clone());
+                return Err(BuildError::new(
+                    format!(
+                        "`{rust_path}` calls `{f}` in `{}`, which calls back into Rust: a cycle the libraries can't be linked in",
+                        antweft_core::project::display(&m.path)
+                    ),
+                    rust_path,
+                    "move the functions one side needs into a third file both can call",
+                ));
+            }
+        }
+        core.after_rust = late;
         // Two files may not make the same library (`libfoo.c` and `foo.rs`).
         let mut seen: Vec<(&str, &str)> = Vec::new();
         for (module, lib) in core.c_libs.iter().chain(&core.rust_libs) {
@@ -202,6 +257,11 @@ impl NativeCore {
 
     pub fn c_names(&self) -> impl Iterator<Item = &str> {
         self.c_libs.iter().map(|(_, l)| l.as_str())
+    }
+
+    /// The C libraries built before Rust, which Rust links.
+    pub fn c_names_before_rust(&self) -> impl Iterator<Item = &str> {
+        self.c_names().filter(|l| !self.after_rust.iter().any(|a| a == l))
     }
 
     pub fn rust_names(&self) -> impl Iterator<Item = &str> {

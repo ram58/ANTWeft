@@ -1197,3 +1197,83 @@ fn cpp_strings_vectors_statics_and_operators() {
         "{text}"
     );
 }
+
+/// C files call a Rust file's C-ABI functions, directly or through another C file: they're
+/// built after Rust, and one Rust static counts every call. Rust calling back into such a file
+/// is a cycle, refused with what to do. The project ejects and runs the same.
+#[test]
+fn c_calls_rust() {
+    let _machine = shared_machine();
+    let rs = "use std::sync::atomic::{AtomicI64, Ordering};\nstatic COUNT: AtomicI64 = AtomicI64::new(0);\n\n\
+              /// Bumped from C.\n#[unsafe(no_mangle)]\npub extern \"C\" fn counter_bump(by: i64) -> i64 {\n\
+              \x20   COUNT.fetch_add(by, Ordering::SeqCst) + by\n}\n\n\
+              /// Bumped from Python.\npub fn bump(by: i64) -> i64 {\n    COUNT.fetch_add(by, Ordering::SeqCst) + by\n}\n\n\
+              /// Read from Python.\npub fn read() -> i64 {\n    COUNT.load(Ordering::SeqCst)\n}\n";
+    let dir = temp_project(
+        "c-calls-rust",
+        &[
+            ("counter.rs", rs),
+            (
+                "cc.c",
+                "#include <stdint.h>\nint64_t counter_bump(int64_t by);\nint64_t c_bump(int64_t by) { return counter_bump(by); }\n",
+            ),
+            (
+                "via.c",
+                "#include <stdint.h>\nint64_t c_bump(int64_t by);\nint64_t twice_bump(int64_t by) { c_bump(by); return c_bump(by); }\n",
+            ),
+            (
+                "main.py",
+                "import counter, cc, via\ncounter.bump(1)\ncc.c_bump(10)\nvia.twice_bump(100)\nprint('one counter:', counter.read())\n",
+            ),
+        ],
+    );
+    let (code, text) = run_in(&dir, &["run", "main.py"], &[]);
+    assert_eq!(code, Some(0), "{text}");
+    assert!(text.contains("one counter: 211"), "{text}");
+
+    // Ejected: CMake builds the C libraries after cargo builds Rust's.
+    let out = dir.join("out");
+    let (code, text) = run_in(&dir, &["eject", ".", "--out", out.to_str().unwrap()], &[]);
+    assert_eq!(code, Some(0), "{text}");
+    let venv = dir.join("venv");
+    assert!(
+        Command::new(python_path())
+            .args(["-m", "venv"])
+            .arg(&venv)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let bin = venv.join(if cfg!(windows) { "Scripts" } else { "bin" });
+    let pip = Command::new(bin.join("python"))
+        .args(["-m", "pip", "install", "-q"])
+        .arg(&out)
+        .output()
+        .unwrap();
+    assert!(pip.status.success(), "{}{}", stdout(&pip), stderr(&pip));
+    let run_dir = dir.join("elsewhere");
+    std::fs::create_dir_all(&run_dir).unwrap();
+    std::fs::copy(dir.join("main.py"), run_dir.join("main.py")).unwrap();
+    let got = Command::new(bin.join("python"))
+        .arg("main.py")
+        .current_dir(&run_dir)
+        .output()
+        .unwrap();
+    assert!(got.status.success(), "{}", stderr(&got));
+    assert_eq!(stdout(&got).trim_end(), "one counter: 211");
+
+    std::fs::write(
+        dir.join("counter.rs"),
+        format!(
+            "{rs}\nunsafe extern \"C\" {{\n    fn c_bump(by: i64) -> i64;\n}}\n\n\
+             /// Calls C, which calls Rust.\npub fn loop_back(x: i64) -> i64 {{\n    unsafe {{ c_bump(x) }}\n}}\n"
+        ),
+    )
+    .unwrap();
+    let (code, text) = run_in(&dir, &["run", "main.py"], &[]);
+    assert_eq!(code, Some(1), "{text}");
+    assert!(
+        text.contains("`counter.rs` calls `c_bump` in `cc.c`, which calls back into Rust"),
+        "{text}"
+    );
+}

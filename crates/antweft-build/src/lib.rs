@@ -275,11 +275,21 @@ pub fn build(
             h.join()
                 .unwrap_or_else(|_| Err(BuildError::bug("a build thread panicked", "building", "")))
         };
-        if native.is_some() {
+        if let Some(n) = native {
             // A language whose libraries failed stops the ones that need them, so the user sees
             // the first real error, not a cascade of link errors after it.
             let mut parts = Vec::new();
-            for (lang, mods) in [(Lang::C, c), (Lang::Rust, rust), (Lang::Go, go)] {
+            // C files calling Rust (and those calling them) come after Rust.
+            let (c_late, c_early): (Vec<Module>, Vec<Module>) = c.into_iter().partition(|m| {
+                n.lib_of(&m.name)
+                    .is_some_and(|l| n.after_rust.iter().any(|a| a == l))
+            });
+            for (lang, mods) in [
+                (Lang::C, c_early),
+                (Lang::Rust, rust),
+                (Lang::C, c_late),
+                (Lang::Go, go),
+            ] {
                 let done = joined(lane(lang, mods));
                 let failed = done.is_err();
                 parts.push(done);
@@ -737,10 +747,10 @@ fn build_rust(
     }
     let mut natives = native_libs(&build_dir, tc)?;
     if let Some(n) = native {
-        natives.extend(n.link_flags(n.c_names()));
+        natives.extend(n.link_flags(n.c_names_before_rust()));
     }
     let core_inputs: Vec<PathBuf> = native
-        .map(|n| n.c_names().map(|l| n.path(l)).collect())
+        .map(|n| n.c_names_before_rust().map(|l| n.path(l)).collect())
         .unwrap_or_default();
 
     // 3. Link each module's extension when its inputs changed.
@@ -912,6 +922,8 @@ fn write_native_manifest(
             "std": cpp.then(|| c::cpp_std(&text)),
             "classes": classes,
             "uses": uses,
+            "after_rust": n.after_rust.iter().any(|a| a == lib),
+            "rust_uses": n.c_rust_uses.iter().find(|(mm, _)| mm == module).map(|(_, u)| u.clone()).unwrap_or_default(),
         }));
     }
     let rust: Vec<serde_json::Value> = n
@@ -932,7 +944,7 @@ fn write_native_manifest(
 fn core_rustflags(native: Option<&core::NativeCore>) -> Vec<String> {
     let Some(n) = native else { return Vec::new() };
     let mut f = vec!["-L".to_string(), format!("native={}", n.dir.display())];
-    for lib in n.c_names() {
+    for lib in n.c_names_before_rust() {
         if cfg!(windows) {
             f.push("-l".into());
             f.push(format!("dylib={lib}"));

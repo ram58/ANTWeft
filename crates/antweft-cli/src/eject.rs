@@ -271,7 +271,12 @@ fn eject(root: &Path, dest: &Path, want_cmake: bool, want_bazel: bool) -> Result
     if uses_cmake || want_cmake {
         write(
             &dest.join("CMakeLists.txt"),
-            &cmake_lists(&name, &core_libs, &c_modules),
+            &cmake_lists(
+                &name,
+                &core_libs,
+                native["rust"].as_array().map_or(&[][..], Vec::as_slice),
+                &c_modules,
+            ),
         )?;
     }
     if want_bazel {
@@ -478,7 +483,7 @@ def lib_file(lib):
     """The library's file, as Antweft names it."""
     r = rust_lib(lib)
     if r and WINDOWS:
-        return r["file"]
+        return r["shim"] + ".dll"  # the name rustc built it with, which its import library records
     return "lib" + lib + (".dll" if WINDOWS else ".dylib" if MACOS else ".so")
 
 
@@ -506,10 +511,15 @@ class Build(build_ext):
     def run(self):
         out = os.path.abspath(self.build_lib)
         os.makedirs(out, exist_ok=True)
-        if NATIVE["libs"]:
-            self.cmake(out)
+        # C files calling Rust are built after it: CMake builds the others first, then the rest.
+        early = ["aw_" + l["lib"] for l in NATIVE["libs"] if not l.get("after_rust")]
+        late = [l for l in NATIVE["libs"] if l.get("after_rust")]
+        if early or (NATIVE["libs"] and not late):
+            self.cmake(out, early if late else None)
         if os.path.isdir(os.path.join(HERE, "rust")):
             self.cargo(out)
+        if late:
+            self.cmake(out, None)
         # Each module finds the libraries it links next to itself.
         for ext in self.extensions:
             libs = getattr(ext, "antweft_libs", [])
@@ -525,7 +535,7 @@ class Build(build_ext):
             for lib in [l["lib"] for l in NATIVE["libs"]] + [r["lib"] for r in NATIVE["rust"]]:
                 shutil.copy(os.path.join(out, lib_file(lib)), HERE)
 
-    def cmake(self, out):
+    def cmake(self, out, targets):
         build = os.path.join(os.path.abspath(self.build_temp), "cmake")
         os.makedirs(build, exist_ok=True)
         cmake = shutil.which("cmake") or "cmake"
@@ -535,16 +545,18 @@ class Build(build_ext):
             import platform
             config.append("-DCMAKE_OSX_ARCHITECTURES=" + platform.machine())
         subprocess.check_call(config)
-        subprocess.check_call([cmake, "--build", build, "--config", "Release", "--parallel"])
+        only = ["--target"] + [t.replace("-", "_").replace(".", "_") for t in targets] if targets else []
+        subprocess.check_call([cmake, "--build", build, "--config", "Release", "--parallel"] + only)
 
     def cargo(self, out):
         # Panic locations name the user's file (`fast.rs:12`), as under Antweft.
         flags = os.environ.get("RUSTFLAGS", "").split() + ["--print=native-static-libs"]
         flags += ["--remap-path-prefix=user-%s/../../src/=" % m for m in RUST_MODULES]
         # Rust links the C and C++ libraries it calls, by full path (by import library on Windows).
-        if NATIVE["libs"]:
+        before = [l for l in NATIVE["libs"] if not l.get("after_rust")]
+        if before:
             flags += ["-L", "native=" + out]
-            for l in NATIVE["libs"]:
+            for l in before:
                 if WINDOWS:
                     flags += ["-l", "dylib=lib" + l["lib"]]
                 else:
@@ -573,7 +585,7 @@ class Build(build_ext):
         for r in NATIVE["rust"]:
             shim = r["shim"]
             if WINDOWS:
-                shutil.copy(os.path.join(release, shim + ".dll"), os.path.join(out, r["file"]))
+                shutil.copy(os.path.join(release, shim + ".dll"), os.path.join(out, shim + ".dll"))
                 shutil.copy(os.path.join(release, shim + ".dll.lib"), os.path.join(out, shim + ".dll.lib"))
                 continue
             built = os.path.join(release, "lib" + shim + (".dylib" if MACOS else ".so"))
@@ -659,7 +671,12 @@ fn cxx_standard(std: &str) -> (String, bool) {
 /// `CMakeLists.txt`: the shared native core's libraries (named `lib<name>` everywhere, beside
 /// each other, finding each other by rpath), and with `ANTWEFT_EXTENSIONS` (on by default) the C
 /// and C++ modules' Python extensions. `setup.py` builds only the libraries with it.
-fn cmake_lists(name: &str, libs: &[serde_json::Value], c_modules: &[&project::SourceFile]) -> String {
+fn cmake_lists(
+    name: &str,
+    libs: &[serde_json::Value],
+    rust: &[serde_json::Value],
+    c_modules: &[&project::SourceFile],
+) -> String {
     use std::fmt::Write as _;
     let target = |s: &str| format!("aw_{}", s.replace(['-', '.'], "_"));
     let mut s = format!(
@@ -687,6 +704,33 @@ fn cmake_lists(name: &str, libs: &[serde_json::Value], c_modules: &[&project::So
             .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
             .collect::<String>(),
     );
+    // Rust's C-ABI libraries C files call: built by cargo (between the two CMake passes setup.py
+    // makes), found in ANTWEFT_OUT.
+    let mut imported: Vec<String> = Vec::new();
+    for l in libs {
+        for r in l["rust_uses"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|r| r.as_str())
+        {
+            if imported.iter().any(|i| i == r) {
+                continue;
+            }
+            imported.push(r.to_string());
+            let Some(info) = rust.iter().find(|x| x["lib"].as_str() == Some(r)) else {
+                continue;
+            };
+            let shim = info["shim"].as_str().unwrap_or_default();
+            let t = target(&format!("rust_{r}"));
+            let _ = write!(
+                s,
+                "\n# lib{r}: a Rust file's C-ABI library, built by cargo.\nadd_library({t} SHARED IMPORTED)\n\
+                 if(WIN32)\n  set_target_properties({t} PROPERTIES IMPORTED_LOCATION \"${{ANTWEFT_OUT}}/{shim}.dll\" IMPORTED_IMPLIB \"${{ANTWEFT_OUT}}/{shim}.dll.lib\")\n\
+                 else()\n  set_target_properties({t} PROPERTIES IMPORTED_LOCATION \"${{ANTWEFT_OUT}}/lib{r}${{CMAKE_SHARED_LIBRARY_SUFFIX}}\" IMPORTED_NO_SONAME TRUE)\nendif()\n"
+            );
+        }
+    }
     for l in libs {
         let lib = l["lib"].as_str().unwrap_or_default();
         let t = target(lib);
@@ -728,8 +772,23 @@ fn cmake_lists(name: &str, libs: &[serde_json::Value], c_modules: &[&project::So
                 }
                 let uses: Vec<String> = l["uses"]
                     .as_array()
-                    .map(|u| u.iter().filter_map(|x| x.as_str()).map(target).collect())
-                    .unwrap_or_default();
+                    .map(|u| {
+                        u.iter()
+                            .filter_map(|x| x.as_str())
+                            .map(target)
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default()
+                    .into_iter()
+                    .chain(
+                        l["rust_uses"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|r| r.as_str())
+                            .map(|r| target(&format!("rust_{r}"))),
+                    )
+                    .collect();
                 if !uses.is_empty() {
                     let _ = writeln!(s, "target_link_libraries({t} PRIVATE {})", uses.join(" "));
                 }
