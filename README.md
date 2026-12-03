@@ -146,6 +146,9 @@ Two flags work with any command:
     `pub fn largest<T: PartialOrd>(a: T, b: T) -> T` gives `largest_i64` and `largest_f64`. Use `<A, B>` for two
     type parameters.
   - **`impl Iterator<Item = T>`** results come back as a list.
+  - **`pub async fn`** is awaitable: `await fast.fetch(url)`. The future runs to completion on a worker thread,
+    with the GIL released, so `asyncio.gather` runs several at once. With Tokio among the file's dependencies, it
+    runs on a Tokio runtime, so Tokio's timers and I/O work. Async methods don't cross yet.
 - **C:** every non-`static` function in the `.c` file. If there's a `.h` with the same name next to it, only the
   functions declared in the `.h`.
 - **C++:** a `.cpp` (or `.cc`, `.cxx`) file with a header of the same stem (`.hpp`, `.hh`, `.h`).
@@ -153,11 +156,16 @@ Two flags work with any command:
   - **How it's built:** as C++20 (`// antweft: std = c++17` at the top changes that), always as a shared library
     that C, Rust and Go files can call too.
   - **Classes:** a `class` in the header with a public constructor is a Python class, with its public methods and
-    static member functions (`Doc.made()`). What crosses:
+    static member functions (`Doc.made()`), including those it inherits from public base classes (virtual calls
+    reach the derived class; an abstract base itself isn't a class in Python). A class template crosses once per
+    instance you name: `// antweft: instantiate Stack<int64_t> as IntStack, Stack<double> as FloatStack` above it.
+    What crosses:
     - C types: numbers, `bool`, pointers to them, `const char *`, and a `const float *` with a `size_t` after it
       (a list or buffer from Python);
     - `std::string`, `const std::string&` and `std::string_view` (a `str`);
     - `std::vector` of numbers, in and out (a `list`);
+    - `std::vector<std::string>` (a `list[str]`), and `std::map` / `std::unordered_map` with `std::string` or number
+      keys and `std::string`, number or `bool` values (a `dict`), in and out of methods and static functions;
     - `const T&` of a number (the value);
     - the class itself as `const Doc&`, for operators: `==`, `!=`, `<`, `<=`, `>`, `>=`, `+`, `-`, `*` and `/`
       become Python's operators, and `+` returns a new object. Antweft generates `extern "C"`
@@ -475,9 +483,13 @@ with the same name, functions, records and enums, so the same `main.py` runs eit
 - **Callbacks** (`impl Fn`, `&dyn Fn`) taking and returning numbers, bool and strings cross: the component calls
   back into Python. An exception raised in a callback comes back when the call returns. A callback can't call into
   the same Wasm module again.
-- **C++:** its `extern "C"` functions cross, built with zig's libc++ for WASI, without exceptions: a `throw` stops
-  the call with `antweft.RustPanic`. Its classes don't cross yet.
-- **Not yet:** Go files (they need TinyGo), C++ classes, dicts and sets, and crate folders.
+- **C++:** its `extern "C"` functions and its classes cross, built with zig's libc++ for WASI, without exceptions:
+  a `throw` stops the call with `antweft.RustPanic`. Class members taking or returning maps or lists of strings stay
+  native-only for now.
+- **Go:** a Go file (Go 1.24 or newer) is built by Go itself as a WASI module; its functions taking and returning
+  numbers, `bool` and strings cross, and a panic raises `antweft.GoPanic`. Go module folders, cgo and dependencies
+  stay native-only for now.
+- **Not yet:** Rust `async fn`s, dicts and sets, and crate folders.
 - **Speed:** a call into Wasm costs about 15 µs, against tens of nanoseconds natively, so batch the work.
 
 ## 9. Using Antweft in CI and production
@@ -555,8 +567,8 @@ The same settings as environment variables win over the file:
 - **File names:** a file whose name isn't a valid Python module name, is a Python keyword, or matches a standard
   library module (`json.rs`, `math.c`) is skipped with a note and a suggested new name. So is a file hidden by a
   `.py` file of the same name.
-- **C++:** a C++ file needs a header. Not yet crossing: templates, inheritance, `std::vector<std::string>`,
-  `std::map`, non-const references (outputs), and other classes as parameters.
+- **C++:** a C++ file needs a header. Not yet crossing: function templates, a constructor taking a list of strings
+  or a map, non-const references (outputs), and other classes as parameters.
 - **Crate folders:** their own `[profile]` and `[patch]` sections don't apply, and they can't be in the shared
   native core or built for Wasm yet.
 - **Dependencies:** the exact versions live in `antweft.lock`. Without a lock, `antweft clean` forgets which versions

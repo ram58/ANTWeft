@@ -145,6 +145,36 @@ pub(super) fn class_inits(module: &Module) -> String {
             "    if (!(aw_cls_{n} = PyType_FromSpec(&aw_spec_{n})) || PyModule_AddObjectRef(m, {}, aw_cls_{n}) < 0) {{\n        Py_DECREF(m);\n        return NULL;\n    }}",
             c_str(n)
         );
+        // C++ lists of strings and maps cross as a byte payload: `antweft._codec` gives the
+        // methods `list`/`dict` arguments and results.
+        let codec_kind = |native: &str| {
+            native.find("aw_codec_").map(|i| {
+                native[i + "aw_codec_".len()..]
+                    .chars()
+                    .take_while(|c| c.is_alphanumeric())
+                    .collect::<String>()
+            })
+        };
+        for f in c.methods.iter().map(|m| &m.function).chain(c.statics.iter()) {
+            let mut spec: Vec<String> = f
+                .params
+                .iter()
+                .filter(|p| !p.out)
+                .enumerate()
+                .filter_map(|(i, p)| codec_kind(&p.native).map(|k| format!("{i}:{k}")))
+                .collect();
+            if let Some(k) = f.native_result.as_deref().and_then(codec_kind) {
+                spec.push(format!("ret:{k}"));
+            }
+            if !spec.is_empty() {
+                let _ = writeln!(
+                    s,
+                    "    {{\n        PyObject *rt = PyImport_ImportModule(\"antweft\");\n        PyObject *r = rt ? PyObject_CallMethod(rt, \"_codec\", \"Oss\", aw_cls_{n}, {}, {}) : NULL;\n        Py_XDECREF(rt);\n        if (!r) {{\n            Py_DECREF(m);\n            return NULL;\n        }}\n        Py_DECREF(r);\n    }}",
+                    c_str(&f.name),
+                    c_str(&spec.join(" "))
+                );
+            }
+        }
         // Operator methods (`__eq__`, `__add__`, ...) become Python's operators.
         const OPERATORS: &[&str] = &[
             "__eq__",

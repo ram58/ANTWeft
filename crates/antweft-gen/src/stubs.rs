@@ -166,13 +166,16 @@ fn function(f: &Function, path: &str) -> String {
             };
             // A plain C callback may be None (NULL) where the native code allows it.
             let none = if p.callback.nullable() { " | None" } else { "" };
-            format!("{name}: {}{none}", param_type(&p.ty))
+            let ty = antweft_core::codec_python(&p.native).unwrap_or_else(|| param_type(&p.ty));
+            format!("{name}: {ty}{none}")
         })
         .collect();
     if keyword {
         params.push("/".into());
     }
-    let ret = if f.params.iter().any(|p| p.out) {
+    let ret = if let Some(t) = f.native_result.as_deref().and_then(antweft_core::codec_python) {
+        t
+    } else if f.params.iter().any(|p| p.out) {
         f.python_result() // out-parameters come back with the result
     } else {
         match &f.result {
@@ -200,7 +203,8 @@ fn function(f: &Function, path: &str) -> String {
         format!("{}\n\n    ", indented.join("\n").trim_start())
     });
     format!(
-        "def {}({}) -> {ret}:\n    \"\"\"{doc}Defined in {path}:{}.{raises}\"\"\"\n",
+        "{}def {}({}) -> {ret}:\n    \"\"\"{doc}Defined in {path}:{}.{raises}\"\"\"\n",
+        if f.is_async { "async " } else { "" },
         f.name,
         params.join(", "),
         f.line

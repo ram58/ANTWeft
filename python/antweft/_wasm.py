@@ -203,3 +203,71 @@ class Component:
                 raise NativeError(v)
             return self._from(v, ok)
         return v
+
+
+class GoModule:
+    """A Go file built as a WASI module (GOOS=wasip1, ``//go:wasmexport``).
+
+    Numbers and bools cross as themselves; a string goes in through memory the module allocates
+    (``antweft_alloc``/``antweft_free``) and comes back as a pointer and length packed in a u64.
+    A Go panic traps the module: it raises ``antweft.GoPanic`` and the module starts again fresh.
+    Calls are serialised, as for components.
+    """
+
+    def __init__(self, module_file, wasm_name):
+        self._wt = _wasmtime()
+        self._engine = self._wt.Engine()
+        path = os.path.join(os.path.dirname(os.path.abspath(module_file)), wasm_name)
+        self._module = self._wt.Module.from_file(self._engine, path)
+        self._lock = threading.Lock()
+        self._fresh()
+
+    def _fresh(self):
+        self._store = self._wt.Store(self._engine)
+        wasi = self._wt.WasiConfig()
+        wasi.inherit_stdout()
+        wasi.inherit_stderr()
+        self._store.set_wasi(wasi)
+        linker = self._wt.Linker(self._engine)
+        linker.define_wasi()
+        self._exports = linker.instantiate(self._store, self._module).exports(self._store)
+        self._exports["_initialize"](self._store)
+        self._memory = self._exports["memory"]
+
+    def call(self, name, kinds, result, args):
+        import operator
+
+        from . import GoPanic
+
+        with self._lock:
+            held = []
+            wasm_args = []
+            for value, kind in zip(args, kinds):
+                if kind == "str":
+                    if not isinstance(value, str):
+                        raise TypeError(f"{name}() expects str, not {type(value).__name__}")
+                    data = value.encode()
+                    p = self._exports["antweft_alloc"](self._store, len(data))
+                    self._memory.write(self._store, data, p)
+                    held.append(p)
+                    wasm_args += [p, len(data)]
+                elif kind == "bool":
+                    wasm_args.append(1 if value else 0)
+                elif kind == "float":
+                    wasm_args.append(float(value))
+                else:
+                    wasm_args.append(operator.index(value))
+            try:
+                raw = self._exports[name](self._store, *wasm_args)
+            except (self._wt.Trap, self._wt.WasmtimeError) as e:
+                self._fresh()
+                first = str(e).strip().splitlines()[0] if str(e).strip() else "a panic"
+                raise GoPanic(f"panicked inside the Wasm module: {first}") from None
+            for p in held:
+                self._exports["antweft_free"](self._store, p)
+            if result == "str":
+                ptr, size = raw >> 32, raw & 0xFFFFFFFF
+                return self._memory.read(self._store, ptr, ptr + size).decode() if size else ""
+            if result == "bool":
+                return raw != 0
+            return raw

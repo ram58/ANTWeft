@@ -85,6 +85,9 @@ pub fn not_in_wasm(f: &Function) -> Option<String> {
     if WIT_KEYWORDS.contains(&kebab(&f.name).as_str()) {
         return Some(format!("its name `{}` is a WIT keyword", f.name));
     }
+    if f.is_async {
+        return Some("`async fn`s don't cross into Wasm yet".into());
+    }
     let bad = f
         .params
         .iter()
@@ -864,32 +867,7 @@ pub fn wasm_python(names: &Names, module: &Module) -> String {
 /// A C function the Wasm build can carry: numbers, `bool` and `const char *` strings in,
 /// a number, `bool` or string out; no out-parameters, buffers or callbacks.
 pub fn c_in_wasm(f: &Function) -> Option<String> {
-    let plain = |t: &Type| {
-        matches!(
-            t,
-            Type::Bool | Type::Int { .. } | Type::Float { .. } | Type::String
-        )
-    };
-    if let Some(p) = f
-        .params
-        .iter()
-        .find(|p| p.out || p.length.is_some() || !plain(&p.ty) || c_ffi_type(&p.native).is_none())
-    {
-        return Some(format!(
-            "parameter `{}` (`{}`) doesn't cross into Wasm from C yet (numbers, bool and strings do)",
-            p.name, p.native
-        ));
-    }
-    if f.result_len.is_some() || f.result.as_ref().is_some_and(|t| !plain(t)) {
-        return Some("its result doesn't cross into Wasm from C yet (numbers, bool and strings do)".into());
-    }
-    if let Some(n) = &f.native_result
-        && f.result.is_some()
-        && c_ffi_type(n).is_none()
-    {
-        return Some(format!("its result `{n}` doesn't cross into Wasm from C yet"));
-    }
-    not_in_wasm(f)
+    c_member(f, None, &f.name).err().or_else(|| not_in_wasm(f))
 }
 
 /// The Rust FFI type for a C type as wasm32 sees it (`long` and `size_t` are 32 bits there).
@@ -972,83 +950,370 @@ fn guest_type(t: &Type) -> String {
 /// Wasm into the static library `lib`), so the Rust guest builds it as it builds a Rust file.
 /// Only the functions `c_in_wasm` accepts are in `module`.
 pub fn c_wasm_user(module: &Module, lib: &str) -> String {
+    c_wasm_user_with_classes(module, lib).0
+}
+
+/// One C function as Rust: its `extern` declaration and a wrapper with Rust types, or why not.
+/// `receiver`: a method's handle (`self.h`), passed first; `rust_name`: the wrapper's name.
+fn c_member(f: &Function, receiver: Option<&str>, rust_name: &str) -> Result<(String, String), String> {
+    let number = |t: &Type| matches!(t, Type::Int { .. } | Type::Float { .. } | Type::Bool);
+    let symbol = f.native_name.as_deref().unwrap_or(&f.name);
+    let mut cparams: Vec<String> = Vec::new();
+    let mut params: Vec<String> = Vec::new();
+    let mut prep = String::new();
+    let mut args: Vec<String> = Vec::new();
+    if let Some(r) = receiver {
+        cparams.push("h: *mut c_void".into());
+        params.push(r.to_string());
+        args.push("self.h".into());
+    }
+    for (i, p) in f.params.iter().enumerate() {
+        if p.out || matches!(p.ty, Type::Callback { .. }) {
+            return Err(format!(
+                "parameter `{}` doesn't cross into Wasm from C yet",
+                p.name
+            ));
+        }
+        match (&p.ty, &p.length) {
+            (Type::String, None) => {
+                cparams.push(format!("a{i}: *const c_char"));
+                params.push(format!("{}: String", p.name));
+                let _ = writeln!(
+                    prep,
+                    "    let s{i} = CString::new({}).expect(\"a string with a NUL character can't pass to C\");",
+                    p.name
+                );
+                args.push(format!("s{i}.as_ptr()"));
+            }
+            (Type::String, Some(l)) => {
+                cparams.push(format!(
+                    "a{i}: *const c_char, n{i}: {}",
+                    c_ffi_type(&l.native).unwrap_or("usize")
+                ));
+                params.push(format!("{}: String", p.name));
+                args.push(format!("{0}.as_ptr() as *const c_char, {0}.len() as _", p.name));
+            }
+            (Type::List { item, .. }, Some(l)) if number(item) => {
+                let elem = guest_type(item);
+                cparams.push(format!(
+                    "a{i}: *const {elem}, n{i}: {}",
+                    c_ffi_type(&l.native).unwrap_or("usize")
+                ));
+                params.push(format!("{}: Vec<{elem}>", p.name));
+                args.push(format!("{0}.as_ptr(), {0}.len() as _", p.name));
+            }
+            (t, None) if number(t) && c_ffi_type(&p.native).is_some() => {
+                cparams.push(format!("a{i}: {}", c_ffi_type(&p.native).expect("checked")));
+                params.push(format!("{}: {}", p.name, guest_type(t)));
+                args.push(format!("{} as _", p.name));
+            }
+            _ => {
+                return Err(format!(
+                    "parameter `{}` (`{}`) doesn't cross into Wasm from C yet (numbers, bool, strings and number lists do)",
+                    p.name, p.native
+                ));
+            }
+        }
+    }
+    let (cret, ret, body) = match (&f.result, &f.result_len) {
+        (None, _) => (String::new(), String::new(), "CALL;".to_string()),
+        (Some(Type::String), None) => {
+            let free = if f.frees_result {
+                "\n    unsafe { free(p as *mut c_void) };"
+            } else {
+                ""
+            };
+            (
+                " -> *const c_char".to_string(),
+                " -> String".to_string(),
+                format!(
+                    "let p = CALL;\n    if p.is_null() {{\n        return String::new();\n    }}\n    \
+                     let s = unsafe {{ CStr::from_ptr(p) }}.to_string_lossy().into_owned();{free}\n    s"
+                ),
+            )
+        }
+        (Some(Type::List { item, .. }), Some(_)) if number(item) => {
+            let elem = guest_type(item);
+            cparams.push("out_len: *mut usize".into());
+            args.push("&mut n".into());
+            let free = if f.frees_result {
+                "\n    unsafe { free(p as *mut c_void) };"
+            } else {
+                ""
+            };
+            (
+                format!(" -> *const {elem}"),
+                format!(" -> Vec<{elem}>"),
+                format!(
+                    "let mut n: usize = 0;\n    let p = CALL;\n    if p.is_null() {{\n        return Vec::new();\n    }}\n    \
+                     let v = unsafe {{ std::slice::from_raw_parts(p, n) }}.to_vec();{free}\n    v"
+                ),
+            )
+        }
+        (Some(t), None) if number(t) => {
+            let cty = f
+                .native_result
+                .as_deref()
+                .and_then(c_ffi_type)
+                .ok_or("its result doesn't cross into Wasm from C yet")?;
+            (
+                format!(" -> {cty}"),
+                format!(" -> {}", guest_type(t)),
+                if *t == Type::Bool {
+                    "CALL".into()
+                } else {
+                    "CALL as _".into()
+                },
+            )
+        }
+        _ => {
+            return Err(
+                "its result doesn't cross into Wasm from C yet (numbers, bool, strings and number lists do)"
+                    .into(),
+            );
+        }
+    };
+    // Renamed when compiled (`-D`), so they can't clash with the component's own exports.
+    let decl = format!(
+        "    #[link_name = \"antweft_c_{symbol}\"]\n    fn c_{symbol}({}){cret};\n",
+        cparams.join(", ")
+    );
+    let call = format!("(unsafe {{ c_{symbol}({}) }})", args.join(", "));
+    // A list result's length goes in last, after the other arguments.
+    let body = body.replace("CALL", &call);
+    let text = format!(
+        "pub fn {rust_name}({}){ret} {{\n{prep}    {body}\n}}\n",
+        params.join(", ")
+    );
+    Ok((decl, text))
+}
+
+/// [`c_wasm_user`], and the members of C++ classes left out (`(class.member, why)`). A C++ class
+/// becomes a Rust struct holding the handle, with `new`, its methods and statics, and `Drop`
+/// calling the free function, so the Wasm build carries it as a resource.
+pub fn c_wasm_user_with_classes(module: &Module, lib: &str) -> (String, Vec<(String, String)>) {
     let mut decls = String::new();
     let mut fns = String::new();
+    let mut left_out = Vec::new();
     for f in &module.functions {
-        let symbol = f.native_name.as_deref().unwrap_or(&f.name);
-        let cparams: Vec<String> = f
-            .params
-            .iter()
-            .enumerate()
-            .map(|(i, p)| format!("a{i}: {}", c_ffi_type(&p.native).unwrap_or("i32")))
-            .collect();
-        let cret = match (&f.result, &f.native_result) {
-            (Some(_), Some(n)) => format!(" -> {}", c_ffi_type(n).unwrap_or("i32")),
-            _ => String::new(),
+        match c_member(f, None, &f.name) {
+            Ok((d, t)) => {
+                decls.push_str(&d);
+                fns.push('\n');
+                fns.push_str(&t);
+            }
+            Err(why) => left_out.push((f.name.clone(), why)),
+        }
+    }
+    for c in &module.classes {
+        let (Some(ctor), Some(free)) = (&c.constructor, &c.drop) else {
+            continue;
         };
-        // Renamed when compiled (`-D`), so they can't clash with the component's own exports.
+        let n = &c.name;
+        let mut ctor_copy = ctor.clone();
+        ctor_copy.result = None; // the handle, below
+        let csym = ctor.native_name.as_deref().unwrap_or(&ctor.name);
+        let Ok((cdecl, _)) = c_member(&ctor_copy, None, "new") else {
+            left_out.push((
+                n.clone(),
+                "its constructor doesn't cross into Wasm from C++ yet".into(),
+            ));
+            continue;
+        };
+        // The constructor returns the handle.
+        decls.push_str(&cdecl.replace(";\n", " -> *mut c_void;\n"));
         let _ = writeln!(
             decls,
-            "    #[link_name = \"antweft_c_{symbol}\"]\n    fn c_{}({}){cret};",
-            f.name,
-            cparams.join(", ")
+            "    #[link_name = \"antweft_c_{free}\"]\n    fn c_{free}(h: *mut c_void);"
         );
-        let params: Vec<String> = f
+        let (params, args): (Vec<String>, Vec<String>) = ctor
             .params
             .iter()
-            .map(|p| format!("{}: {}", p.name, guest_type(&p.ty)))
-            .collect();
-        let mut prep = String::new();
-        let args: Vec<String> = f
-            .params
-            .iter()
-            .enumerate()
-            .map(|(i, p)| {
-                if p.ty == Type::String {
-                    let _ = writeln!(
-                        prep,
-                        "    let s{i} = CString::new({}).expect(\"a string with a NUL character can't pass to C\");",
-                        p.name
-                    );
-                    format!("s{i}.as_ptr()")
-                } else {
-                    format!("{} as _", p.name)
-                }
+            .map(|p| match (&p.ty, &p.length) {
+                (Type::String, Some(_)) => (
+                    format!("{}: String", p.name),
+                    format!("{0}.as_ptr() as *const c_char, {0}.len() as _", p.name),
+                ),
+                (Type::List { item, .. }, Some(_)) => (
+                    format!("{}: Vec<{}>", p.name, guest_type(item)),
+                    format!("{0}.as_ptr(), {0}.len() as _", p.name),
+                ),
+                (t, _) => (
+                    format!("{}: {}", p.name, guest_type(t)),
+                    format!("{} as _", p.name),
+                ),
             })
-            .collect();
-        let call = format!("(unsafe {{ c_{}({}) }})", f.name, args.join(", "));
-        let ret = f
-            .result
-            .as_ref()
-            .map_or(String::new(), |t| format!(" -> {}", guest_type(t)));
-        let body = match &f.result {
-            None => format!("{call};"),
-            Some(Type::String) => {
-                let free = if f.frees_result {
-                    "\n        unsafe { free(p as *mut c_void) };"
-                } else {
-                    ""
-                };
-                format!(
-                    "let p = {call};\n    if p.is_null() {{\n        return String::new();\n    }}\n    \
-                     let s = unsafe {{ CStr::from_ptr(p) }}.to_string_lossy().into_owned();{free}\n    s"
-                )
-            }
-            Some(Type::Bool) => call,
-            Some(_) => format!("{call} as _"),
-        };
-        let _ = writeln!(
+            .unzip();
+        let _ = write!(
             fns,
-            "\npub fn {}({}){ret} {{\n{prep}    {body}\n}}",
-            f.name,
-            params.join(", ")
+            "\n/// A C++ `{n}` (its handle).\npub struct {n} {{\n    h: *mut c_void,\n}}\n\n\
+             impl Drop for {n} {{\n    fn drop(&mut self) {{\n        unsafe {{ c_{free}(self.h) }}\n    }}\n}}\n\n\
+             impl {n} {{\n    pub fn new({}) -> Self {{\n        let h = unsafe {{ c_{csym}({}) }};\n        \
+             if h.is_null() {{\n            panic!(\"{n}() failed\");\n        }}\n        {n} {{ h }}\n    }}\n",
+            params.join(", "),
+            args.join(", ")
         );
+        for m in &c.methods {
+            let receiver = match m.receiver {
+                antweft_core::Receiver::Mut => "&mut self",
+                _ => "&self",
+            };
+            match c_member(&m.function, Some(receiver), &m.function.name) {
+                Ok((d, t)) => {
+                    decls.push_str(&d);
+                    for line in t.lines() {
+                        let _ = writeln!(fns, "    {line}");
+                    }
+                }
+                Err(why) => left_out.push((format!("{n}.{}", m.function.name), why)),
+            }
+        }
+        for f in &c.statics {
+            match c_member(f, None, &f.name) {
+                Ok((d, t)) => {
+                    decls.push_str(&d);
+                    for line in t.lines() {
+                        let _ = writeln!(fns, "    {line}");
+                    }
+                }
+                Err(why) => left_out.push((format!("{n}.{}", f.name), why)),
+            }
+        }
+        fns.push_str("}\n");
     }
-    format!(
+    let text = format!(
         "//! Generated by Antweft: the C functions of {}, as Rust functions for the Wasm build.\n\
-         #![allow(clippy::all, unused_imports, non_snake_case)]\n\
+         #![allow(clippy::all, unused_imports, non_snake_case, unused_mut)]\n\
          use std::ffi::{{CStr, CString}};\nuse std::os::raw::*;\n\n\
          #[link(name = \"{lib}\", kind = \"static\")]\nunsafe extern \"C\" {{\n{decls}    fn free(p: *mut c_void);\n}}\n{fns}",
         module.path.display()
-    )
+    );
+    (text, left_out)
+}
+
+/// What a Go function in a Wasm build passes for `t` (as written in Go: `native`): the
+/// `//go:wasmexport` parameter types and how the user's value is made from them.
+fn go_wasm_param(t: &Type, native: &str, name: &str) -> Option<(String, String)> {
+    let native = native.trim();
+    match t {
+        Type::String => Some((
+            format!("{name}_p, {name}_n uint32"),
+            format!("aw_str({name}_p, {name}_n)"),
+        )),
+        Type::Bool => Some((format!("{name} int32"), format!("{name} != 0"))),
+        Type::Int { bits, signed } => {
+            let w = if *bits <= 32 { "32" } else { "64" };
+            let sign = if *signed { "int" } else { "uint" };
+            Some((format!("{name} {sign}{w}"), format!("{native}({name})")))
+        }
+        Type::Float { bits } => Some((format!("{name} float{bits}"), format!("{native}({name})"))),
+        _ => None,
+    }
+}
+
+/// A Go file as a Wasm module (GOOS=wasip1, `//go:wasmexport`): the `main` package wrapping the
+/// user's package `pkg` (imported from `import_path`), its Python module, and the functions left
+/// out with why. Numbers, bool and strings cross; strings through the module's memory.
+pub fn go_wasm(
+    module: &Module,
+    pkg: &str,
+    import_path: &str,
+    wasm_file: &str,
+) -> (String, String, Vec<(String, String)>) {
+    let mut go = format!(
+        "// Generated by Antweft from {}: its functions as a WASI module for `antweft run --wasm`.\n\
+         package main\n\nimport (\n\tuser {:?}\n\t\"unsafe\"\n)\n\nfunc main() {{}}\n\n\
+         // Memory the host writes strings into, kept alive until it frees them.\n\
+         var aw_kept = map[uint32][]byte{{}}\n\n\
+         //go:wasmexport antweft_alloc\nfunc aw_alloc(n uint32) uint32 {{\n\tb := make([]byte, n+1)\n\tp := uint32(uintptr(unsafe.Pointer(&b[0])))\n\taw_kept[p] = b\n\treturn p\n}}\n\n\
+         //go:wasmexport antweft_free\nfunc aw_free(p uint32) {{ delete(aw_kept, p) }}\n\n\
+         func aw_str(p, n uint32) string {{\n\tif n == 0 {{\n\t\treturn \"\"\n\t}}\n\treturn string(unsafe.Slice((*byte)(unsafe.Pointer(uintptr(p))), n))\n}}\n\n\
+         // A returned string: its bytes stay alive until the next call returns one.\n\
+         var aw_last []byte\n\n\
+         func aw_ret(s string) uint64 {{\n\taw_last = []byte(s)\n\tif len(aw_last) == 0 {{\n\t\treturn 0\n\t}}\n\treturn uint64(uintptr(unsafe.Pointer(&aw_last[0])))<<32 | uint64(len(aw_last))\n}}\n",
+        module.path.display(),
+        import_path
+    );
+    let _ = pkg;
+    let mut py = format!(
+        "\"\"\"Built by Antweft from {}, as a WASI module (`antweft run --wasm`).\"\"\"\n\n\
+         from antweft import _wasm\n\n_c = _wasm.GoModule(__file__, {})\n",
+        module.path.display(),
+        quoted(wasm_file)
+    );
+    let mut left_out = Vec::new();
+    for f in &module.functions {
+        let params: Option<Vec<(String, String)>> = f
+            .params
+            .iter()
+            .map(|p| go_wasm_param(&p.ty, &p.native, &format!("a_{}", p.name)))
+            .collect();
+        let result_ok = match &f.result {
+            None => true,
+            Some(Type::String | Type::Bool | Type::Int { .. } | Type::Float { .. }) => f
+                .native_result
+                .as_deref()
+                .is_some_and(|r| !r.contains(',') && !r.contains("error")),
+            _ => false,
+        };
+        let Some(params) = params.filter(|_| result_ok && !f.c_export) else {
+            left_out.push((
+                f.name.clone(),
+                "doesn't cross into Wasm from Go yet (numbers, bool and strings do)".into(),
+            ));
+            continue;
+        };
+        let decl: Vec<String> = params.iter().map(|(d, _)| d.clone()).collect();
+        let args: Vec<String> = params.iter().map(|(_, a)| a.clone()).collect();
+        let call = format!("user.{}({})", f.name, args.join(", "));
+        let (ret, body) = match &f.result {
+            None => (String::new(), format!("\t{call}\n")),
+            Some(Type::String) => (" uint64".into(), format!("\treturn aw_ret({call})\n")),
+            Some(Type::Bool) => (
+                " int32".into(),
+                format!("\tif {call} {{\n\t\treturn 1\n\t}}\n\treturn 0\n"),
+            ),
+            Some(Type::Int { bits, signed }) => {
+                let w = if *bits <= 32 { "32" } else { "64" };
+                let t = format!("{}{w}", if *signed { "int" } else { "uint" });
+                (format!(" {t}"), format!("\treturn {t}({call})\n"))
+            }
+            Some(Type::Float { bits }) => {
+                (format!(" float{bits}"), format!("\treturn float{bits}({call})\n"))
+            }
+            Some(_) => unreachable!("checked"),
+        };
+        let _ = write!(
+            go,
+            "\n//go:wasmexport {}\nfunc aw_{}({}){ret} {{\n{body}}}\n",
+            f.name,
+            f.name,
+            decl.join(", ")
+        );
+        let kind = |t: &Type| match t {
+            Type::String => "'str'",
+            Type::Bool => "'bool'",
+            Type::Float { .. } => "'float'",
+            _ => "'int'",
+        };
+        let pnames: Vec<String> = f.params.iter().map(|p| p.name.clone()).collect();
+        let kinds: Vec<&str> = f.params.iter().map(|p| kind(&p.ty)).collect();
+        let doc = f.doc.as_deref().map_or(String::new(), |d| format!("\n\n{d}"));
+        let _ = write!(
+            py,
+            "\n\ndef {name}({ps}):\n    {doc}\n    return _c.call({name_q}, [{kinds}], {ret}, ({args}))\n",
+            name = f.name,
+            ps = pnames.join(", "),
+            doc = quoted(&format!("{}{doc}", f.python_signature())),
+            name_q = quoted(&f.name),
+            kinds = kinds.join(", "),
+            ret = f.result.as_ref().map_or("None", kind),
+            args = if pnames.is_empty() {
+                String::new()
+            } else {
+                format!("{},", pnames.join(", "))
+            },
+        );
+    }
+    (go, py, left_out)
 }

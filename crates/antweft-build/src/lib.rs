@@ -536,8 +536,10 @@ fn build_rust(
             crate_manifests.push(dir.join("Cargo.toml"));
             // Its dependencies may need fetching.
             with_deps.push(m);
+            // Async functions on Tokio when the crate depends on it.
+            let tokio = std::fs::read_to_string(dir.join("Cargo.toml")).is_ok_and(|t| names_tokio(&t));
             let (manifest, lib) =
-                antweft_gen::shim_crate_on(&names, m, &c.package, &dir.to_string_lossy(), false);
+                antweft_gen::shim_crate_on(&names, m, &c.package, &dir.to_string_lossy(), false, tokio);
             write_if_changed(&rust_dir.join(&shim_dir).join("Cargo.toml"), &manifest)?;
             write_if_changed(
                 &rust_dir.join(&shim_dir).join("lib.rs"),
@@ -560,7 +562,11 @@ fn build_rust(
         // A file exporting C functions: its shims and its code are one C-ABI library, which the
         // Python module, C and Go all link, so its statics exist once.
         let exporter = native.is_some_and(|n| n.rust_libs.iter().any(|(mm, _)| *mm == m.name));
-        let (manifest, lib) = antweft_gen::shim_crate(&names, m, &user_dir, exporter);
+        let (manifest, lib) = if deps.as_deref().is_some_and(names_tokio) {
+            antweft_gen::shim_crate_tokio(&names, m, &user_dir, exporter)
+        } else {
+            antweft_gen::shim_crate(&names, m, &user_dir, exporter)
+        };
         write_if_changed(&rust_dir.join(&shim_dir).join("Cargo.toml"), &manifest)?;
         write_if_changed(
             &rust_dir.join(&shim_dir).join("lib.rs"),
@@ -863,6 +869,14 @@ fn user_rustflags() -> Option<Vec<String>> {
     std::env::var("RUSTFLAGS")
         .ok()
         .map(|f| f.split_whitespace().map(String::from).collect())
+}
+
+/// Does this dependency table (a `cargo` block or a Cargo.toml) name Tokio?
+fn names_tokio(deps: &str) -> bool {
+    deps.lines().any(|l| {
+        let t = l.trim_start();
+        t.starts_with("tokio ") || t.starts_with("tokio=") || t.starts_with("[dependencies.tokio]")
+    })
 }
 
 /// `.antweft/build/native.json`: the shared native core as `antweft eject` rebuilds it without

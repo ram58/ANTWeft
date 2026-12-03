@@ -549,6 +549,19 @@ fn signature(
         return Err(skip(&name, line, format!("returns {why}"), None));
     }
     let mut f = Function::new(name, params, result, native_result, line);
+    // An `async fn` runs to completion on a worker thread while Python awaits it.
+    if sig.asyncness.is_some() {
+        if method {
+            return Err(skip(
+                &f.name,
+                line,
+                "is an `async` method; async free functions cross, async methods come later",
+                Some("call it from an `async fn` that takes the object's data"),
+            ));
+        }
+        f.is_async = true;
+        f.gil = antweft_core::Gil::Release;
+    }
     // `///` lines arrive as `#[doc = "..."]` attributes.
     let lines: Vec<String> = attrs
         .iter()
@@ -746,9 +759,7 @@ fn callback_type(
                 "`{}`, a callback Antweft can't call (it must be `Fn`, used only during the call)",
                 pretty(ty)
             ),
-            Some(
-                "take `impl Fn(..) -> R` without `'static`; a callback kept for later arrives with M4's later steps",
-            ),
+            Some("take `impl Fn(..) -> R` without `'static`; callbacks kept for later aren't supported yet"),
         )),
     })
 }
@@ -770,9 +781,6 @@ fn signature_problem(attrs: &[syn::Attribute], sig: &Signature) -> Option<(Strin
                 "export a wrapper with concrete types, e.g. `pub fn largest_i64(a: i64, b: i64) -> i64 { largest(a, b) }`",
             ),
         ));
-    }
-    if sig.asyncness.is_some() {
-        return Some(("is `async`; async functions arrive later".into(), None));
     }
     if sig.unsafety.is_some() {
         return Some((
@@ -1886,7 +1894,7 @@ pub fn by_ref(s: &String) {}
 pub fn forever() -> ! { loop {} }
 ",
         );
-        assert_eq!(sigs(&m), vec!["ok(a: int) -> int"]);
+        assert_eq!(sigs(&m), vec!["ok(a: int) -> int", "later() -> None"]);
         let got = skips(&m);
         let reasons: Vec<(&str, usize, &str)> =
             got.iter().map(|(n, l, r)| (n.as_str(), *l, r.as_str())).collect();
@@ -1908,7 +1916,6 @@ pub fn forever() -> ! { loop {} }
                     4,
                     "is generic; generic functions can't cross a C boundary"
                 ),
-                ("later", 5, "is `async`; async functions arrive later"),
                 ("raw", 6, "is `unsafe`; Python can't uphold its safety conditions"),
                 (
                     "borrowed",

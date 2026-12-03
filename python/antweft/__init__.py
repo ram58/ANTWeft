@@ -29,6 +29,107 @@ def _operators(cls, names):
         cls.__hash__ = None  # equal objects must hash alike; value equality isn't identity
 
 
+def _make_async(module, names):
+    """Make a module's Rust ``async fn``s awaitable. Called by generated modules.
+
+    Each becomes an ``async def`` that runs the native call (which drives the future to
+    completion, with the GIL released) on a worker thread, so the event loop keeps running.
+    """
+    import asyncio
+    import functools
+
+    for name in names.split():
+        blocking = getattr(module, name)
+
+        @functools.wraps(blocking)
+        async def call(*args, _blocking=blocking, **kwargs):
+            return await asyncio.to_thread(_blocking, *args, **kwargs)
+
+        setattr(module, name, call)
+
+
+def _codec(cls, name, spec):
+    """Give a C++ class's method ``list[str]``/``dict`` arguments and results. Called by
+    generated modules.
+
+    They cross as a byte payload the generated C++ reads and writes: counts and lengths as
+    little-endian u64, integers as i64, floats as f64, bools as one byte. ``spec``: the Python
+    argument positions and the result with their kinds (``ls``, or ``m`` + key + value letters).
+    """
+    import struct
+
+    def enc(kind, v):
+        if kind == "s":
+            b = v.encode() if isinstance(v, str) else None
+            if b is None:
+                raise TypeError(f"{cls.__name__}.{name}() expects str keys and values here, not {type(v).__name__}")
+            return struct.pack("<Q", len(b)) + b
+        if kind == "i":
+            return struct.pack("<q", int(v))
+        if kind == "f":
+            return struct.pack("<d", float(v))
+        return b"\x01" if v else b"\x00"
+
+    def encode(kind, value):
+        if kind == "ls":
+            items = list(value)
+            return struct.pack("<Q", len(items)) + b"".join(enc("s", x) for x in items)
+        if not isinstance(value, dict):
+            raise TypeError(f"{cls.__name__}.{name}() expects a dict, not {type(value).__name__}")
+        return struct.pack("<Q", len(value)) + b"".join(enc(kind[1], k) + enc(kind[2], v) for k, v in value.items())
+
+    def decode(kind, data):
+        view = memoryview(data)
+        at = 8
+        (n,) = struct.unpack_from("<Q", view, 0)
+
+        def dec(k):
+            nonlocal at
+            if k == "s":
+                (size,) = struct.unpack_from("<Q", view, at)
+                text = bytes(view[at + 8 : at + 8 + size]).decode()
+                at += 8 + size
+                return text
+            if k == "i":
+                (x,) = struct.unpack_from("<q", view, at)
+            elif k == "f":
+                (x,) = struct.unpack_from("<d", view, at)
+            else:
+                x = view[at] != 0
+                at += 1
+                return x
+            at += 8
+            return x
+
+        if kind == "ls":
+            return [dec("s") for _ in range(n)]
+        out = {}
+        for _ in range(n):
+            key = dec(kind[1])
+            out[key] = dec(kind[2])
+        return out
+
+    parts = dict(p.split(":") for p in spec.split())
+    raw = cls.__dict__[name]
+    is_static = isinstance(raw, staticmethod)
+    target = raw.__func__ if is_static else raw
+    by_position = {int(k): v for k, v in parts.items() if k != "ret"}
+    result = parts.get("ret")
+
+    def call(*args):
+        args = list(args)
+        shift = 0 if is_static else 1  # `self` comes first in a method
+        for i, kind in by_position.items():
+            if i + shift < len(args):
+                args[i + shift] = encode(kind, args[i + shift])
+        value = target(*args)
+        return decode(result, value) if result is not None else value
+
+    call.__name__ = name
+    call.__doc__ = getattr(target, "__doc__", None)
+    setattr(cls, name, staticmethod(call) if is_static else call)
+
+
 # Functions marked @export, by name, for the native side to find.
 _exports = {}
 

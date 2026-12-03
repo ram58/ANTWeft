@@ -196,16 +196,12 @@ pub fn build_wasm(
     color: bool,
     log: Log,
 ) -> Result<BuiltWasm, BuildError> {
-    if let Some(m) = modules.iter().find(|m| m.lang == Lang::Go) {
-        let p = m.path.display().to_string();
-        let why = "Go needs TinyGo to make a Wasm component, which Antweft doesn't drive yet";
-        return Err(BuildError::new(
-            format!("`{p}` can't be built for Wasm yet: {why}"),
-            p,
-            "run without `--wasm`, or move this code to a Rust or C file",
-        ));
+    // Rust and C go through cargo and the Wasm component path; Go files are WASI modules of
+    // their own, built by Go itself.
+    let needs_cargo = modules.iter().any(|m| m.lang != Lang::Go);
+    if needs_cargo {
+        require_target()?;
     }
-    require_target()?;
     let out = root.join(".antweft");
     let ws = out.join("wasm");
     let py_dir = out.join("wasm-py");
@@ -220,6 +216,23 @@ pub fn build_wasm(
         py_dir: py_dir.clone(),
         ..BuiltWasm::default()
     };
+    // Go: each file a WASI module (GOOS=wasip1, //go:wasmexport), with its Python module.
+    for m in modules.iter().filter(|m| m.lang == Lang::Go) {
+        build_go_wasm(root, m, &ws, &py_dir, &mut built)?;
+    }
+    if !needs_cargo {
+        if !modules.is_empty() {
+            log(&format!(
+                "Built {} for Wasm.",
+                modules
+                    .iter()
+                    .map(|m| m.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+        return Ok(built);
+    }
     let mut members = Vec::new();
     let mut jobs = Vec::new();
     let mut search: Vec<String> = Vec::new();
@@ -240,6 +253,8 @@ pub fn build_wasm(
             m
         })
         .collect();
+    // Each C file's generated crate, read as Rust (see below).
+    let mut c_rust: Vec<Module> = Vec::new();
     for m in &c_modules {
         let names = Names::new(&m.name).expect("checked by the caller");
         let Some(zig) = zig else {
@@ -251,14 +266,6 @@ pub fn build_wasm(
         };
         let lib = format!("antweft_c_{}", names.module.replace('-', "_"));
         let dir = ws.join(format!("c-{}", m.name));
-        // A C++ file's classes stay native for now: its extern "C" functions cross.
-        for c in &m.classes {
-            built.left_out.push((
-                m.name.clone(),
-                c.name.clone(),
-                "C++ classes don't cross into Wasm yet".into(),
-            ));
-        }
         // C++ links zig's libc++ for WASI.
         if crate::c::is_cpp(&m.path) && !search.iter().any(|f| f.contains("libc++")) {
             for a in wasi_libcxx(zig, &ws)? {
@@ -268,29 +275,66 @@ pub fn build_wasm(
         }
         // Its functions are renamed `antweft_c_<name>` in the Wasm code: the component exports
         // their plain names itself.
-        let symbols: Vec<String> = m
-            .functions
-            .iter()
-            .map(|f| f.native_name.clone().unwrap_or_else(|| f.name.clone()))
-            .collect();
-        compile_c_for_wasm(root, &m.path, zig, &dir, &lib, &symbols)?;
+        let sym = |f: &antweft_core::Function| f.native_name.clone().unwrap_or_else(|| f.name.clone());
+        let mut symbols: Vec<String> = m.functions.iter().map(sym).collect();
+        // A C++ file's classes: their generated extern "C" functions, built without exceptions.
+        let mut extra = Vec::new();
+        if crate::c::is_cpp(&m.path)
+            && !m.classes.is_empty()
+            && let Some(header) = crate::c::cpp_header(root, &m.path)
+        {
+            let header = root.join(header);
+            let text = std::fs::read_to_string(&header).map_err(|e| BuildError::io(e, &header))?;
+            let classes = crate::cpp::classes(&text);
+            let wrappers = dir.join("classes.cpp");
+            std::fs::create_dir_all(&dir).map_err(|e| BuildError::io(e, &dir))?;
+            write_if_changed(
+                &wrappers,
+                &crate::cpp::cpp_wrappers_no_exceptions(
+                    &header.to_string_lossy().replace('\\', "/"),
+                    &classes,
+                ),
+            )?;
+            extra.push(wrappers);
+            for c in &m.classes {
+                symbols.extend(c.constructor.iter().map(sym));
+                symbols.extend(c.drop.iter().cloned());
+                symbols.extend(c.methods.iter().map(|x| sym(&x.function)));
+                symbols.extend(c.statics.iter().map(sym));
+            }
+        }
+        compile_c_for_wasm(root, &m.path, zig, &dir, &lib, &symbols, &extra)?;
         search.push("-L".into());
         search.push(format!("native={}", dir.display()));
         let user_dir = format!("user-{}", m.name);
         let guest_dir = format!("guest-{}", m.name);
         let src = ws.join(&user_dir).join("lib.rs");
-        write_if_changed(&src, &antweft_gen::c_wasm_user(m, &lib))?;
+        let (text, left) = antweft_gen::c_wasm_user_with_classes(m, &lib);
+        for (name, why) in left {
+            built.left_out.push((m.name.clone(), name, why));
+        }
+        write_if_changed(&src, &text)?;
         write_if_changed(
             &ws.join(&user_dir).join("Cargo.toml"),
             &antweft_gen::user_crate_manifest(&names, &src, false, None),
         )?;
-        let (manifest, guest) = antweft_gen::wasm_guest(&names, m, &user_dir);
+        // The generated crate, read as Rust: its classes become the component's resources.
+        let mut rm = antweft_scan_rust::scan(&m.name, &m.path, &text).map_err(|e| {
+            BuildError::bug(
+                "the generated Rust for a C file doesn't parse",
+                m.path.display().to_string(),
+                e.message,
+            )
+        })?;
+        rm.path = m.path.clone();
+        let (manifest, guest) = antweft_gen::wasm_guest(&names, &rm, &user_dir);
         write_if_changed(&ws.join(&guest_dir).join("Cargo.toml"), &manifest)?;
         write_if_changed(&ws.join(&guest_dir).join("lib.rs"), &guest)?;
         write_if_changed(
             &ws.join(&guest_dir).join("world.wit"),
-            &antweft_gen::wit_world(&names, m),
+            &antweft_gen::wit_world(&names, &rm),
         )?;
+        c_rust.push(rm);
         members.push(user_dir);
         members.push(guest_dir);
     }
@@ -376,7 +420,7 @@ pub fn build_wasm(
     if !output.status.success() {
         return Err(errors::cargo_failure(&parsed, modules, &ws, "antweft_wasm_"));
     }
-    let c_jobs: Vec<(&Module, Names)> = c_modules
+    let c_jobs: Vec<(&Module, Names)> = c_rust
         .iter()
         .map(|m| (m, Names::new(&m.name).expect("checked by the caller")))
         .collect();
@@ -414,6 +458,7 @@ fn compile_c_for_wasm(
     dir: &Path,
     lib: &str,
     symbols: &[String],
+    extra: &[PathBuf],
 ) -> Result<(), BuildError> {
     std::fs::create_dir_all(dir).map_err(|e| BuildError::io(e, dir))?;
     let source = root.join(file);
@@ -434,7 +479,9 @@ fn compile_c_for_wasm(
     // The flags are part of what's built: a function added or removed rebuilds it.
     let stamp = dir.join("flags");
     let flags = renames.iter().chain(&std).cloned().collect::<Vec<_>>().join("\n");
-    if crate::newer_than(&archive, &[&source]) && std::fs::read_to_string(&stamp).is_ok_and(|t| t == flags) {
+    let mut inputs: Vec<&Path> = vec![&source];
+    inputs.extend(extra.iter().map(PathBuf::as_path));
+    if crate::newer_than(&archive, &inputs) && std::fs::read_to_string(&stamp).is_ok_and(|t| t == flags) {
         return Ok(());
     }
     let include = source
@@ -467,25 +514,38 @@ fn compile_c_for_wasm(
         Err(e)
     };
     let s = |p: &Path| p.to_string_lossy().into_owned();
-    run(
-        &[
-            if cpp { "c++".into() } else { "cc".into() },
-            "-target".into(),
-            "wasm32-wasi".into(),
-            "-O2".into(),
-            "-c".into(),
-            format!("-I{}", s(&include)),
-        ]
-        .into_iter()
-        .chain(std)
-        .chain(renames.iter().cloned())
-        .chain([s(&source), "-o".into(), s(&obj)])
-        .collect::<Vec<_>>(),
-        "compiling C for Wasm",
-    )?;
+    // The file, and any generated C++ beside it (a C++ file's class wrappers), into one archive.
+    let mut objs = Vec::new();
+    for (k, src) in std::iter::once(&source).chain(extra).enumerate() {
+        let o = if k == 0 {
+            obj.clone()
+        } else {
+            dir.join(format!("{lib}_{k}.o"))
+        };
+        run(
+            &[
+                if cpp { "c++".into() } else { "cc".into() },
+                "-target".into(),
+                "wasm32-wasi".into(),
+                "-O2".into(),
+                "-c".into(),
+                format!("-I{}", s(&include)),
+            ]
+            .into_iter()
+            .chain(std.iter().cloned())
+            .chain(renames.iter().cloned())
+            .chain([s(src), "-o".into(), s(&o)])
+            .collect::<Vec<_>>(),
+            "compiling C for Wasm",
+        )?;
+        objs.push(s(&o));
+    }
     let _ = std::fs::remove_file(&archive);
     run(
-        &["ar".into(), "rcs".into(), s(&archive), s(&obj)],
+        &["ar".into(), "rcs".into(), s(&archive)]
+            .into_iter()
+            .chain(objs)
+            .collect::<Vec<_>>(),
         "archiving C for Wasm",
     )?;
     write_if_changed(&stamp, &flags)
@@ -551,4 +611,101 @@ fn wasi_libcxx(zig: &[String], ws: &Path) -> Result<Vec<PathBuf>, BuildError> {
         return Err(e);
     }
     Ok(found)
+}
+
+/// A Go file as a WASI module: its package copied beside a generated `main` package of
+/// `//go:wasmexport` wrappers, built by Go (1.24 or newer) for `wasip1`, with its Python module.
+fn build_go_wasm(
+    root: &Path,
+    m: &Module,
+    ws: &Path,
+    py_dir: &Path,
+    built: &mut BuiltWasm,
+) -> Result<(), BuildError> {
+    let shown = m.path.display().to_string();
+    let refuse = |why: &str| {
+        BuildError::new(
+            format!("`{shown}` can't be built for Wasm yet: {why}"),
+            shown.clone(),
+            "run without `--wasm`",
+        )
+    };
+    let text =
+        std::fs::read_to_string(root.join(&m.path)).map_err(|e| BuildError::io(e, &root.join(&m.path)))?;
+    if m.go_mod.is_some() {
+        return Err(refuse("Go module folders don't build for Wasm yet"));
+    }
+    if crate::go::uses_cgo(&text) {
+        return Err(refuse("cgo needs a C toolchain inside Wasm"));
+    }
+    if antweft_core::go_requires(&text).is_ok_and(|r| !r.is_empty()) {
+        return Err(refuse("Go files with dependencies don't build for Wasm yet"));
+    }
+    let (go, version) = crate::go::find_go()?;
+    let mut v = version.split('.').map(|p| p.parse::<u32>().unwrap_or(0));
+    if (v.next().unwrap_or(0), v.next().unwrap_or(0)) < (1, 24) {
+        return Err(BuildError::new(
+            format!("Go {version} can't build `{shown}` for Wasm: `//go:wasmexport` needs Go 1.24 or newer"),
+            shown.clone(),
+            "install a newer Go from https://go.dev/dl",
+        ));
+    }
+    let dir = ws.join(format!("go-{}", m.name));
+    let file = m
+        .path
+        .file_name()
+        .map(|f| f.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    write_if_changed(&dir.join("go.mod"), "module antweft.local/wasmgo\n\ngo 1.24\n")?;
+    write_if_changed(&dir.join("user").join(&file), &text)?;
+    let wasm_name = format!("{}.wasm", m.name);
+    let (main_go, python, left) = antweft_gen::go_wasm(
+        m,
+        m.go_package.as_deref().unwrap_or("user"),
+        "antweft.local/wasmgo/user",
+        &wasm_name,
+    );
+    for (name, why) in left {
+        built.left_out.push((m.name.clone(), name, why));
+    }
+    write_if_changed(&dir.join("main").join("main.go"), &main_go)?;
+    let dest = py_dir.join(&wasm_name);
+    let out = Command::new(&go)
+        .args([
+            "build",
+            "-buildmode=c-shared",
+            "-trimpath",
+            "-buildvcs=false",
+            "-o",
+        ])
+        .arg(&dest)
+        .arg("./main")
+        .current_dir(&dir)
+        .env("GOOS", "wasip1")
+        .env("GOARCH", "wasm")
+        .env("CGO_ENABLED", "0")
+        .env("GOTOOLCHAIN", "local")
+        .env("GOFLAGS", "-mod=mod")
+        .output()
+        .map_err(|e| {
+            BuildError::new(
+                format!("couldn't start go: {e}"),
+                shown.clone(),
+                "run `antweft doctor`",
+            )
+        })?;
+    if !out.status.success() {
+        let mut e = BuildError::new(
+            format!("`{shown}` doesn't build for Wasm"),
+            shown.clone(),
+            "fix the errors shown above, then run this again",
+        );
+        e.details = Some(
+            String::from_utf8_lossy(&out.stderr)
+                .replace(&format!("user/{file}"), &shown)
+                .replace("user\\", ""),
+        );
+        return Err(e);
+    }
+    write_if_changed(&py_dir.join(format!("{}.py", m.name)), &python)
 }

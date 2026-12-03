@@ -15,7 +15,8 @@ mod rust;
 mod stubs;
 mod wasm;
 pub use wasm::{
-    WIT_BINDGEN, c_in_wasm, c_wasm_user, not_in_wasm, wasm_functions, wasm_guest, wasm_python, wit_world,
+    WIT_BINDGEN, c_in_wasm, c_wasm_user, c_wasm_user_with_classes, go_wasm, not_in_wasm, wasm_functions,
+    wasm_guest, wasm_python, wit_world,
 };
 
 pub use exports::exports_library;
@@ -23,7 +24,8 @@ pub use go::{GO_MODULE, go_import_path, go_library_name, go_mod, go_mod_with, go
 pub use pyext::python_extension;
 pub use pyext::python_extension_with;
 pub use rust::{
-    MARKER, cargo_config, remap_arg, shim_crate, shim_crate_on, user_crate_manifest, workspace_manifest,
+    MARKER, cargo_config, remap_arg, shim_crate, shim_crate_on, shim_crate_tokio, user_crate_manifest,
+    workspace_manifest,
 };
 pub use stubs::{STUB_HEADER, stub};
 

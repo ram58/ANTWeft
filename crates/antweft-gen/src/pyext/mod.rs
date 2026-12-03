@@ -236,7 +236,10 @@ PyMODINIT_FUNC PyInit_{}(void) {{
             "aw_RustPanic"
         },
         go_binds(&go_symbols),
-        enum_inits(&all, &names.module) + &record_inits(&all, &names.module) + &class_inits(module),
+        enum_inits(&all, &names.module)
+            + &record_inits(&all, &names.module)
+            + &class_inits(module)
+            + &async_init(module),
     );
     s
 }
@@ -251,6 +254,24 @@ fn go_binds(symbols: &[String]) -> String {
         let _ = writeln!(s, "    if (aw_go_bind(&{sym}, {}) < 0) return NULL;", c_str(sym));
     }
     s
+}
+
+/// Module init code making each `async fn` awaitable: Python gets `async def` wrappers that run
+/// the blocking call on a worker thread (`antweft._make_async`).
+fn async_init(module: &Module) -> String {
+    let names: Vec<&str> = module
+        .functions
+        .iter()
+        .filter(|f| f.is_async && crate::not_built_yet(f).is_none())
+        .map(|f| f.name.as_str())
+        .collect();
+    if names.is_empty() {
+        return String::new();
+    }
+    format!(
+        "    {{\n        PyObject *rt = PyImport_ImportModule(\"antweft\");\n        PyObject *r = rt ? PyObject_CallMethod(rt, \"_make_async\", \"Os\", m, {}) : NULL;\n        Py_XDECREF(rt);\n        if (!r) {{\n            Py_DECREF(m);\n            return NULL;\n        }}\n        Py_DECREF(r);\n    }}\n",
+        c_str(&names.join(" "))
+    )
 }
 
 #[cfg(test)]

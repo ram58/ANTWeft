@@ -495,6 +495,10 @@ pub struct Function {
     /// with `None` it does nothing.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub closes: Option<String>,
+    /// Rust only: an `async fn`. Python awaits it; the call runs it to completion on a worker
+    /// thread, with the GIL released.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub is_async: bool,
 }
 
 impl Function {
@@ -523,6 +527,7 @@ impl Function {
             free_with: None,
             closes: None,
             file: None,
+            is_async: false,
         }
     }
 
@@ -569,7 +574,8 @@ impl Function {
             .filter(|p| !p.out)
             .map(|p| {
                 let none = if p.callback.nullable() { " | None" } else { "" };
-                format!("{}: {}{none}", p.name, p.ty.python())
+                let ty = codec_python(&p.native).unwrap_or_else(|| p.ty.python());
+                format!("{}: {ty}{none}", p.name)
             })
             .collect();
         let ret = self.python_result();
@@ -586,6 +592,9 @@ impl Function {
     /// What Python gets back: the result, or with out-parameters a tuple of the result (unless
     /// it's `None` or a status) and each out value.
     pub fn python_result(&self) -> String {
+        if let Some(t) = self.native_result.as_deref().and_then(codec_python) {
+            return t;
+        }
         let outs: Vec<String> = self
             .params
             .iter()
@@ -603,6 +612,28 @@ impl Function {
             (None, _) => format!("tuple[{}]", outs.join(", ")),
             (Some(o), _) => format!("tuple[{o}, {}]", outs.join(", ")),
         }
+    }
+}
+
+/// The Python type of a C++ list of strings or map, which crosses as a byte payload whose C type
+/// is `aw_codec_<kind>` (see `antweft._codec`): `list[str]`, `dict[str, int]`, ...
+pub fn codec_python(native: &str) -> Option<String> {
+    let at = native.find("aw_codec_")?;
+    let kind: String = native[at + "aw_codec_".len()..]
+        .chars()
+        .take_while(|c| c.is_alphanumeric())
+        .collect();
+    let one = |c: char| match c {
+        's' => "str",
+        'i' => "int",
+        'f' => "float",
+        _ => "bool",
+    };
+    let mut k = kind.chars();
+    match (k.next()?, k.next(), k.next()) {
+        ('l', Some('s'), None) => Some("list[str]".into()),
+        ('m', Some(a), Some(b)) => Some(format!("dict[{}, {}]", one(a), one(b))),
+        _ => None,
     }
 }
 

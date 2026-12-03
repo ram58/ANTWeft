@@ -107,6 +107,20 @@ pub fn shim_crate(names: &Names, module: &Module, user_dir: &str, cdylib: bool) 
         &names.user_crate,
         &format!("../{user_dir}"),
         cdylib,
+        false,
+    )
+}
+
+/// [`shim_crate`] for a file whose dependencies include Tokio: its `async fn`s run on a Tokio
+/// runtime, which Tokio's timers and I/O need.
+pub fn shim_crate_tokio(names: &Names, module: &Module, user_dir: &str, cdylib: bool) -> (String, String) {
+    shim_crate_on(
+        names,
+        module,
+        &names.user_crate,
+        &format!("../{user_dir}"),
+        cdylib,
+        true,
     )
 }
 
@@ -119,8 +133,9 @@ pub fn shim_crate_on(
     package: &str,
     path: &str,
     cdylib: bool,
+    tokio: bool,
 ) -> (String, String) {
-    let manifest = format!(
+    let mut manifest = format!(
         "# {HEADER}\n\
          [package]\n\
          name = {}\n\
@@ -139,6 +154,10 @@ pub fn shim_crate_on(
         quoted(package),
         quoted(path),
     );
+    // Async functions with Tokio: the runtime they run on (cargo unifies it with the file's own).
+    if tokio {
+        manifest.push_str("tokio = { version = \"1\", features = [\"rt-multi-thread\"] }\n");
+    }
 
     let mut lib = format!(
         "//! {HEADER}\n\
@@ -146,6 +165,27 @@ pub fn shim_crate_on(
         module.path.to_string_lossy().replace('\\', "/"),
     );
     lib.push_str(SHIM_PRELUDE);
+    // `async fn`s: run to completion on the calling (worker) thread.
+    if tokio {
+        lib.push_str(
+            "\n/// Runs a future on a Tokio runtime shared by the module's async functions.\n\
+             fn antweft_block_on<F: std::future::Future>(f: F) -> F::Output {\n    \
+             static RT: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();\n    \
+             RT.get_or_init(|| tokio::runtime::Builder::new_multi_thread().enable_all().build().expect(\"a Tokio runtime\"))\n        \
+             .block_on(f)\n}\n",
+        );
+    } else {
+        lib.push_str(
+            "\n/// Runs a future on this thread: polls it, parking until it's woken.\n\
+             fn antweft_block_on<F: std::future::Future>(f: F) -> F::Output {\n    \
+             struct Unpark(std::thread::Thread);\n    \
+             impl std::task::Wake for Unpark {\n        fn wake(self: std::sync::Arc<Self>) {\n            self.0.unpark();\n        }\n    }\n    \
+             let waker = std::task::Waker::from(std::sync::Arc::new(Unpark(std::thread::current())));\n    \
+             let mut cx = std::task::Context::from_waker(&waker);\n    let mut f = std::pin::pin!(f);\n    \
+             loop {\n        if let std::task::Poll::Ready(v) = f.as_mut().poll(&mut cx) {\n            return v;\n        }\n        \
+             std::thread::park();\n    }\n}\n",
+        );
+    }
     lib.push_str(&format!(
         "\n/// Frees a string or bytes value Rust handed to the extension module.\n\
          #[unsafe(no_mangle)]\n\
@@ -1014,6 +1054,12 @@ fn shim_fn(names: &Names, f: &Function, path: &str, target: Target) -> String {
         },
         Target::Static(class) => format!("user::{class}::r#{}({})", f.name, args.join(", ")),
         Target::Method(..) => format!("g_self.r#{}({})", f.name, args.join(", ")),
+    };
+    // An `async fn`: driven to completion here.
+    let call = if f.is_async {
+        format!("antweft_block_on({call})")
+    } else {
+        call
     };
     // An `impl Iterator` result is collected into the list Python gets.
     let call = if f

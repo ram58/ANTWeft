@@ -325,23 +325,42 @@ fn scan_cpp(root: &Path, path: &Path, module: &str, cc: &CCompiler) -> Result<Op
     for k in &classes {
         for (member, line, why) in &k.skipped {
             m.skipped.push(antweft_core::Skipped {
-                name: format!("{}.{member}", k.name),
+                name: if *member == k.name {
+                    k.name.clone()
+                } else {
+                    format!("{}.{member}", k.name)
+                },
                 file: Some(header.clone()),
                 line: *line,
                 reason: why.clone(),
                 hint: None,
             });
         }
-        if k.constructor.is_none() {
+        // (A class template without `instantiate` already says so.)
+        let template = k
+            .skipped
+            .iter()
+            .any(|(_, _, why)| why.starts_with("a class template"));
+        if k.constructor.is_none() && !template {
+            let abstract_class = k.skipped.iter().any(|(_, _, why)| why.contains("pure virtual"));
             m.skipped.push(antweft_core::Skipped {
                 name: k.name.clone(),
                 file: Some(header.clone()),
                 line: k.line,
-                reason: format!(
-                    "`{}` has no public constructor Python can call (with C-typed parameters)",
-                    k.name
-                ),
-                hint: Some("add a public constructor taking numbers, bool or pointers".into()),
+                reason: if abstract_class {
+                    format!(
+                        "`{}` is abstract (it has pure virtual functions); classes deriving from it cross",
+                        k.name
+                    )
+                } else {
+                    format!(
+                        "`{}` has no public constructor Python can call (with C-typed parameters)",
+                        k.name
+                    )
+                },
+                hint: (!abstract_class).then(|| {
+                    "add a public constructor taking numbers, bool, strings, vectors or pointers".into()
+                }),
             });
         }
     }
@@ -498,7 +517,7 @@ fn print_human(out: &Output) {
 
     for m in &out.modules {
         println!("{} → import {}", project::display(&m.path), m.name);
-        if m.functions.is_empty() && m.skipped.is_empty() {
+        if m.functions.is_empty() && m.skipped.is_empty() && m.classes.is_empty() {
             match m.lang {
                 Lang::Rust => println!("  (no `pub fn` found; only top-level `pub fn` items are exported)"),
                 Lang::C => println!("  (no functions found; `static` functions aren't exported)"),

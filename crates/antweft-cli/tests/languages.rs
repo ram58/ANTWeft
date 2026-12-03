@@ -551,7 +551,7 @@ fn the_wasm_example_matches_the_native_one() {
     std::fs::write(
         dir.join("main.py"),
         "import calc\nprint(calc.add(40, 2), calc.widen(5), calc.count(9), calc.mean(1.0, 2.0))\n\
-         print(calc.is_even(4), calc.text_len('h\u{e9}llo'), calc.greeting(), calc.shout('wasm'))\n",
+         print(calc.is_even(4), calc.text_len('h\u{e9}llo'), calc.greeting(), calc.shout('wasm'), calc.total([1, 2, 3]))\n",
     )
     .unwrap();
     std::fs::remove_file(dir.join("fast.rs")).unwrap();
@@ -561,22 +561,25 @@ fn the_wasm_example_matches_the_native_one() {
     assert_eq!(code, Some(0), "{err}");
     assert_eq!(wasm, native, "Wasm and native differ: {err}");
     assert!(
-        native.contains("42 15 10 1.5\nTrue 6 hello from C WASM!"),
+        native.contains("42 15 10 1.5\nTrue 6 hello from C WASM! 6"),
         "{native}"
     );
-    assert!(err.contains("`calc.total` isn't in the Wasm build"), "{err}");
+    assert!(!err.contains("isn't in the Wasm build"), "{err}");
 
     std::fs::write(
         dir.join("gox.go"),
         "package gox\n\n// One is 1.\nfunc One() int64 { return 1 }\n",
     )
     .unwrap();
-    let (code, _, err) = output(&["run", "--wasm", "--yes", "main.py"]);
-    assert_eq!(code, Some(1), "{err}");
-    assert!(
-        err.contains("`gox.go` can't be built for Wasm yet: Go needs TinyGo"),
-        "{err}"
-    );
+    // A Go file builds for Wasm beside the C one.
+    std::fs::write(
+        dir.join("main.py"),
+        "import calc, gox\nprint(calc.add(1, 2), gox.One())\n",
+    )
+    .unwrap();
+    let (code, out, err) = output(&["run", "--wasm", "--yes", "main.py"]);
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(out.trim(), "3 1", "{err}");
 }
 
 /// Cross-language scenario 3 (tests/gate/cross-language-3): stages 1 to 4 pass;
@@ -1408,4 +1411,209 @@ fn wasm_carries_classes_callbacks_and_cpp() {
     }
     let (_, calc, _) = output(&["run", "--wasm", "--yes", "calc_main.py"]);
     assert!(calc.contains("55 8 2.0"), "{calc}");
+}
+
+/// A Rust `async fn` is awaitable from Python: calls run concurrently on worker threads (the GIL
+/// released), one may await another, and with Tokio among the file's dependencies its timers
+/// work. The stub says `async def`.
+#[test]
+fn rust_async_functions_are_awaitable() {
+    let dir = temp_project(
+        "rust-async",
+        &[
+            (
+                "net.rs",
+                "/// Waits, then doubles.\npub async fn slow_double(x: i64, ms: u64) -> i64 {\n\
+                 \x20   std::thread::sleep(std::time::Duration::from_millis(ms));\n    2 * x\n}\n\n\
+                 /// Awaits another.\npub async fn chain(text: String) -> String {\n\
+                 \x20   let n = slow_double(text.len() as i64, 1).await;\n    format!(\"{text}:{n}\")\n}\n",
+            ),
+            (
+                "main.py",
+                "import asyncio, inspect, time, net\n\nasync def main():\n    t = time.perf_counter()\n\
+                 \x20   r = await asyncio.gather(*(net.slow_double(i, 200) for i in range(4)))\n\
+                 \x20   print(r, time.perf_counter() - t < 0.6, await net.chain('abc'))\n\n\
+                 print(inspect.iscoroutinefunction(net.slow_double))\nasyncio.run(main())\n",
+            ),
+        ],
+    );
+    let (code, text) = run_in(&dir, &["run", "main.py"], &[]);
+    assert_eq!(code, Some(0), "{text}");
+    assert!(text.contains("True\n[0, 2, 4, 6] True abc:6"), "{text}");
+    let stub = std::fs::read_to_string(dir.join("typings/net.pyi")).unwrap();
+    assert!(
+        stub.contains("async def slow_double(x: int, ms: int) -> int:"),
+        "{stub}"
+    );
+    if !network("rust_async_functions_are_awaitable (tokio)") {
+        return;
+    }
+    std::fs::write(
+        dir.join("tk.rs"),
+        "//! ```cargo\n//! [dependencies]\n//! tokio = { version = \"1\", features = [\"time\"] }\n//! ```\n\n\
+         /// Sleeps on Tokio's timer.\npub async fn nap(ms: u64) -> u64 {\n\
+         \x20   tokio::time::sleep(std::time::Duration::from_millis(ms)).await;\n    ms\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("main.py"),
+        "import asyncio, tk\nprint(asyncio.run(tk.nap(20)))\n",
+    )
+    .unwrap();
+    let (code, text) = run_in(&dir, &["run", "main.py"], &[]);
+    assert_eq!(code, Some(0), "{text}");
+    assert!(text.lines().any(|l| l == "20"), "{text}");
+}
+
+/// C++ inheritance (a derived class gets its public base's methods; virtual calls dispatch to
+/// the derived class) and class templates instantiated by `antweft: instantiate`; an abstract
+/// base and an un-instantiated template are explained.
+#[test]
+fn cpp_inheritance_and_templates() {
+    let dir = temp_project(
+        "cpp-templates",
+        &[
+            (
+                "geo.hpp",
+                "#pragma once\n#include <cstdint>\n#include <string>\n#include <vector>\n\n/// Any shape.\nclass Shape {\npublic:\n    virtual ~Shape() = default;\n    virtual double area() const = 0;\n    std::string describe() const { return \"a shape of area \" + std::to_string((int64_t)area()); }\n    int64_t sides() const { return sides_; }\nprotected:\n    int64_t sides_ = 0;\n};\n\n/// A square.\nclass Square : public Shape {\npublic:\n    explicit Square(double side) : side_(side) { sides_ = 4; }\n    double area() const override { return side_ * side_; }\nprivate:\n    double side_;\n};\n\n/// A stack of values.\n// antweft: instantiate Stack<int64_t> as IntStack, Stack<double> as FloatStack\ntemplate <typename T>\nclass Stack {\npublic:\n    Stack() {}\n    void push(T v) { items_.push_back(v); }\n    T pop() { T v = items_.back(); items_.pop_back(); return v; }\n    int64_t size() const { return (int64_t)items_.size(); }\n    std::vector<T> items() const { return items_; }\nprivate:\n    std::vector<T> items_;\n};\n\ntemplate <typename K>\nclass Plain {\npublic:\n    Plain() {}\n};\n",
+            ),
+            ("geo.cpp", "#include \"geo.hpp\"\n"),
+            (
+                "main.py",
+                "from geo import Square, IntStack, FloatStack\ns = Square(3.0)\nprint(s.area(), s.sides(), s.describe())\ni = IntStack()\ni.push(1); i.push(2); i.push(3)\nprint(i.pop(), i.size(), i.items())\nf = FloatStack()\nf.push(1.5)\nprint(f.items())\n",
+            ),
+        ],
+    );
+    let (code, text) = run_in(&dir, &["run", "main.py"], &[]);
+    assert_eq!(code, Some(0), "{text}");
+    assert!(
+        text.contains("9.0 4 a shape of area 9\n3 2 [1, 2]\n[1.5]"),
+        "{text}"
+    );
+    let (_, check) = run_in(&dir, &["check"], &[]);
+    for want in [
+        "class Square(side: float)",
+        "describe() -> str",
+        "class IntStack()",
+        "items() -> list[float]",
+        "`Shape` is abstract",
+        "a class template; add `// antweft: instantiate Plain<int64_t> as PlainI64`",
+    ] {
+        assert!(check.contains(want), "missing {want:?}: {check}");
+    }
+}
+
+/// C++ `std::vector<std::string>`, `std::map` and `std::unordered_map` cross as `list[str]` and
+/// `dict`, in and out of methods and static functions; `check` and the stubs show those types.
+#[test]
+fn cpp_maps_and_string_lists() {
+    let dir = temp_project(
+        "cpp-maps",
+        &[
+            (
+                "index.hpp",
+                "#pragma once\n#include <cstdint>\n#include <map>\n#include <string>\n#include <unordered_map>\n#include <vector>\n\n/// Word counts.\nclass WordIndex {\npublic:\n    WordIndex() {}\n    void add_all(const std::vector<std::string> &words);\n    std::map<std::string, int64_t> counts() const;\n    std::vector<std::string> words() const;\n    void set_weights(const std::unordered_map<std::string, double> &w);\n    double weight_of(const std::string &word) const;\n    static std::map<int64_t, bool> parity(const std::vector<std::string> &nums);\nprivate:\n    std::map<std::string, int64_t> counts_;\n    std::unordered_map<std::string, double> weights_;\n};\n",
+            ),
+            (
+                "index.cpp",
+                "#include \"index.hpp\"\nvoid WordIndex::add_all(const std::vector<std::string> &words) { for (const auto &w : words) counts_[w]++; }\nstd::map<std::string, int64_t> WordIndex::counts() const { return counts_; }\nstd::vector<std::string> WordIndex::words() const { std::vector<std::string> v; for (auto &kv : counts_) v.push_back(kv.first); return v; }\nvoid WordIndex::set_weights(const std::unordered_map<std::string, double> &w) { weights_ = w; }\ndouble WordIndex::weight_of(const std::string &word) const { auto it = weights_.find(word); return it == weights_.end() ? 0.0 : it->second; }\nstd::map<int64_t, bool> WordIndex::parity(const std::vector<std::string> &nums) { std::map<int64_t, bool> m; for (auto &s : nums) { int64_t n = std::stoll(s); m[n] = n % 2 == 0; } return m; }\n",
+            ),
+            (
+                "main.py",
+                "from index import WordIndex\nw = WordIndex()\nw.add_all([\"tea\", \"jam\", \"tea\", \"h\u{e9}llo\"])\nprint(w.counts(), w.words())\nw.set_weights({\"tea\": 1.5, \"jam\": 0.5})\nprint(w.weight_of(\"tea\"), w.weight_of(\"x\"), WordIndex.parity([\"1\", \"2\", \"10\"]))\n",
+            ),
+        ],
+    );
+    let (code, text) = run_in(&dir, &["run", "main.py"], &[]);
+    assert_eq!(code, Some(0), "{text}");
+    assert!(
+        text.contains("{'h\u{e9}llo': 1, 'jam': 1, 'tea': 2} ['h\u{e9}llo', 'jam', 'tea']\n1.5 0.0 {1: False, 2: True, 10: True}"),
+        "{text}"
+    );
+    let (_, check) = run_in(&dir, &["check"], &[]);
+    assert!(
+        check.contains("static parity(nums: list[str]) -> dict[int, bool]"),
+        "{check}"
+    );
+    assert!(
+        check.contains("set_weights(w: dict[str, float]) -> None"),
+        "{check}"
+    );
+    let stub = std::fs::read_to_string(dir.join("typings/index.pyi")).unwrap();
+    assert!(stub.contains("def counts(self) -> dict[str, int]:"), "{stub}");
+}
+
+/// A C++ class crosses into Wasm as a component resource (strings, numbers and number lists,
+/// statics, `with`), printing what the native build prints.
+#[test]
+fn cpp_classes_in_wasm() {
+    let dir = temp_project(
+        "cpp-class-wasm",
+        &[
+            (
+                "shop.hpp",
+                "#pragma once\n#include <cstdint>\n#include <string>\n#include <vector>\n\n/// A basket of priced items.\nclass Basket {\npublic:\n    explicit Basket(const std::string &owner);\n    void add(const std::string &item, double price);\n    double total() const;\n    int64_t count() const;\n    std::string owner() const;\n    std::vector<double> prices() const;\n    static int64_t made();\nprivate:\n    std::string owner_;\n    std::vector<std::string> items_;\n    std::vector<double> prices_;\n};\n",
+            ),
+            (
+                "shop.cpp",
+                "#include \"shop.hpp\"\nstatic int64_t made_ = 0;\nBasket::Basket(const std::string &owner) : owner_(owner) { made_++; }\nvoid Basket::add(const std::string &item, double price) { items_.push_back(item); prices_.push_back(price); }\ndouble Basket::total() const { double t = 0; for (double p : prices_) t += p; return t; }\nint64_t Basket::count() const { return (int64_t)items_.size(); }\nstd::string Basket::owner() const { return owner_; }\nstd::vector<double> Basket::prices() const { return prices_; }\nint64_t Basket::made() { return made_; }\n",
+            ),
+            (
+                "main.py",
+                "from shop import Basket\nb = Basket(\"ann\")\nb.add(\"tea\", 2.5)\nb.add(\"jam\", 4.0)\nprint(b.owner(), b.count(), b.total(), b.prices(), Basket.made())\nwith Basket(\"bo\") as c:\n    c.add(\"x\", 1.0)\n    print(c.total())\n",
+            ),
+        ],
+    );
+    let output = |args: &[&str]| {
+        let _machine = shared_machine();
+        let out = Command::new(env!("CARGO_BIN_EXE_antweft"))
+            .args(args)
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        (out.status.code(), stdout(&out), stderr(&out))
+    };
+    let (code, native, err) = output(&["run", "main.py"]);
+    assert_eq!(code, Some(0), "{err}");
+    let (code, wasm, err) = output(&["run", "--wasm", "--yes", "main.py"]);
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(wasm, native, "{err}");
+    assert!(wasm.contains("ann 2 6.5 [2.5, 4.0] 1\n1.0"), "{wasm}");
+}
+
+/// A Go file runs in Wasm as a WASI module built by Go itself (`//go:wasmexport`): numbers,
+/// bools and strings cross, a panic raises `GoPanic` and the next call still works.
+#[test]
+fn go_in_wasm() {
+    let dir = temp_project(
+        "go-wasm",
+        &[
+            (
+                "textkit.go",
+                "package textkit\n\nimport \"strings\"\n\n// Shout upper-cases s and adds \"!\".\nfunc Shout(s string) string { return strings.ToUpper(s) + \"!\" }\n\n// Add adds two numbers.\nfunc Add(a, b int64) int64 { return a + b }\n\n// Half halves x.\nfunc Half(x float64) float64 { return x / 2 }\n\n// IsLong says whether s has more than n bytes.\nfunc IsLong(s string, n int) bool { return len(s) > n }\n\n// Boom panics.\nfunc Boom() { panic(\"boom\") }\n",
+            ),
+            (
+                "main.py",
+                "import antweft\nfrom textkit import Shout, Add, Half, IsLong, Boom\nprint(Shout(\"h\\u00e9llo\"), Add(40, 2), Half(3.0), IsLong(\"abc\", 2), IsLong(\"\", 0), Shout(\"\"))\ntry:\n    Boom()\nexcept Exception as e:\n    print(type(e).__name__)\nprint(Add(1, 1))\n",
+            ),
+        ],
+    );
+    let output = |args: &[&str]| {
+        let _machine = shared_machine();
+        let out = Command::new(env!("CARGO_BIN_EXE_antweft"))
+            .args(args)
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        (out.status.code(), stdout(&out), stderr(&out))
+    };
+    let (code, native, err) = output(&["run", "main.py"]);
+    assert_eq!(code, Some(0), "{err}");
+    let (code, wasm, err) = output(&["run", "--wasm", "--yes", "main.py"]);
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(wasm, native, "{err}");
+    assert!(
+        wasm.contains("H\u{c9}LLO! 42 1.5 True False !\nGoPanic\n2"),
+        "{wasm}"
+    );
 }

@@ -1012,6 +1012,12 @@ fn is_length_name(name: &str) -> bool {
 
 const BYTE_POINTEES: &[&str] = &["void", "uint8_t", "unsigned char", "int8_t", "signed char"];
 
+/// A pointer to bytes: the usual byte types, and the payload types Antweft's own C++ wrappers
+/// use for lists of strings and maps (`aw_codec_*`, each a `uint8_t`).
+fn is_byte_pointee(base: &str) -> bool {
+    BYTE_POINTEES.contains(&base) || base.starts_with("aw_codec_")
+}
+
 /// Map a C signature onto the type core, or say why it can't be.
 fn map(
     sig: &CSig,
@@ -1038,19 +1044,18 @@ fn map(
     // A returned array: `T *f(..., size_t *out_len)`, its length written through the last
     // parameter. That parameter isn't a Python one. `T` is a number, or a
     // struct or an enum.
-    let ret_item =
-        (sig.ret.pointers == 1 && !BYTE_POINTEES.contains(&sig.ret.base.as_str()) && sig.ret.base != "char")
-            .then(|| match scalar(&sig.ret.base, long_bits, &mut Vec::new()) {
-                Some(Ok(t)) => Some(t),
-                Some(Err(_)) => None,
-                None => match types.resolve(&sig.ret.base, long_bits, &mut Vec::new(), &mut Vec::new()) {
-                    Some(Ok(t @ (Type::Record(_) | Type::Enum(_)))) => Some(t),
-                    _ => None,
-                },
-            })
-            .flatten();
+    let ret_item = (sig.ret.pointers == 1 && !is_byte_pointee(&sig.ret.base) && sig.ret.base != "char")
+        .then(|| match scalar(&sig.ret.base, long_bits, &mut Vec::new()) {
+            Some(Ok(t)) => Some(t),
+            Some(Err(_)) => None,
+            None => match types.resolve(&sig.ret.base, long_bits, &mut Vec::new(), &mut Vec::new()) {
+                Some(Ok(t @ (Type::Record(_) | Type::Enum(_)))) => Some(t),
+                _ => None,
+            },
+        })
+        .flatten();
     // `uint8_t *f(..., size_t *out_len)`: bytes.
-    let ret_bytes = sig.ret.pointers == 1 && BYTE_POINTEES.contains(&sig.ret.base.as_str());
+    let ret_bytes = sig.ret.pointers == 1 && is_byte_pointee(&sig.ret.base);
     let result_len = (ret_item.is_some() || ret_bytes).then_some(()).and_then(|_| {
         let last = sig.params.last()?;
         let name = last.name.as_deref()?;
@@ -1178,7 +1183,7 @@ fn map(
         });
         let one_level_const = p.ty.pointers == 1 && p.ty.is_const;
         let is_text = one_level_const && p.ty.base == "char";
-        let is_bytes = one_level_const && BYTE_POINTEES.contains(&p.ty.base.as_str());
+        let is_bytes = one_level_const && is_byte_pointee(&p.ty.base);
         if is_text || (is_bytes && next_len.is_some()) {
             let ty = if is_text { Type::String } else { Type::Bytes };
             let mut param = Param::new(pname, ty, shown);
@@ -1347,7 +1352,7 @@ fn map(
         }
         let why = if p.ty.pointers == 1
             && !p.ty.is_const
-            && (p.ty.base == "char" || BYTE_POINTEES.contains(&p.ty.base.as_str()))
+            && (p.ty.base == "char" || is_byte_pointee(&p.ty.base))
         {
             (
                 format!("parameter `{pname}` is `{shown}`, a buffer the function may write to"),
@@ -1905,7 +1910,7 @@ fn pair_buffer_destructors(m: &mut Module, defs: &BTreeMap<String, CSig>) {
                 && d.params.len() == 1
                 && d.params[0].ty.pointers == 1
                 && !d.params[0].ty.is_const
-                && BYTE_POINTEES.contains(&d.params[0].ty.base.as_str())
+                && is_byte_pointee(&d.params[0].ty.base)
                 && destructor_named(&d.name)
         })
         .collect();

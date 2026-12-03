@@ -18,7 +18,7 @@ fn count_chars(s: &str) -> u64 {
     s.chars().count() as u64
 }
 
-// M2 step 3 reference: the usual PyO3 way to take and return lists.
+// Reference: the usual PyO3 way to take and return lists.
 #[pyfunction]
 fn sum_list(v: Vec<i64>) -> i64 {
     v.iter().sum()
@@ -34,7 +34,7 @@ fn total(xs: Vec<f64>) -> f64 {
     xs.iter().sum()
 }
 
-// M2 step 4 reference: the usual PyO3 way to take a buffer of f64 without copying.
+// Reference: the usual PyO3 way to take a buffer of f64 without copying.
 #[pyfunction]
 fn total_buf(py: Python<'_>, xs: PyBuffer<f64>) -> PyResult<f64> {
     let cells = xs
@@ -43,7 +43,7 @@ fn total_buf(py: Python<'_>, xs: PyBuffer<f64>) -> PyResult<f64> {
     Ok(cells.iter().map(|c| c.get()).sum())
 }
 
-// M2 step 6 reference: the usual PyO3 record.
+// Reference: the usual PyO3 record.
 #[pyclass(frozen, get_all)]
 struct Point {
     x: f64,
@@ -68,7 +68,7 @@ fn norm(p: PyRef<'_, Point>) -> f64 {
     (p.x * p.x + p.y * p.y).sqrt()
 }
 
-// M3 step 4 reference: the usual PyO3 class.
+// Reference: the usual PyO3 class.
 #[pyclass]
 struct Counter {
     n: i64,
@@ -91,7 +91,7 @@ impl Counter {
     }
 }
 
-// M3 step 6 reference: the usual PyO3 maps.
+// Reference: the usual PyO3 maps.
 #[pyfunction]
 fn dict_total(m: std::collections::HashMap<String, i64>) -> i64 {
     m.values().sum()
@@ -102,7 +102,7 @@ fn dict_make(n: usize) -> std::collections::HashMap<String, i64> {
     (0..n).map(|i| (format!("k{i}"), i as i64)).collect()
 }
 
-/// M4 step 2's reference: call a Python function for each item, holding the GIL.
+/// Reference: call a Python function for each item, holding the GIL.
 #[pyfunction]
 fn apply(xs: Vec<i64>, f: Bound<'_, PyAny>) -> PyResult<Vec<i64>> {
     xs.into_iter().map(|x| f.call1((x,))?.extract()).collect()

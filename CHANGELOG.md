@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+### New since the last notes
+- **Async Rust**: a `pub async fn` is awaitable from Python (it runs on a worker thread with the GIL released);
+  a crate naming Tokio gets a Tokio runtime. The stubs show `async def`.
+- **C++ inheritance**: a class carries the public methods of its public base classes; virtual calls reach the
+  derived class.
+- **C++ class templates**: `// antweft: instantiate Stack<int64_t> as IntStack, Stack<double> as FloatStack`.
+- **C++ maps and string lists**: `std::map`, `std::unordered_map` and `std::vector<std::string>` cross as `dict` and
+  `list[str]`, in and out of methods and static functions.
+- **C++ classes in Wasm**: they become component resources, matching the native build.
+- **Go in Wasm**: a Go file (Go 1.24 or newer) is built by Go itself as a WASI module; numbers, bools and strings
+  cross, and a panic raises `antweft.GoPanic`. No TinyGo needed.
+- C functions taking or returning number lists now cross into Wasm too.
+
 ### C++ and Rust, deeper
 - **C++ classes** take and return `std::string`, `std::string_view` and `std::vector` of numbers, `const T&` of
   numbers, have static member functions, and map `==`, `!=`, `<`, `<=`, `>`, `>=`, `+`, `-`, `*`, `/` to Python's
