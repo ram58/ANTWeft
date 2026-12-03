@@ -1011,12 +1011,12 @@ fn cpp_classes_are_python_classes() {
         &[
             (
                 "counter.hpp",
-                "#pragma once\n#include <cstdint>\n#include <string>\n\n\
+                "#pragma once\n#include <cstdint>\n#include <map>\n#include <string>\n\n\
                  /// Counts up.\nclass Counter {\npublic:\n    explicit Counter(int64_t start);\n    ~Counter();\n\
                  \x20   /// Adds and returns the total.\n    int64_t add(int64_t by);\n    int64_t total() const { return n_; }\n\
                  \x20   double half() const;\n    int64_t fail(int64_t x);\n    void rename(const std::string &s);\n\
                  private:\n    int64_t n_;\n};\n\n\
-                 class NoCtor {\npublic:\n    NoCtor(const std::string &s);\n    int32_t x() const;\n};\n\n\
+                 class NoCtor {\npublic:\n    NoCtor(const std::map<int, int> &m);\n    int32_t x() const;\n};\n\n\
                  #ifdef __cplusplus\nextern \"C\" {\n#endif\nint64_t live_counters(void);\n#ifdef __cplusplus\n}\n#endif\n",
             ),
             (
@@ -1026,7 +1026,7 @@ fn cpp_classes_are_python_classes() {
                  int64_t Counter::add(int64_t by) { n_ += by; return n_; }\ndouble Counter::half() const { return n_ / 2.0; }\n\
                  int64_t Counter::fail(int64_t x) { if (x < 0) throw std::runtime_error(\"negative\"); return x; }\n\
                  void Counter::rename(const std::string &) {}\n\
-                 NoCtor::NoCtor(const std::string &) {}\nint32_t NoCtor::x() const { return 1; }\n\
+                 NoCtor::NoCtor(const std::map<int, int> &) {}\nint32_t NoCtor::x() const { return 1; }\n\
                  extern \"C\" int64_t live_counters(void) { return live; }\n",
             ),
             (
@@ -1053,11 +1053,10 @@ fn cpp_classes_are_python_classes() {
     let (code, check) = run_in(&dir, &["check"], &[]);
     assert_eq!(code, Some(0), "{check}");
     for want in [
-        "class Counter(start: int)   (counter.hpp:6)",
+        "class Counter(start: int)   (counter.hpp:7)",
         "add(by: int) -> int (changes it)",
         "total() -> int (reads it)",
-        "Counter.rename",
-        "isn't a C type",
+        "rename(s: str) -> None (changes it)",
         "NoCtor",
         "has no public constructor",
     ] {
@@ -1161,4 +1160,40 @@ fn cross_language_scenarios_eject_and_run_the_same() {
         assert_eq!(steady(&stdout(&got)), steady(&native), "scenario {n}");
         assert!(!steady(&native).is_empty());
     }
+}
+
+/// C++ beyond C types: std::string and std::string_view, std::vector of numbers in and out,
+/// const references, static member functions, and operators between objects of the class.
+#[test]
+fn cpp_strings_vectors_statics_and_operators() {
+    let dir = temp_project(
+        "cpp-deep",
+        &[
+            (
+                "doc.hpp",
+                "#pragma once\n#include <cstdint>\n#include <string>\n#include <vector>\n\n/// A document with a title and some numbers.\nclass Doc {\npublic:\n    Doc(const std::string &title, std::vector<double> xs);\n    std::string title() const;\n    const std::string &label() const;\n    std::vector<int64_t> lengths(std::string_view text) const;\n    double scale(const double &by);\n    std::vector<double> values() const;\n    static int64_t made();\n    bool operator==(const Doc &o) const;\n    bool operator<(const Doc &o) const;\n    Doc operator+(const Doc &o) const;\nprivate:\n    std::string title_;\n    std::string label_;\n    std::vector<double> xs_;\n};\n",
+            ),
+            (
+                "doc.cpp",
+                "#include \"doc.hpp\"\n#include <sstream>\nstatic int64_t count = 0;\nDoc::Doc(const std::string &title, std::vector<double> xs) : title_(title), label_(\"[\" + title + \"]\"), xs_(std::move(xs)) { count++; }\nstd::string Doc::title() const { return title_; }\nconst std::string &Doc::label() const { return label_; }\nstd::vector<int64_t> Doc::lengths(std::string_view text) const {\n    std::vector<int64_t> out; std::istringstream in{std::string(text)}; std::string w;\n    while (in >> w) out.push_back((int64_t)w.size());\n    return out;\n}\ndouble Doc::scale(const double &by) { for (auto &x : xs_) x *= by; return xs_.empty() ? 0 : xs_[0]; }\nstd::vector<double> Doc::values() const { return xs_; }\nint64_t Doc::made() { return count; }\nbool Doc::operator==(const Doc &o) const { return title_ == o.title_; }\nbool Doc::operator<(const Doc &o) const { return title_ < o.title_; }\nDoc Doc::operator+(const Doc &o) const { std::vector<double> v = xs_; v.insert(v.end(), o.xs_.begin(), o.xs_.end()); return Doc(title_ + o.title_, v); }\n",
+            ),
+            (
+                "main.py",
+                "from doc import Doc\nd = Doc('h\u{e9}llo', [1.5, 2.0])\n\
+                 print(d.title(), d.label(), d.lengths('one three five'), d.scale(2.0), d.values(), Doc.made())\n\
+                 a, b = Doc('a', [1.0]), Doc('b', [2.0])\nc = a + b\n\
+                 print(a == Doc('a', []), a == b, a < b, b < a, a == 5, c.title(), c.values())\n",
+            ),
+        ],
+    );
+    let (code, text) = run_in(&dir, &["run", "main.py"], &[]);
+    assert_eq!(code, Some(0), "{text}");
+    assert!(
+        text.contains("h\u{e9}llo [h\u{e9}llo] [3, 5, 4] 3.0 [3.0, 4.0] 1"),
+        "{text}"
+    );
+    assert!(
+        text.contains("True False True False False ab [1.0, 2.0]"),
+        "{text}"
+    );
 }

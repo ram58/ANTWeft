@@ -10,12 +10,75 @@ use std::fmt::Write;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CppMethod {
     pub name: String,
-    pub ret: String,
-    /// (C type, parameter name)
-    pub params: Vec<(String, String)>,
+    pub ret: CppType,
+    /// (type, parameter name)
+    pub params: Vec<(CppType, String)>,
     pub is_const: bool,
+    /// A static member function: `Class.name(...)` in Python, no object.
+    pub is_static: bool,
     pub line: usize,
     pub doc: Vec<String>,
+}
+
+/// A parameter or result type as it crosses: each has a C shape the C scanner reads, and the
+/// generated C++ converts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CppType {
+    /// Nothing (a `void` result).
+    Void,
+    /// A C type (`int64_t`, `const float *`), or a `const T&` of a number, passed by value.
+    C(String),
+    /// `std::string`, `const std::string&` or `std::string_view`: a Python str.
+    Str,
+    /// `std::vector<T>` (or `const std::vector<T>&`) of a number type: a Python list.
+    Vec(String),
+    /// The class itself: a `const T&` parameter (an object Python passes) or a `T` result (a new
+    /// object, copied).
+    Object,
+}
+
+impl CppType {
+    /// What C++ code wrote, as it crosses; `None` when it doesn't (yet).
+    fn parse(t: &str) -> Option<CppType> {
+        let t = t
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .replace(" &", "&")
+            .replace(" >", ">");
+        if t.is_empty() || t == "void" {
+            return Some(CppType::Void);
+        }
+        if t.contains("&&") {
+            return None;
+        }
+        let by_ref = t.ends_with('&');
+        let is_const = t.starts_with("const ");
+        let base = t
+            .trim_end_matches('&')
+            .trim_start_matches("const ")
+            .trim()
+            .to_string();
+        let plain = base.trim_start_matches("std::");
+        if plain == "string" || plain == "string_view" {
+            // A non-const reference would be an output Python can't see.
+            return (!by_ref || is_const).then_some(CppType::Str);
+        }
+        if let Some(inner) = plain.strip_prefix("vector<").and_then(|r| r.strip_suffix('>')) {
+            let inner = inner.trim();
+            return (c_type_ok(inner)
+                && !inner.contains('*')
+                && inner != "void"
+                && inner != "bool"
+                && (!by_ref || is_const))
+                .then(|| CppType::Vec(inner.to_string()));
+        }
+        if by_ref {
+            // `const int64_t&`: the value; a non-const reference is an output, not crossing yet.
+            return (is_const && c_type_ok(&base) && !base.contains('*')).then_some(CppType::C(base));
+        }
+        c_type_ok(&t).then_some(CppType::C(t))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -162,20 +225,6 @@ fn c_type_ok(t: &str) -> bool {
         && t.replace('*', " * ")
             .split_whitespace()
             .all(|w| w == "*" || C_WORDS.contains(&w))
-}
-
-/// `const float* data` → ("const float*", "data"); `int` → ("int", "").
-fn split_param(p: &str) -> (String, String) {
-    let p = p.split('=').next().unwrap_or(p).trim();
-    let spaced = p.replace('*', " * ");
-    let words: Vec<&str> = spaced.split_whitespace().collect();
-    match words.last() {
-        Some(last) if words.len() > 1 && *last != "*" && !C_WORDS.contains(last) => {
-            let ty = words[..words.len() - 1].join(" ").replace(" *", "*");
-            (ty, last.to_string())
-        }
-        _ => (words.join(" ").replace(" *", "*"), String::new()),
-    }
 }
 
 fn split_top(s: &str) -> Vec<&str> {
@@ -415,32 +464,63 @@ fn member(out: &mut [CppClass], decl: &str, line: usize, public: bool, original:
     let before = decl[..open].trim();
     let params_text = &decl[open + 1..close.max(open + 1)];
     let after = decl.get(close + 1..).unwrap_or("").trim();
-    let name = before
-        .rsplit(' ')
-        .next()
-        .unwrap_or(before)
-        .trim_start_matches(['*', '&'])
-        .to_string();
-    let skip = |class: &mut CppClass, why: &str| class.skipped.push((name.clone(), line, why.to_string()));
-    if name.starts_with('~') || before.contains("operator") {
-        return; // the destructor is the free function; operators don't cross
+    let last = before.rsplit(' ').next().unwrap_or(before);
+    let name = last.trim_start_matches(['*', '&']).to_string();
+    if name.starts_with('~') {
+        return; // the destructor is the free function
     }
+    // `bool operator==(const T &o) const`: Python's `==`, for two objects of this class.
+    let operator = before
+        .find("operator")
+        .map(|i| before[i + "operator".len()..].trim().to_string());
+    let name = match operator.as_deref() {
+        None => name,
+        Some(op) => {
+            let dunder = match op {
+                "==" => "__eq__",
+                "!=" => "__ne__",
+                "<" => "__lt__",
+                "<=" => "__le__",
+                ">" => "__gt__",
+                ">=" => "__ge__",
+                "+" => "__add__",
+                "-" => "__sub__",
+                "*" => "__mul__",
+                "/" => "__truediv__",
+                _ => "",
+            };
+            let one_param = split_top(params_text)
+                .iter()
+                .filter(|p| !p.trim().is_empty())
+                .count()
+                == 1;
+            if dunder.is_empty() || !one_param {
+                class.skipped.push((
+                    format!("operator{op}"),
+                    line,
+                    "an operator Python can't map yet (==, !=, <, <=, >, >=, +, -, *, / with one operand do)"
+                        .into(),
+                ));
+                return;
+            }
+            dunder.to_string()
+        }
+    };
+    let skip = |class: &mut CppClass, why: &str| class.skipped.push((name.clone(), line, why.to_string()));
     if after.contains("= delete") || after.contains("=delete") {
         return;
     }
     let words: Vec<&str> = before.split_whitespace().collect();
     if words
         .iter()
-        .any(|w| ["template", "friend", "static", "using", "typedef"].contains(w))
+        .any(|w| ["template", "friend", "using", "typedef"].contains(w))
     {
-        if words.contains(&"static") {
-            skip(
-                class,
-                "a static member function; only constructors and methods cross for now",
-            );
+        if words.contains(&"template") {
+            skip(class, "a template; only concrete signatures cross");
         }
         return;
     }
+    let is_static = words.contains(&"static");
     if after.contains("= 0") || after.contains("=0") {
         skip(
             class,
@@ -448,65 +528,142 @@ fn member(out: &mut [CppClass], decl: &str, line: usize, public: bool, original:
         );
         return;
     }
+    let supported = "numbers, bool, pointers to them, const char *, std::string, std::vector of numbers";
+    // The class itself, as a `const T&` operand or a `T` result.
+    let class_name = class.name.clone();
+    let parse = |t: &str| {
+        let bare = t.replace("const ", "").replace(['&', ' '], "");
+        if bare == class_name && !t.contains('*') && (!t.contains('&') || t.trim_start().starts_with("const"))
+        {
+            return Some(CppType::Object);
+        }
+        CppType::parse(t)
+    };
     let mut params = Vec::new();
     for (k, p) in split_top(params_text).into_iter().enumerate() {
         let p = p.trim();
         if p.is_empty() || p == "void" {
             continue;
         }
-        let (ty, pname) = split_param(p);
-        if !c_type_ok(&ty) {
-            skip(
-                class,
-                &format!("parameter `{p}` isn't a C type (numbers, bool, pointers to them, const char *)"),
-            );
-            return;
+        let (ty, pname) = split_cpp_param(p);
+        match parse(&ty) {
+            Some(CppType::Void) | None => {
+                skip(class, &format!("parameter `{p}` doesn't cross ({supported} do)"));
+                return;
+            }
+            Some(t) => params.push((
+                t,
+                if pname.is_empty() {
+                    format!("arg{k}")
+                } else {
+                    pname
+                },
+            )),
         }
-        params.push((
-            ty,
-            if pname.is_empty() {
-                format!("arg{k}")
-            } else {
-                pname
-            },
-        ));
     }
-    let ret_words: Vec<&str> = words
-        .iter()
-        .filter(|w| !["virtual", "inline", "explicit", "constexpr", "[[nodiscard]]"].contains(w))
-        .copied()
-        .collect();
     let doc = doc_above(original, line);
     if name == class.name {
         if class.constructor.is_none() {
             class.constructor = Some(CppMethod {
                 name,
-                ret: String::new(),
+                ret: CppType::Void,
                 params,
                 is_const: false,
+                is_static: false,
                 line,
                 doc,
             });
         }
         return;
     }
-    let ret = ret_words[..ret_words.len().saturating_sub(1)].join(" ");
-    let ret = format!(
-        "{ret}{}",
-        "*".repeat(before.rsplit(' ').next().unwrap_or("").matches('*').count())
-    );
-    if !c_type_ok(ret.trim()) {
-        skip(class, &format!("returns `{}`, which isn't a C type", ret.trim()));
+    // The result: what comes before the name, without specifiers, plus any `*`/`&` on the name.
+    let ret_words: Vec<&str> = words[..words.len().saturating_sub(1)]
+        .iter()
+        .filter(|w| {
+            ![
+                "virtual",
+                "inline",
+                "explicit",
+                "constexpr",
+                "static",
+                "[[nodiscard]]",
+            ]
+            .contains(w)
+        })
+        .copied()
+        .collect();
+    let marks: String = last.chars().take_while(|c| *c == '*' || *c == '&').collect();
+    let ret_text = format!("{}{marks}", ret_words.join(" "));
+    let ret_text = if operator.is_some() {
+        ret_text.replace("operator", "")
+    } else {
+        ret_text
+    };
+    let Some(ret) = parse(&ret_text) else {
+        skip(
+            class,
+            &format!(
+                "returns `{}`, which doesn't cross ({supported} do)",
+                ret_text.trim()
+            ),
+        );
         return;
-    }
+    };
     class.methods.push(CppMethod {
         name,
-        ret: ret.trim().to_string(),
+        ret,
         params,
         is_const: after.starts_with("const"),
+        is_static,
         line,
         doc,
     });
+}
+
+/// `const std::vector<double>& xs` → ("const std::vector<double>&", "xs"); `int` → ("int", "").
+fn split_cpp_param(p: &str) -> (String, String) {
+    let p = p.split('=').next().unwrap_or(p).trim();
+    // The name is the last identifier, unless the whole thing is a type (`int`, `std::string&`).
+    let at = p
+        .rfind(|c: char| !(c.is_alphanumeric() || c == '_'))
+        .map_or(0, |i| i + 1);
+    let (ty, name) = (p[..at].trim(), &p[at..]);
+    if ty.is_empty() || C_WORDS.contains(&name) || name == "string" || name.is_empty() {
+        return (p.to_string(), String::new());
+    }
+    (ty.to_string(), name.to_string())
+}
+
+/// A parameter as the C scanner reads it.
+fn c_params(t: &CppType, name: &str, class: &str) -> Vec<String> {
+    match t {
+        CppType::Void => Vec::new(),
+        CppType::Object => vec![format!("const {class} *{name}")],
+        CppType::C(c) => vec![format!("{c} {name}")],
+        CppType::Str => vec![format!("const char *{name}")],
+        CppType::Vec(e) => vec![format!("const {e} *{name}"), format!("size_t {name}_len")],
+    }
+}
+
+/// The C declaration of one generated function: its result, name and parameters.
+fn c_decl(ret: &CppType, fname: &str, mut params: Vec<String>, class: &str) -> String {
+    let (owned, ret_c) = match ret {
+        CppType::Void => (false, "void".to_string()),
+        CppType::Object => (true, format!("{class} *")),
+        CppType::C(c) => (false, c.clone()),
+        CppType::Str => (true, "char *".to_string()),
+        CppType::Vec(e) => {
+            params.push("size_t *out_len".to_string());
+            (true, format!("{e} *"))
+        }
+    };
+    let params = if params.is_empty() {
+        "void".to_string()
+    } else {
+        params.join(", ")
+    };
+    let mark = if owned { "/* antweft: owned */\n" } else { "" };
+    format!("{mark}{ret_c} {fname}({params});")
 }
 
 /// The C header that declares the classes' functions, for the C scanner.
@@ -520,7 +677,11 @@ pub fn c_header(source_header: &str, classes: &[CppClass]) -> String {
         let _ = writeln!(s, "\n{}", k.doc.join("\n"));
         let _ = writeln!(s, "typedef struct {} {};", k.opaque(), k.name);
         let ctor = k.constructor.as_ref().expect("filtered");
-        let ps: Vec<String> = ctor.params.iter().map(|(t, n)| format!("{t} {n}")).collect();
+        let ps: Vec<String> = ctor
+            .params
+            .iter()
+            .flat_map(|(t, n)| c_params(t, n, &k.name))
+            .collect();
         let _ = writeln!(s, "{}\n/* antweft: owned */", ctor.doc.join("\n"));
         let _ = writeln!(
             s,
@@ -534,70 +695,152 @@ pub fn c_header(source_header: &str, classes: &[CppClass]) -> String {
         );
         let _ = writeln!(s, "void {p}_free({} *self);", k.name);
         for m in &k.methods {
-            let cst = if m.is_const { "const " } else { "" };
-            let mut ps = vec![format!("{cst}{} *self", k.name)];
-            ps.extend(m.params.iter().map(|(t, n)| format!("{t} {n}")));
+            let mut ps = Vec::new();
+            if !m.is_static {
+                let cst = if m.is_const { "const " } else { "" };
+                ps.push(format!("{cst}{} *self", k.name));
+            }
+            ps.extend(m.params.iter().flat_map(|(t, n)| c_params(t, n, &k.name)));
             let _ = writeln!(s, "{}", m.doc.join("\n"));
-            let _ = writeln!(s, "{} {p}_{}({});", m.ret, m.name, ps.join(", "));
+            let _ = writeln!(s, "{}", c_decl(&m.ret, &format!("{p}_{}", m.name), ps, &k.name));
         }
     }
     s
+}
+
+/// The C++ argument for a parameter.
+fn cpp_arg(t: &CppType, name: &str, qualified: &str) -> String {
+    match t {
+        CppType::Object => format!("*reinterpret_cast<const {qualified} *>({name})"),
+        CppType::Str => format!("std::string({name} ? {name} : \"\")"),
+        CppType::Vec(e) => format!("std::vector<{e}>({name}, {name} + {name}_len)"),
+        _ => name.to_string(),
+    }
 }
 
 /// The C++ file defining those functions; it includes the user's header by `include`.
 pub fn cpp_wrappers(include: &str, classes: &[CppClass]) -> String {
     let mut s = format!(
         "// Generated by Antweft: extern \"C\" functions for the C++ classes in {include}.\n\
-         #include \"{include}\"\n#include <cstdio>\n#include <exception>\n\n\
+         #include \"{include}\"\n#include <cstdio>\n#include <cstdlib>\n#include <cstring>\n#include <exception>\n\
+         #include <string>\n#include <vector>\n\n\
          static void aw_cpp_failed(const char *where, const char *what) {{\n\
          \x20   std::fprintf(stderr, \"antweft: a C++ exception reached %s: %s\\n\", where, what);\n}}\n\n\
+         // Results Python takes: copied into malloc'd memory, which Antweft frees.\n\
+         static char *aw_cpp_str(const std::string &v) {{\n\
+         \x20   char *p = static_cast<char *>(std::malloc(v.size() + 1));\n\
+         \x20   if (p) std::memcpy(p, v.c_str(), v.size() + 1);\n    return p;\n}}\n\
+         template <class T> static T *aw_cpp_vec(const std::vector<T> &v, size_t *out_len) {{\n\
+         \x20   T *p = static_cast<T *>(std::malloc(sizeof(T) * (v.empty() ? 1 : v.size())));\n\
+         \x20   if (p && !v.empty()) std::memcpy(p, v.data(), sizeof(T) * v.size());\n\
+         \x20   *out_len = p ? v.size() : 0;\n    return p;\n}}\n\n\
          extern \"C\" {{\n"
     );
+    let catch = |shown: &str, fallback: &str| {
+        format!(
+            "    }} catch (const std::exception &e) {{\n        aw_cpp_failed(\"{shown}\", e.what());\n    }} catch (...) {{\n        aw_cpp_failed(\"{shown}\", \"(not a std::exception)\");\n    }}\n{fallback}"
+        )
+    };
     for k in classes.iter().filter(|k| k.constructor.is_some()) {
         let p = k.prefix();
         let o = k.opaque();
         let q = &k.qualified;
         let _ = writeln!(s, "struct {o};");
         let ctor = k.constructor.as_ref().expect("filtered");
-        let decl: Vec<String> = ctor.params.iter().map(|(t, n)| format!("{t} {n}")).collect();
-        let args: Vec<&str> = ctor.params.iter().map(|(_, n)| n.as_str()).collect();
+        let decl: Vec<String> = ctor.params.iter().flat_map(|(t, n)| c_params(t, n, &o)).collect();
+        let args: Vec<String> = ctor.params.iter().map(|(t, n)| cpp_arg(t, n, q)).collect();
         let shown = format!("{}()", k.name);
         let _ = writeln!(
             s,
-            "{o} *{p}_new({}) {{\n    try {{\n        return reinterpret_cast<{o} *>(new {q}({}));\n    }} catch (const std::exception &e) {{\n        aw_cpp_failed(\"{shown}\", e.what());\n    }} catch (...) {{\n        aw_cpp_failed(\"{shown}\", \"(not a std::exception)\");\n    }}\n    return nullptr;\n}}",
+            "{o} *{p}_new({}) {{\n    try {{\n        return reinterpret_cast<{o} *>(new {q}({}));\n{}}}",
             if decl.is_empty() {
                 "void".into()
             } else {
                 decl.join(", ")
             },
-            args.join(", ")
+            args.join(", "),
+            catch(&shown, "    return nullptr;\n")
         );
         let _ = writeln!(
             s,
             "void {p}_free({o} *self) {{\n    delete reinterpret_cast<{q} *>(self);\n}}"
         );
         for m in &k.methods {
-            let cst = if m.is_const { "const " } else { "" };
-            let mut decl = vec![format!("{cst}{o} *self")];
-            decl.extend(m.params.iter().map(|(t, n)| format!("{t} {n}")));
-            let args: Vec<&str> = m.params.iter().map(|(_, n)| n.as_str()).collect();
-            let call = format!(
-                "reinterpret_cast<{cst}{q} *>(self)->{}({})",
-                m.name,
-                args.join(", ")
+            let mut decl = Vec::new();
+            if !m.is_static {
+                let cst = if m.is_const { "const " } else { "" };
+                decl.push(format!("{cst}{o} *self"));
+            }
+            decl.extend(
+                m.params
+                    .iter()
+                    .flat_map(|(t, n)| c_params(t, n, &format!("struct {o}"))),
             );
-            let shown = format!("{}.{}()", k.name, m.name);
-            let (body, fallback) = if m.ret == "void" {
-                (format!("{call};"), String::new())
+            let args: Vec<String> = m.params.iter().map(|(t, n)| cpp_arg(t, n, q)).collect();
+            // An operator is called as one: `*self == other`.
+            let op = match m.name.as_str() {
+                "__eq__" => Some("=="),
+                "__ne__" => Some("!="),
+                "__lt__" => Some("<"),
+                "__le__" => Some("<="),
+                "__gt__" => Some(">"),
+                "__ge__" => Some(">="),
+                "__add__" => Some("+"),
+                "__sub__" => Some("-"),
+                "__mul__" => Some("*"),
+                "__truediv__" => Some("/"),
+                _ => None,
+            };
+            let call = if let Some(op) = op {
+                let cst = if m.is_const { "const " } else { "" };
+                format!("(*reinterpret_cast<{cst}{q} *>(self) {op} {})", args.join(", "))
+            } else if m.is_static {
+                format!("{q}::{}({})", m.name, args.join(", "))
             } else {
-                (format!("return {call};"), "    return {};\n".to_string())
+                let cst = if m.is_const { "const " } else { "" };
+                format!(
+                    "reinterpret_cast<{cst}{q} *>(self)->{}({})",
+                    m.name,
+                    args.join(", ")
+                )
+            };
+            let shown = format!("{}.{}()", k.name, m.name);
+            let (ret_c, body, fallback) = match &m.ret {
+                CppType::Void => ("void".to_string(), format!("{call};"), String::new()),
+                CppType::Object => (
+                    format!("{o} *"),
+                    format!("return reinterpret_cast<{o} *>(new {q}({call}));"),
+                    "    return nullptr;\n".to_string(),
+                ),
+                CppType::C(c) => (
+                    c.clone(),
+                    format!("return {call};"),
+                    "    return {};\n".to_string(),
+                ),
+                CppType::Str => (
+                    "char *".to_string(),
+                    format!("return aw_cpp_str({call});"),
+                    "    return nullptr;\n".to_string(),
+                ),
+                CppType::Vec(e) => {
+                    decl.push("size_t *out_len".to_string());
+                    (
+                        format!("{e} *"),
+                        format!("return aw_cpp_vec<{e}>({call}, out_len);"),
+                        "    *out_len = 0;\n    return nullptr;\n".to_string(),
+                    )
+                }
             };
             let _ = writeln!(
                 s,
-                "{} {p}_{}({}) {{\n    try {{\n        {body}\n    }} catch (const std::exception &e) {{\n        aw_cpp_failed(\"{shown}\", e.what());\n    }} catch (...) {{\n        aw_cpp_failed(\"{shown}\", \"(not a std::exception)\");\n    }}\n{fallback}}}",
-                m.ret,
+                "{ret_c} {p}_{}({}) {{\n    try {{\n        {body}\n{}}}",
                 m.name,
-                decl.join(", ")
+                if decl.is_empty() {
+                    "void".into()
+                } else {
+                    decl.join(", ")
+                },
+                catch(&shown, &fallback)
             );
         }
     }
@@ -625,27 +868,89 @@ mod tests {
         assert_eq!(k.line, 7);
         assert_eq!(k.prefix(), "vector_index");
         let ctor = k.constructor.as_ref().unwrap();
-        assert_eq!(ctor.params, vec![("int32_t".to_string(), "dim".to_string())]);
-        let names: Vec<(&str, &str, bool)> = k
+        assert_eq!(
+            ctor.params,
+            vec![(CppType::C("int32_t".into()), "dim".to_string())]
+        );
+        let c = |t: &str| CppType::C(t.into());
+        let names: Vec<(&str, CppType, bool)> = k
             .methods
             .iter()
-            .map(|m| (m.name.as_str(), m.ret.as_str(), m.is_const))
+            .map(|m| (m.name.as_str(), m.ret.clone(), m.is_const))
             .collect();
         assert_eq!(
             names,
             vec![
-                ("add_vector", "int32_t", false),
-                ("size", "size_t", true),
-                ("dimension", "int32_t", true)
+                ("add_vector", c("int32_t"), false),
+                ("size", c("size_t"), true),
+                ("dimension", c("int32_t"), true),
+                ("name", CppType::Void, false),
+                ("make", c("VectorIndex*"), false),
+            ]
+            .into_iter()
+            .filter(|(n, _, _)| *n != "make")
+            .collect::<Vec<_>>()
+        );
+        assert_eq!(k.methods[0].params[0], (c("const float*"), "data".to_string()));
+        assert_eq!(k.methods[0].doc, vec!["/// Adds one vector.".to_string()]);
+        assert_eq!(k.methods[3].params[0], (CppType::Str, "s".to_string()));
+        // `static VectorIndex *make()` returns a pointer to a class, which isn't a C type.
+        let skipped: Vec<&str> = k.skipped.iter().map(|s| s.0.as_str()).collect();
+        assert_eq!(skipped, vec!["make"]);
+    }
+
+    #[test]
+    fn strings_vectors_references_and_statics_cross() {
+        let k = classes(
+            "#include <string>\n#include <vector>\nclass Doc {\npublic:\n    Doc(const std::string &title, std::vector<double> xs);\n\
+                 std::string title() const;\n    const std::string &label() const;\n    std::vector<int64_t> lengths(std::string_view s) const;\n\
+                 double scale(const double &by);\n    static int64_t made();\n    void set(int64_t &out);\n\
+                 std::vector<std::string> words() const;\n    bool operator==(const Doc &o) const;\n    template <class T> T get();\n};\n",
+        );
+        let k = &k[0];
+        let ctor = k.constructor.as_ref().unwrap();
+        assert_eq!(
+            ctor.params,
+            vec![
+                (CppType::Str, "title".to_string()),
+                (CppType::Vec("double".into()), "xs".to_string())
             ]
         );
-        assert_eq!(
-            k.methods[0].params[0],
-            ("const float*".to_string(), "data".to_string())
-        );
-        assert_eq!(k.methods[0].doc, vec!["/// Adds one vector.".to_string()]);
+        let m = |n: &str| k.methods.iter().find(|m| m.name == n).unwrap();
+        assert_eq!(m("title").ret, CppType::Str);
+        assert_eq!(m("label").ret, CppType::Str);
+        assert_eq!(m("lengths").ret, CppType::Vec("int64_t".into()));
+        assert_eq!(m("lengths").params[0].0, CppType::Str);
+        assert_eq!(m("scale").params[0].0, CppType::C("double".into()));
+        assert!(m("made").is_static);
         let skipped: Vec<&str> = k.skipped.iter().map(|s| s.0.as_str()).collect();
-        assert_eq!(skipped, vec!["name", "make"]);
+        assert_eq!(skipped, vec!["set", "words", "get"]);
+        assert_eq!(m("__eq__").params[0].0, CppType::Object);
+        let h = c_header("doc.hpp", std::slice::from_ref(k));
+        assert!(
+            h.contains("Doc *doc_new(const char *title, const double *xs, size_t xs_len);"),
+            "{h}"
+        );
+        assert!(
+            h.contains("/* antweft: owned */\nchar * doc_title(const Doc *self);"),
+            "{h}"
+        );
+        assert!(
+            h.contains("int64_t * doc_lengths(const Doc *self, const char *s, size_t *out_len);"),
+            "{h}"
+        );
+        assert!(h.contains("int64_t doc_made(void);"), "{h}");
+        let c = cpp_wrappers("doc.hpp", std::slice::from_ref(k));
+        assert!(
+            c.contains("new Doc(std::string(title ? title : \"\"), std::vector<double>(xs, xs + xs_len))"),
+            "{c}"
+        );
+        assert!(c.contains("return Doc::made();"), "{c}");
+        assert!(c.contains("return aw_cpp_vec<int64_t>("), "{c}");
+        assert!(
+            c.contains("(*reinterpret_cast<const Doc *>(self) == *reinterpret_cast<const Doc *>(o))"),
+            "{c}"
+        );
     }
 
     #[test]

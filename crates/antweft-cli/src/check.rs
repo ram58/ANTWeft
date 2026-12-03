@@ -374,13 +374,19 @@ fn scan_cpp(root: &Path, path: &Path, module: &str, cc: &CCompiler) -> Result<Op
                 ctor.file = Some(header.clone());
                 ctor.line = k.constructor.as_ref().map_or(k.line, |x| x.line);
             }
+            let line_of = |name: &str| {
+                k.methods
+                    .iter()
+                    .find(|cm| cm.name == name)
+                    .map_or(k.line, |cm| cm.line)
+            };
             for x in &mut c.methods {
                 x.function.file = Some(header.clone());
-                x.function.line = k
-                    .methods
-                    .iter()
-                    .find(|cm| cm.name == x.function.name)
-                    .map_or(k.line, |cm| cm.line);
+                x.function.line = line_of(&x.function.name);
+            }
+            for f in &mut c.statics {
+                f.file = Some(header.clone());
+                f.line = line_of(&f.name);
             }
             m.classes.push(c);
         }

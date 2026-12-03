@@ -145,6 +145,32 @@ pub(super) fn class_inits(module: &Module) -> String {
             "    if (!(aw_cls_{n} = PyType_FromSpec(&aw_spec_{n})) || PyModule_AddObjectRef(m, {}, aw_cls_{n}) < 0) {{\n        Py_DECREF(m);\n        return NULL;\n    }}",
             c_str(n)
         );
+        // Operator methods (`__eq__`, `__add__`, ...) become Python's operators.
+        const OPERATORS: &[&str] = &[
+            "__eq__",
+            "__ne__",
+            "__lt__",
+            "__le__",
+            "__gt__",
+            "__ge__",
+            "__add__",
+            "__sub__",
+            "__mul__",
+            "__truediv__",
+        ];
+        let ops: Vec<&str> = c
+            .methods
+            .iter()
+            .map(|x| x.function.name.as_str())
+            .filter(|n| OPERATORS.contains(n))
+            .collect();
+        if !ops.is_empty() {
+            let _ = writeln!(
+                s,
+                "    {{\n        PyObject *rt = PyImport_ImportModule(\"antweft\");\n        PyObject *r = rt ? PyObject_CallMethod(rt, \"_operators\", \"Os\", aw_cls_{n}, {}) : NULL;\n        Py_XDECREF(rt);\n        if (!r) {{\n            Py_DECREF(m);\n            return NULL;\n        }}\n        Py_DECREF(r);\n    }}",
+                c_str(&ops.join(" "))
+            );
+        }
     }
     s
 }

@@ -8,6 +8,27 @@ catch them by name, e.g. ``except antweft.RustPanic``.
 __version__ = "0.1.0"
 __all__ = ["AntweftError", "GoPanic", "NativeError", "RustPanic", "export", "library"]
 
+def _operators(cls, names):
+    """Make a native class's operator methods (``__eq__``, ``__add__``, ...) Python's operators.
+
+    Called by generated modules. Each takes another object of the same class; with anything
+    else it returns ``NotImplemented``, so ``obj == 5`` is False rather than an error.
+    """
+    for name in names.split():
+        method = cls.__dict__[name]
+
+        def op(self, other, _method=method):
+            if not isinstance(other, type(self)):
+                return NotImplemented
+            return _method(self, other)
+
+        op.__name__ = name
+        op.__doc__ = method.__doc__
+        setattr(cls, name, op)
+    if "__eq__" in names.split():
+        cls.__hash__ = None  # equal objects must hash alike; value equality isn't identity
+
+
 # Functions marked @export, by name, for the native side to find.
 _exports = {}
 

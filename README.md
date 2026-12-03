@@ -148,12 +148,18 @@ Two flags work with any command:
   - **What Python sees:** the functions the header declares inside `extern "C"`, and its classes.
   - **How it's built:** as C++20 (`// antweft: std = c++17` at the top changes that), always as a shared library
     that C, Rust and Go files can call too.
-  - **Classes:** a `class` in the header with a public constructor is a Python class, with its public methods.
-    Their parameters and results must be C types: numbers, `bool`, pointers to them, `const char *`, and a
-    `const float *` with a `size_t` after it (a list or buffer from Python). Antweft generates `extern "C"`
+  - **Classes:** a `class` in the header with a public constructor is a Python class, with its public methods and
+    static member functions (`Doc.made()`). What crosses:
+    - C types: numbers, `bool`, pointers to them, `const char *`, and a `const float *` with a `size_t` after it
+      (a list or buffer from Python);
+    - `std::string`, `const std::string&` and `std::string_view` (a `str`);
+    - `std::vector` of numbers, in and out (a `list`);
+    - `const T&` of a number (the value);
+    - the class itself as `const Doc&`, for operators: `==`, `!=`, `<`, `<=`, `>`, `>=`, `+`, `-`, `*` and `/`
+      become Python's operators, and `+` returns a new object. Antweft generates `extern "C"`
     functions for them and builds them into the file's library. Each object is deleted exactly once, by `close()`,
     `with`, or garbage collection. A C++ exception stops at that boundary: it's printed, and the method returns
-    zero. `antweft check` lists the members it left out (references, `std::` types, templates, static members),
+    zero. `antweft check` lists the members it left out (templates, other `std::` types, non-const references),
     with why.
   - **Headers read from C:** the header needn't guard its C++ with `#ifdef __cplusplus`. Antweft reads its
     `extern "C"` functions from a copy with the classes, templates and namespaces blanked out. It also supplies C
@@ -532,8 +538,8 @@ The same settings as environment variables win over the file:
 - **File names:** a file whose name isn't a valid Python module name, is a Python keyword, or matches a standard
   library module (`json.rs`, `math.c`) is skipped with a note and a suggested new name. So is a file hidden by a
   `.py` file of the same name.
-- **C++:** a C++ file needs a header. Classes cross with C-typed constructors and methods. Static members,
-  operators, templates, and `std::` types in signatures don't cross yet.
+- **C++:** a C++ file needs a header. Not yet crossing: templates, inheritance, `std::vector<std::string>`,
+  `std::map`, non-const references (outputs), and other classes as parameters.
 - **Crate folders:** their own `[profile]` and `[patch]` sections don't apply, and they can't be in the shared
   native core or built for Wasm yet.
 - **Dependencies:** the exact versions live in `antweft.lock`. Without a lock, `antweft clean` forgets which versions
