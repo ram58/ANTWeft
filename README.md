@@ -16,10 +16,25 @@ $ antweft run main.py
 No bindings to write, no build files, no config. Antweft reads your function signatures, generates the glue, builds it,
 and runs your program. Calls run as fast as hand-written PyO3 (Rust) and cffi (C) bindings.
 
+**For ML pipelines:** NumPy arrays (and CPU tensors such as PyTorch's, through DLPack) cross into Rust, C, C++ and Go
+without being copied, so the pre- and post-processing around a model can be a native kernel. The kernels in
+[examples/08-ml-pipeline](examples/08-ml-pipeline), against the same step in NumPy or Python:
+
+| Step | Language | Antweft | Baseline | Faster |
+| --- | --- | ---: | ---: | ---: |
+| resize + normalise a 1080p frame to 3x224x224 | C++ | 213.5 µs | 3.86 ms (NumPy) | 18.1x |
+| non-maximum suppression, 2000 boxes | Go | 5.90 ms | 146.58 ms (NumPy) | 24.8x |
+| tokenise 10,000 captions to a 10000x16 array | Rust | 3.04 ms | 40.22 ms (Python) | 13.2x |
+
+Apple M4 Pro, Python 3.13, NumPy 2.5, one thread; [how it's measured](guide/benchmarks.md). Then `antweft package
+--abi3` makes one wheel per platform for CPython 3.11 to 3.14, `manylinux_2_17` on Linux.
+
 > **Status: `0.1.0`, the first release.** Free for personal and noncommercial use, for a **30-day commercial
 > evaluation** at any company, and for companies with **fewer than 5 developers** using it. Other commercial use
 > needs a licence from RCT ([details](COMMERCIAL-LICENSE.md)).
 > - **Platforms:** Python calling Rust, C, C++ and Go works on macOS, Linux and Windows.
+> - **Wheels:** `antweft package --abi3` builds wheels that work on every CPython from 3.11, and `--ci` writes the
+>   GitHub workflow that builds them for Linux, macOS and Windows.
 > - **Install:** `pip install antweft` once 0.1.0 is on PyPI; until then, from a wheel or from source (below).
 > - **Records:** what's verified, and how, is in [Documents](#documents).
 
@@ -123,7 +138,7 @@ antweft run main.py
 | `antweft build [folder] [--yes] [--wasm]` | Builds what changed and writes type stubs, without running anything: `run` minus Python. |
 | `antweft check [folder] [--json]` | Lists every function Python will see, with its signature, whether it releases the GIL, and every function skipped and why. Doesn't build anything. |
 | `antweft doctor [folder] [--yes]` | Checks Python, Rust, Go and the C compiler, and prints the exact fix for anything missing. With `--yes` it also downloads zig and prepares it, so the first run is fast. |
-| `antweft package [folder] [--out dir] [--yes]` | Makes `dist/<name>-<version>-<tags>.whl`, which anyone with the same Python version and platform can `pip install` with no Antweft and no compilers, plus `<wheel>.cdx.json`, its bill of materials. See [Sharing your project](#sharing-your-project). |
+| `antweft package [folder] [--out dir] [--yes]` | Makes `dist/<name>-<version>-<tags>.whl`, which anyone with the same Python version and platform can `pip install` with no Antweft and no compilers, plus `<wheel>.cdx.json`, its bill of materials. **`--abi3`**: one wheel for every CPython from 3.11 (`manylinux_2_17` on Linux, so PyPI takes it). **`--ci`**: writes `.github/workflows/wheels.yml`, which builds the wheels for Linux (x86_64, arm64), macOS and Windows. See [Sharing your project](#sharing-your-project). |
 | `antweft sbom [folder] [--out file]` | Builds, then writes `sbom.cdx.json`, a CycloneDX 1.5 bill of materials. See [Lockfile and SBOM](#lockfile-and-sbom). |
 | `antweft eject [folder] [--out dir]` | Writes a standard Python package (setup.py, Cargo workspace, Go module) that builds the same modules without Antweft. See [Leaving Antweft](#leaving-antweft-antweft-eject). |
 | `antweft clean [folder]` | Deletes the hidden `.antweft/` build folder. The next run rebuilds everything. |
@@ -228,10 +243,12 @@ Two flags work with any command:
     union defined inside a field is named after its place (`OrderPayload_limit`).
 - **Dicts and sets** cross as copies.
 
-### NumPy arrays
+### NumPy arrays and PyTorch tensors
 
 N-dimensional arrays of numbers (or `bool`) cross without copying: a parameter reads (or writes) the caller's memory,
-and a result's memory becomes the NumPy array's. Results are NumPy arrays (a `memoryview` when NumPy isn't installed).
+and a result's memory becomes the NumPy array's (Rust results and owned C results are handed over as they are; a Go
+result, and a C result that isn't owned, is copied once). Results are NumPy arrays (a `memoryview` when NumPy isn't
+installed). [examples/08-ml-pipeline](examples/08-ml-pipeline) uses all three kinds of kernel around a model.
 
 - **Rust** uses [`ndarray`](https://docs.rs/ndarray) (0.16 or newer, named in the file's `cargo` block): views as
   parameters, owned arrays as results. `&mut [f32]` is a one-dimensional array the function writes into.
@@ -366,7 +383,7 @@ In C, declare `double scale(double x, const char *label);`, and in Go put that p
 | `//! ```cargo` block | opening doc comment of a `.rs` file | its `[dependencies]` |
 | `// antweft: require <module> <version>` | above `package` in a `.go` file | a Go module dependency |
 | `/* antweft: owned */`, `/* antweft: status */`, `/* antweft: out */` | above a C declaration | see [C outputs](#c-outputs) and the types table |
-| `// antweft: array img[h][w][3], mut out[n], return[n]` | above a C, C++ or Go function | NumPy arrays; see [NumPy arrays](#numpy-arrays) |
+| `// antweft: array img[h][w][3], mut out[n], return[n]` | above a C, C++ or Go function | NumPy arrays; see [NumPy arrays](#numpy-arrays-and-pytorch-tensors) |
 
 ### Folders and dependencies
 
@@ -638,7 +655,7 @@ The same settings as environment variables win over the file:
 | Document | What's in it |
 | --- | --- |
 | [`CHANGELOG.md`](CHANGELOG.md) | What changed, release by release |
-| [`examples/`](examples) | Seven small projects, from a first Rust call to Wasm, each with its expected output (CI runs them) |
+| [`examples/`](examples) | Eight small projects, from a first Rust call to Wasm and an ML pipeline, each with its expected output (CI runs them) |
 | [`guide/benchmarks.md`](guide/benchmarks.md) | Call speed against PyO3 and cffi, case by case, and how to measure it yourself |
 | [`SECURITY.md`](SECURITY.md) | How to report a problem, what Antweft does that matters for security, and how its own generated code is checked (fuzzing, sanitizers, leak checks, dependency audit) |
 | [`tests/gate/cross-language-1` … `-5`](tests/gate) | Cross-language programs (C, C++, Rust, Go, Python together) kept as regression tests |
@@ -660,7 +677,7 @@ The same settings as environment variables win over the file:
 | `tests/bench/` | Speed checks against PyO3 and cffi |
 
 ```sh
-cargo test --workspace                                       # about 165 tests; Rust is pinned in rust-toolchain.toml
+cargo test --workspace                                       # about 200 tests; Rust is pinned in rust-toolchain.toml
 python tests/gate/two_minutes.py target/wheels/<the .whl>     # a first call in under 2 minutes
 tests/gate/fuzz/run_all.sh target/debug/antweft              # every fixture fuzzed under ASan (Linux)
 antweft run tests/bench/speed/bench.py                       # speed against PyO3 (needs `pip install tests/bench/pyo3ext`)
