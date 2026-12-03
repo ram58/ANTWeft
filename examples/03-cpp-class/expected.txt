@@ -1,0 +1,1 @@
+corner shop 7 [7, 2]

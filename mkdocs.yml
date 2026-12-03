@@ -1,0 +1,23 @@
+# The guide: guide/ plus README.md and CHANGELOG.md, which the docs workflow copies in.
+site_name: Antweft
+site_description: Python, Rust, C, C++ and Go files in one folder, run as one program
+repo_url: https://github.com/ram58/ANTWeft
+edit_uri: ""
+docs_dir: guide
+theme:
+  name: material
+  features:
+    - navigation.sections
+    - content.code.copy
+nav:
+  - Guide: index.md
+  - Examples: examples.md
+  - Benchmarks: benchmarks.md
+  - Changelog: changelog.md
+markdown_extensions:
+  - admonition
+  - tables
+  - toc:
+      permalink: true
+  - pymdownx.highlight
+  - pymdownx.superfences

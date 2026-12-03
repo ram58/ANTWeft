@@ -574,6 +574,8 @@ The same settings as environment variables win over the file:
 | Document | What's in it |
 | --- | --- |
 | [`CHANGELOG.md`](CHANGELOG.md) | What changed, release by release |
+| [`examples/`](examples) | Seven small projects, from a first Rust call to Wasm, each with its expected output (CI runs them) |
+| [`guide/benchmarks.md`](guide/benchmarks.md) | Call speed against PyO3 and cffi, case by case, and how to measure it yourself |
 | [`SECURITY.md`](SECURITY.md) | How to report a problem, what Antweft does that matters for security, and how its own generated code is checked (fuzzing, sanitizers, leak checks, dependency audit) |
 | [`tests/gate/cross-language-1` … `-5`](tests/gate) | Cross-language programs (C, C++, Rust, Go, Python together) kept as regression tests |
 | [`tests/fixtures/README.md`](tests/fixtures/README.md) | The example projects every build is tested against |

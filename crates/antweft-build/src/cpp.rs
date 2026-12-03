@@ -640,7 +640,9 @@ fn c_params(t: &CppType, name: &str, class: &str) -> Vec<String> {
         CppType::Void => Vec::new(),
         CppType::Object => vec![format!("const {class} *{name}")],
         CppType::C(c) => vec![format!("{c} {name}")],
-        CppType::Str => vec![format!("const char *{name}")],
+        // With its length: the C scanner reads the pair as one `str`, and the next parameter
+        // can't be mistaken for its length (`const char *item, int64_t count`).
+        CppType::Str => vec![format!("const char *{name}"), format!("size_t {name}_len")],
         CppType::Vec(e) => vec![format!("const {e} *{name}"), format!("size_t {name}_len")],
     }
 }
@@ -712,7 +714,7 @@ pub fn c_header(source_header: &str, classes: &[CppClass]) -> String {
 fn cpp_arg(t: &CppType, name: &str, qualified: &str) -> String {
     match t {
         CppType::Object => format!("*reinterpret_cast<const {qualified} *>({name})"),
-        CppType::Str => format!("std::string({name} ? {name} : \"\")"),
+        CppType::Str => format!("({name} ? std::string({name}, {name}_len) : std::string())"),
         CppType::Vec(e) => format!("std::vector<{e}>({name}, {name} + {name}_len)"),
         _ => name.to_string(),
     }
@@ -928,7 +930,7 @@ mod tests {
         assert_eq!(m("__eq__").params[0].0, CppType::Object);
         let h = c_header("doc.hpp", std::slice::from_ref(k));
         assert!(
-            h.contains("Doc *doc_new(const char *title, const double *xs, size_t xs_len);"),
+            h.contains("Doc *doc_new(const char *title, size_t title_len, const double *xs, size_t xs_len);"),
             "{h}"
         );
         assert!(
@@ -936,13 +938,15 @@ mod tests {
             "{h}"
         );
         assert!(
-            h.contains("int64_t * doc_lengths(const Doc *self, const char *s, size_t *out_len);"),
+            h.contains(
+                "int64_t * doc_lengths(const Doc *self, const char *s, size_t s_len, size_t *out_len);"
+            ),
             "{h}"
         );
         assert!(h.contains("int64_t doc_made(void);"), "{h}");
         let c = cpp_wrappers("doc.hpp", std::slice::from_ref(k));
         assert!(
-            c.contains("new Doc(std::string(title ? title : \"\"), std::vector<double>(xs, xs + xs_len))"),
+            c.contains("new Doc((title ? std::string(title, title_len) : std::string()), std::vector<double>(xs, xs + xs_len))"),
             "{c}"
         );
         assert!(c.contains("return Doc::made();"), "{c}");
