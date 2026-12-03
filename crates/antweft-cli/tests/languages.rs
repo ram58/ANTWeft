@@ -1277,3 +1277,33 @@ fn c_calls_rust() {
         "{text}"
     );
 }
+
+/// `@antweft.export` with bytes and lists in and out (a pointer and a length; a result's length
+/// through `size_t *out_len`), and an `async def` run to completion, also from inside a
+/// running event loop.
+#[test]
+fn exports_take_bytes_lists_and_async_functions() {
+    let dir = temp_project(
+        "exports-sized",
+        &[
+            (
+                "main.py",
+                "import antweft, asyncio\n\n@antweft.export\ndef checksum(data: bytes) -> int:\n    return sum(data)\n\n@antweft.export\ndef scaled(xs: list[float], by: float) -> list[float]:\n    return [x * by for x in xs]\n\n@antweft.export\ndef evens(n: int) -> list[int]:\n    return list(range(0, 2 * n, 2))\n\n@antweft.export\ndef shout(data: bytes) -> bytes:\n    return data.upper()\n\n@antweft.export\nasync def slow_double(x: int) -> int:\n    await asyncio.sleep(0.01)\n    return 2 * x\n\nimport cc, rs\nprint(cc.run())\nprint(rs.go(21))\n\nasync def main():\n    return rs.go(5)\nprint(asyncio.run(main()))\n",
+            ),
+            (
+                "cc.c",
+                "#include <stdint.h>\n#include <stdio.h>\n#include <string.h>\nint64_t checksum(const uint8_t *d, size_t n);\nconst double *scaled(const double *xs, size_t n, double by, size_t *out_len);\nconst int64_t *evens(int64_t n, size_t *out_len);\nconst uint8_t *shout(const uint8_t *d, size_t n, size_t *out_len);\nint64_t run(void) {\n    const uint8_t b[] = {1, 2, 3};\n    double xs[] = {1.5, 2.5};\n    size_t n1 = 0, n2 = 0, n3 = 0;\n    const double *s = scaled(xs, 2, 2.0, &n1);\n    const int64_t *e = evens(4, &n2);\n    const uint8_t *u = shout((const uint8_t *)\"abc\", 3, &n3);\n    printf(\"C sees: checksum %lld, scaled %zu [%g %g], evens %zu [%lld..%lld], shout %.*s\\n\",\n           (long long)checksum(b, 3), n1, s[0], s[1], n2, (long long)e[0], (long long)e[3], (int)n3, (const char *)u);\n    fflush(stdout);\n    return (int64_t)(n1 + n2 + n3);\n}\n",
+            ),
+            (
+                "rs.rs",
+                "unsafe extern \"C\" { fn slow_double(x: i64) -> i64; }\n/// Calls an async Python function.\npub fn go(x: i64) -> i64 { unsafe { slow_double(x) } }\n",
+            ),
+        ],
+    );
+    let (code, text) = run_in(&dir, &["run", "main.py"], &[]);
+    assert_eq!(code, Some(0), "{text}");
+    assert!(
+        text.contains("C sees: checksum 6, scaled 2 [3 5], evens 4 [0..6], shout ABC\n9\n42\n10\n"),
+        "{text}"
+    );
+}

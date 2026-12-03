@@ -277,8 +277,12 @@ unsafe extern "C" {
 
 In C, declare `double scale(double x, const char *label);`, and in Go put that prototype in the cgo comment and call
 `C.scale`. Then call it like any C function, from any thread.
-- **Types:** `int` is `int64_t`, `float` is `double`, `bool` is `bool`, `str` is a UTF-8 `const char *`. A `str`
-  result stays valid until the same thread calls the same function again. `-> None` returns nothing.
+- **Types:** `int` is `int64_t`, `float` is `double`, `bool` is `bool`, `str` is a UTF-8 `const char *`.
+  `bytes`, `list[int]` and `list[float]` are a pointer (`const uint8_t *`, `const int64_t *`, `const double *`) and
+  a `size_t` length. As a result, the length comes back through a `size_t *out_len` added last. A `str`, bytes or
+  list result stays valid until the same thread calls the same function again. `-> None` returns nothing.
+- **`async def`** exports run to completion: native code gets the result (from a fresh event loop, on another thread
+  when the calling thread is already running one).
 - **Order:** the module with the `@antweft.export` must be imported before native code calls it. Otherwise the
   call reports a clear error and returns zero.
 - **Exceptions:** there's no Python caller to raise to, so an exception is printed with its traceback (as

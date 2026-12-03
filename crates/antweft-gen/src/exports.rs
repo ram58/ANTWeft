@@ -75,23 +75,44 @@ static const char *aw_keep_str(PyObject *res, char **slot) {
 }
 "#;
 
+/// A Python object for parameter `i`, or NULL with an exception set.
+fn make_arg(t: PyType, i: usize) -> String {
+    match t {
+        PyType::Int => format!("PyLong_FromLongLong((long long)a{i})"),
+        PyType::Float => format!("PyFloat_FromDouble(a{i})"),
+        PyType::Bool => format!("PyBool_FromLong(a{i} ? 1 : 0)"),
+        PyType::Str => format!("aw_str(a{i})"),
+        PyType::Bytes => format!(
+            "PyBytes_FromStringAndSize(a{i} ? (const char *)a{i} : \"\", a{i} ? (Py_ssize_t)a{i}_len : 0)"
+        ),
+        PyType::ListInt => format!("aw_list_int(a{i}, a{i}_len)"),
+        PyType::ListFloat => format!("aw_list_float(a{i}, a{i}_len)"),
+    }
+}
+
 /// The C source of the exports library.
 pub fn exports_library(exports: &[PyExport]) -> String {
     let mut s = String::from(PRELUDE);
+    s.push_str(SIZED);
     for e in exports {
-        let ret = e.result.map_or("void", PyType::c);
-        let params: Vec<String> = e
-            .params
-            .iter()
-            .enumerate()
-            .map(|(i, (_, t))| format!("{} a{i}", t.c()))
-            .collect();
+        let name = &e.name;
+        let mut params: Vec<String> = Vec::new();
+        for (i, (_, t)) in e.params.iter().enumerate() {
+            params.push(format!("{} a{i}", t.c()));
+            if t.sized() {
+                params.push(format!("size_t a{i}_len"));
+            }
+        }
+        let sized_result = e.result.is_some_and(PyType::sized);
+        if sized_result {
+            params.push("size_t *out_len".to_string());
+        }
         let params = if params.is_empty() {
             "void".to_string()
         } else {
             params.join(", ")
         };
-        let name = &e.name;
+        let ret = e.result.map_or("void", PyType::c);
         let _ = writeln!(
             s,
             "\n/* {} (from {}:{}) */",
@@ -99,17 +120,20 @@ pub fn exports_library(exports: &[PyExport]) -> String {
             antweft_core::project::display(&e.file),
             e.line
         );
-        if e.result == Some(PyType::Str) {
+        if matches!(e.result, Some(PyType::Str)) || sized_result {
             let _ = writeln!(s, "static AW_THREAD_LOCAL char *aw_ret_{name};");
         }
         let _ = writeln!(s, "AW_EXPORT {ret} {name}({params}) {{");
         if let Some(t) = e.result {
             let zero = match t {
-                PyType::Str => "NULL",
+                PyType::Str | PyType::Bytes | PyType::ListInt | PyType::ListFloat => "NULL",
                 PyType::Bool => "false",
                 _ => "0",
             };
             let _ = writeln!(s, "    {ret} r = {zero};");
+        }
+        if sized_result {
+            let _ = writeln!(s, "    if (out_len) *out_len = 0;");
         }
         let _ = writeln!(s, "    PyGILState_STATE g = PyGILState_Ensure();");
         let _ = writeln!(s, "    PyObject *f = aw_lookup(\"{name}\");");
@@ -119,15 +143,10 @@ pub fn exports_library(exports: &[PyExport]) -> String {
         let _ = writeln!(s, "        PyObject *args = PyTuple_New({n});");
         let _ = writeln!(s, "        int ok = args != NULL;");
         for (i, (_, t)) in e.params.iter().enumerate() {
-            let make = match t {
-                PyType::Int => format!("PyLong_FromLongLong((long long)a{i})"),
-                PyType::Float => format!("PyFloat_FromDouble(a{i})"),
-                PyType::Bool => format!("PyBool_FromLong(a{i} ? 1 : 0)"),
-                PyType::Str => format!("aw_str(a{i})"),
-            };
             let _ = writeln!(
                 s,
-                "        if (ok) {{\n            PyObject *v = {make};\n            if (v) PyTuple_SET_ITEM(args, {i}, v); else ok = 0;\n        }}"
+                "        if (ok) {{\n            PyObject *v = {};\n            if (v) PyTuple_SET_ITEM(args, {i}, v); else ok = 0;\n        }}",
+                make_arg(*t, i)
             );
         }
         let _ = writeln!(s, "        if (ok) res = PyObject_Call(f, args, NULL);");
@@ -147,6 +166,15 @@ pub fn exports_library(exports: &[PyExport]) -> String {
                     PyType::Str => format!(
                         "if (res != Py_None && !PyUnicode_Check(res))\n            PyErr_Format(PyExc_TypeError, \"`{name}` must return str, not %.100s\", Py_TYPE(res)->tp_name);\n        else\n            r = aw_keep_str(res, &aw_ret_{name});"
                     ),
+                    PyType::Bytes => {
+                        format!("r = (const uint8_t *)aw_keep_bytes(res, &aw_ret_{name}, out_len);")
+                    }
+                    PyType::ListInt => {
+                        format!("r = (const int64_t *)aw_keep_list(res, 0, &aw_ret_{name}, out_len);")
+                    }
+                    PyType::ListFloat => {
+                        format!("r = (const double *)aw_keep_list(res, 1, &aw_ret_{name}, out_len);")
+                    }
                 };
                 let _ = writeln!(
                     s,
@@ -154,14 +182,17 @@ pub fn exports_library(exports: &[PyExport]) -> String {
                 );
             }
         }
-        let reset = if e.result.is_some() {
-            match e.result {
-                Some(PyType::Str) => " r = NULL;",
-                Some(PyType::Bool) => " r = false;",
-                _ => " r = 0;",
+        let reset = match e.result {
+            Some(PyType::Str | PyType::Bytes | PyType::ListInt | PyType::ListFloat) => {
+                if sized_result {
+                    " r = NULL;\n        if (out_len) *out_len = 0;"
+                } else {
+                    " r = NULL;"
+                }
             }
-        } else {
-            ""
+            Some(PyType::Bool) => " r = false;",
+            Some(_) => " r = 0;",
+            None => "",
         };
         let _ = writeln!(
             s,
@@ -175,6 +206,75 @@ pub fn exports_library(exports: &[PyExport]) -> String {
     }
     s
 }
+
+/// Helpers for bytes and lists, in and out.
+const SIZED: &str = r#"
+static PyObject *aw_list_int(const int64_t *v, size_t n) {
+    PyObject *l = PyList_New((Py_ssize_t)n);
+    for (size_t i = 0; l && i < n; i++) {
+        PyObject *x = PyLong_FromLongLong((long long)v[i]);
+        if (!x) { Py_CLEAR(l); break; }
+        PyList_SET_ITEM(l, (Py_ssize_t)i, x);
+    }
+    return l;
+}
+
+static PyObject *aw_list_float(const double *v, size_t n) {
+    PyObject *l = PyList_New((Py_ssize_t)n);
+    for (size_t i = 0; l && i < n; i++) {
+        PyObject *x = PyFloat_FromDouble(v[i]);
+        if (!x) { Py_CLEAR(l); break; }
+        PyList_SET_ITEM(l, (Py_ssize_t)i, x);
+    }
+    return l;
+}
+
+/* A bytes-like result, copied into `*slot` (this thread's buffer for the function). */
+static const char *aw_keep_bytes(PyObject *res, char **slot, size_t *out_len) {
+    Py_buffer view;
+    if (PyObject_GetBuffer(res, &view, PyBUF_SIMPLE) < 0) return NULL;
+    char *copy = (char *)malloc(view.len ? (size_t)view.len : 1);
+    if (!copy) {
+        PyBuffer_Release(&view);
+        PyErr_NoMemory();
+        return NULL;
+    }
+    memcpy(copy, view.buf, (size_t)view.len);
+    if (out_len) *out_len = (size_t)view.len;
+    PyBuffer_Release(&view);
+    free(*slot);
+    *slot = copy;
+    return copy;
+}
+
+/* A list (any sequence) of ints or floats, copied into `*slot` as int64_t or double. */
+static const char *aw_keep_list(PyObject *res, int floats, char **slot, size_t *out_len) {
+    PyObject *seq = PySequence_Fast(res, "an exported function's list result must be a sequence");
+    if (!seq) return NULL;
+    Py_ssize_t n = PySequence_Fast_GET_SIZE(seq);
+    char *copy = (char *)malloc(n ? (size_t)n * 8 : 1);
+    if (!copy) {
+        Py_DECREF(seq);
+        PyErr_NoMemory();
+        return NULL;
+    }
+    for (Py_ssize_t i = 0; i < n; i++) {
+        PyObject *x = PySequence_Fast_GET_ITEM(seq, i);
+        if (floats) ((double *)copy)[i] = PyFloat_AsDouble(x);
+        else ((int64_t *)copy)[i] = (int64_t)PyLong_AsLongLong(x);
+        if (PyErr_Occurred()) {
+            free(copy);
+            Py_DECREF(seq);
+            return NULL;
+        }
+    }
+    Py_DECREF(seq);
+    if (out_len) *out_len = (size_t)n;
+    free(*slot);
+    *slot = copy;
+    return copy;
+}
+"#;
 
 #[cfg(test)]
 mod tests {

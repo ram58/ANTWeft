@@ -9,8 +9,10 @@
 //!
 //! The native side declares it as any C function (`extern "C" { fn scale(x: f64, label: *const
 //! c_char) -> f64; }`, a C prototype, a cgo prototype) and calls it. Parameters and results are
-//! `int` (64-bit), `float` (double), `bool` and `str` (UTF-8, NUL-terminated); `-> None` or no
-//! result annotation returns nothing.
+//! `int` (64-bit), `float` (double), `bool`, `str` (UTF-8, NUL-terminated), and `bytes`,
+//! `list[int]` and `list[float]` (a pointer and a `size_t` length; a result's length comes back
+//! through a `size_t *` last); `-> None` or no result annotation returns nothing. An `async def`
+//! runs to completion.
 
 use std::path::{Path, PathBuf};
 
@@ -21,6 +23,9 @@ pub enum PyType {
     Float,
     Bool,
     Str,
+    Bytes,
+    ListInt,
+    ListFloat,
 }
 
 impl PyType {
@@ -30,6 +35,9 @@ impl PyType {
             "float" => Some(PyType::Float),
             "bool" => Some(PyType::Bool),
             "str" => Some(PyType::Str),
+            "bytes" => Some(PyType::Bytes),
+            "list[int]" | "List[int]" => Some(PyType::ListInt),
+            "list[float]" | "List[float]" => Some(PyType::ListFloat),
             _ => None,
         }
     }
@@ -40,6 +48,9 @@ impl PyType {
             PyType::Float => "float",
             PyType::Bool => "bool",
             PyType::Str => "str",
+            PyType::Bytes => "bytes",
+            PyType::ListInt => "list[int]",
+            PyType::ListFloat => "list[float]",
         }
     }
 
@@ -50,7 +61,16 @@ impl PyType {
             PyType::Float => "double",
             PyType::Bool => "bool",
             PyType::Str => "const char *",
+            PyType::Bytes => "const uint8_t *",
+            PyType::ListInt => "const int64_t *",
+            PyType::ListFloat => "const double *",
         }
+    }
+
+    /// Carried as a pointer and a length: a `size_t` after it as a parameter, an out-length
+    /// (`size_t *`, last) as a result.
+    pub fn sized(self) -> bool {
+        matches!(self, PyType::Bytes | PyType::ListInt | PyType::ListFloat)
     }
 }
 
@@ -175,19 +195,13 @@ pub fn scan_text(text: &str, file: &Path) -> Result<Vec<PyExport>, ExportError> 
             return Err(err(at, "`@antweft.export` isn't followed by a function".into()));
         };
         let first = first.trim();
-        if first.starts_with("async def") {
-            return Err(err(
-                j + 1,
-                "an `async def` can't be exported; native code calls it synchronously".into(),
-            ));
-        }
         if !lines[i].starts_with('@') {
             return Err(err(
                 at,
                 "only module-level functions can be exported (this one is indented)".into(),
             ));
         }
-        if !first.starts_with("def ") {
+        if !first.starts_with("def ") && !first.starts_with("async def ") {
             return Err(err(at, "`@antweft.export` isn't followed by a function".into()));
         }
         // The header up to its `:`, over as many lines as it takes.
@@ -205,7 +219,12 @@ pub fn scan_text(text: &str, file: &Path) -> Result<Vec<PyExport>, ExportError> 
             }
             k += 1;
         }
-        out.push(parse_def(header.trim(), file, j + 1)?);
+        // An `async def` runs to completion when native code calls it (see the runtime's export).
+        out.push(parse_def(
+            header.trim().trim_start_matches("async "),
+            file,
+            j + 1,
+        )?);
         i = k + 1;
     }
     Ok(out)
@@ -260,7 +279,7 @@ fn parse_def(header: &str, file: &Path, line: usize) -> Result<PyExport, ExportE
     let close = close.ok_or_else(|| err("the parameter list doesn't close".into()))?;
     let params_text = &rest[open + 1..close];
     let after = rest[close + 1..].trim().trim_end_matches(':').trim();
-    let supported = "int, float, bool or str";
+    let supported = "int, float, bool, str, bytes, list[int] or list[float]";
     let mut params = Vec::new();
     for p in split_top(params_text) {
         let p = p.trim();
@@ -347,15 +366,15 @@ mod tests {
 
     #[test]
     fn unsupported_shapes_are_errors_with_lines() {
-        let e = scan("@antweft.export\ndef f(x: list[int]) -> int: ...\n").unwrap_err();
+        let e = scan("@antweft.export\ndef f(x: list[str]) -> int: ...\n").unwrap_err();
         assert_eq!(e.line, 2);
-        assert!(e.message.contains("`list[int]`"), "{}", e.message);
+        assert!(e.message.contains("`list[str]`"), "{}", e.message);
         let e = scan("@antweft.export\ndef f(x) -> int: ...\n").unwrap_err();
         assert!(e.message.contains("has no type"), "{}", e.message);
         let e = scan("@antweft.export\ndef f(*xs: int): ...\n").unwrap_err();
         assert!(e.message.contains("fixed parameters"), "{}", e.message);
-        let e = scan("@antweft.export\nasync def f(): ...\n").unwrap_err();
-        assert!(e.message.contains("async"), "{}", e.message);
+        let a = scan("@antweft.export\nasync def f(x: bytes) -> list[float]: ...\n").unwrap();
+        assert_eq!(a[0].signature(), "f(x: bytes) -> list[float]");
         let e = scan("class A:\n    @antweft.export\n    def f(self): ...\n").unwrap_err();
         assert!(e.message.contains("module-level"), "{}", e.message);
         let e = scan("@antweft.export\ndef f() -> dict: ...\n").unwrap_err();

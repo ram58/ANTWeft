@@ -38,11 +38,42 @@ def export(fn):
 
     The native side declares it as a C function (``extern "C" { fn scale(x: f64) -> f64; }``, a C
     prototype, a cgo prototype) and calls it, from any thread. Parameters and results are
-    ``int``, ``float``, ``bool`` and ``str``; Antweft reads the annotations when it builds. The
+    ``int``, ``float``, ``bool``, ``str``, ``bytes``, ``list[int]`` and ``list[float]``; Antweft
+    reads the annotations when it builds. An ``async def`` runs to completion. The
     module defining it must be imported before native code calls it. An exception it raises is
     reported as unraisable, and the native caller gets zero (or NULL).
     """
-    _exports[fn.__name__] = fn
+    import inspect
+
+    if inspect.iscoroutinefunction(fn):
+        # Native code waits for the result: the coroutine runs to completion, in a fresh event
+        # loop (on another thread when this one is already running a loop).
+        def run(*args):
+            import asyncio
+            import threading
+
+            try:
+                asyncio.get_running_loop()
+            except RuntimeError:
+                return asyncio.run(fn(*args))
+            box = {}
+
+            def worker():
+                try:
+                    box["value"] = asyncio.run(fn(*args))
+                except BaseException as e:  # noqa: BLE001 - re-raised below, in the caller's thread
+                    box["error"] = e
+
+            t = threading.Thread(target=worker)
+            t.start()
+            t.join()
+            if "error" in box:
+                raise box["error"]
+            return box["value"]
+
+        _exports[fn.__name__] = run
+    else:
+        _exports[fn.__name__] = fn
     return fn
 
 
