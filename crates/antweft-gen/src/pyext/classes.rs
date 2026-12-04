@@ -34,11 +34,27 @@ pub(super) fn class_code(
             go_symbols.push(callee.symbol.clone());
         }
         s.push_str(&emit(f, &callee));
-        let _ = writeln!(
-            s,
-            "static PyObject *aw_new_{n}(PyTypeObject *t, PyObject *args, PyObject *kw) {{\n    (void)t;\n    return aw_call_kw(w_{n}__{}, args, kw);\n}}",
-            f.name
-        );
+        let spec = codec_spec(f);
+        if spec.is_empty() {
+            let _ = writeln!(
+                s,
+                "static PyObject *aw_new_{n}(PyTypeObject *t, PyObject *args, PyObject *kw) {{\n    (void)t;\n    return aw_call_kw(w_{n}__{}, args, kw);\n}}",
+                f.name
+            );
+        } else {
+            // C++ lists of strings and maps: encoded into their byte payload first.
+            let _ = writeln!(
+                s,
+                "static PyObject *aw_new_{n}(PyTypeObject *t, PyObject *args, PyObject *kw) {{\n    (void)t;\n    \
+                 PyObject *rt = PyImport_ImportModule(\"antweft\");\n    \
+                 PyObject *enc = rt ? PyObject_CallMethod(rt, \"_codec_args\", \"ssO\", {}, {}, args) : NULL;\n    \
+                 Py_XDECREF(rt);\n    if (!enc) return NULL;\n    \
+                 PyObject *r = aw_call_kw(w_{n}__{}, enc, kw);\n    Py_DECREF(enc);\n    return r;\n}}",
+                c_str(n),
+                c_str(&spec),
+                f.name
+            );
+        }
     }
     for f in c.statics.iter().filter(built) {
         s.push('\n');
@@ -132,6 +148,55 @@ pub(super) fn member_doc(f: &Function, method: bool) -> String {
     format!("{}{sig}\n--\n\n{}{text}", f.name, f.python_signature())
 }
 
+/// The `antweft._codec` call that gives `target`'s `name` (`m` for a module function) its list and
+/// dict arguments and result; empty when it has none.
+pub(super) fn codec_init(target: &str, name: &str, f: &Function) -> String {
+    let spec = codec_spec(f);
+    if spec.is_empty() {
+        return String::new();
+    }
+    format!(
+        "    {{\n        PyObject *rt = PyImport_ImportModule(\"antweft\");\n        PyObject *r = rt ? PyObject_CallMethod(rt, \"_codec\", \"Oss\", {target}, {}, {}) : NULL;\n        Py_XDECREF(rt);\n        if (!r) {{\n            Py_DECREF(m);\n            return NULL;\n        }}\n        Py_DECREF(r);\n    }}\n",
+        c_str(name),
+        c_str(&spec)
+    )
+}
+
+/// `f`'s list and dict arguments by Python position and its result: `0:ls 2:msi ret:ls`.
+fn codec_spec(f: &Function) -> String {
+    let codec_kind = |native: &str| {
+        native.find("aw_codec_").map(|i| {
+            native[i + "aw_codec_".len()..]
+                .chars()
+                .take_while(|c| c.is_alphanumeric())
+                .collect::<String>()
+        })
+    };
+    let mut spec: Vec<String> = f
+        .params
+        .iter()
+        .filter(|p| p.is_python_arg())
+        .enumerate()
+        .filter_map(|(i, p)| codec_kind(&p.native).map(|k| format!("{i}:{k}")))
+        .collect();
+    if let Some(k) = f.native_result.as_deref().and_then(codec_kind) {
+        spec.push(format!("ret:{k}"));
+    }
+    spec.join(" ")
+}
+
+/// Module init code for module functions taking or returning C++ lists of strings and maps.
+pub(super) fn function_codec_inits(module: &Module) -> String {
+    if module.lang != Lang::C {
+        return String::new();
+    }
+    module
+        .functions
+        .iter()
+        .map(|f| codec_init("m", &f.name, f))
+        .collect()
+}
+
 /// Module init code creating each class's type.
 pub(super) fn class_inits(module: &Module) -> String {
     let mut s = String::new();
@@ -146,34 +211,30 @@ pub(super) fn class_inits(module: &Module) -> String {
             c_str(n)
         );
         // C++ lists of strings and maps cross as a byte payload: `antweft._codec` gives the
-        // methods `list`/`dict` arguments and results.
-        let codec_kind = |native: &str| {
-            native.find("aw_codec_").map(|i| {
-                native[i + "aw_codec_".len()..]
-                    .chars()
-                    .take_while(|c| c.is_alphanumeric())
-                    .collect::<String>()
-            })
-        };
-        for f in c.methods.iter().map(|m| &m.function).chain(c.statics.iter()) {
-            let mut spec: Vec<String> = f
-                .params
-                .iter()
-                .filter(|p| p.is_python_arg())
-                .enumerate()
-                .filter_map(|(i, p)| codec_kind(&p.native).map(|k| format!("{i}:{k}")))
-                .collect();
-            if let Some(k) = f.native_result.as_deref().and_then(codec_kind) {
-                spec.push(format!("ret:{k}"));
-            }
-            if !spec.is_empty() {
-                let _ = writeln!(
-                    s,
-                    "    {{\n        PyObject *rt = PyImport_ImportModule(\"antweft\");\n        PyObject *r = rt ? PyObject_CallMethod(rt, \"_codec\", \"Oss\", aw_cls_{n}, {}, {}) : NULL;\n        Py_XDECREF(rt);\n        if (!r) {{\n            Py_DECREF(m);\n            return NULL;\n        }}\n        Py_DECREF(r);\n    }}",
-                    c_str(&f.name),
-                    c_str(&spec.join(" "))
-                );
-            }
+        // methods (and the constructor, as `__new__`) `list`/`dict` arguments and results.
+        let members = c
+            .methods
+            .iter()
+            .map(|m| (m.function.name.as_str(), &m.function))
+            .chain(c.statics.iter().map(|f| (f.name.as_str(), f)));
+        for (name, f) in members {
+            s.push_str(&codec_init(&format!("aw_cls_{n}"), name, f));
+        }
+        // `async` methods and static functions: awaitable (`antweft._make_async`).
+        let awaitable: Vec<&str> = c
+            .methods
+            .iter()
+            .map(|m| &m.function)
+            .chain(c.statics.iter())
+            .filter(|f| f.is_async && crate::not_built_yet(f).is_none())
+            .map(|f| f.name.as_str())
+            .collect();
+        if !awaitable.is_empty() {
+            let _ = writeln!(
+                s,
+                "    {{\n        PyObject *rt = PyImport_ImportModule(\"antweft\");\n        PyObject *r = rt ? PyObject_CallMethod(rt, \"_make_async\", \"Os\", aw_cls_{n}, {}) : NULL;\n        Py_XDECREF(rt);\n        if (!r) {{\n            Py_DECREF(m);\n            return NULL;\n        }}\n        Py_DECREF(r);\n    }}",
+                c_str(&awaitable.join(" "))
+            );
         }
         // Operator methods (`__eq__`, `__add__`, ...) become Python's operators.
         const OPERATORS: &[&str] = &[

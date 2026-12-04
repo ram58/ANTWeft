@@ -29,105 +29,164 @@ def _operators(cls, names):
         cls.__hash__ = None  # equal objects must hash alike; value equality isn't identity
 
 
-def _make_async(module, names):
-    """Make a module's Rust ``async fn``s awaitable. Called by generated modules.
+def _make_async(owner, names):
+    """Make a module's (or a class's) Rust ``async fn``s awaitable. Called by generated modules.
 
     Each becomes an ``async def`` that runs the native call (which drives the future to
     completion, with the GIL released) on a worker thread, so the event loop keeps running.
     """
     import asyncio
     import functools
+    import types
 
     for name in names.split():
-        blocking = getattr(module, name)
+        blocking = getattr(owner, name)
+        static = not isinstance(owner, types.ModuleType) and isinstance(
+            owner.__dict__.get(name), staticmethod
+        )
 
         @functools.wraps(blocking)
         async def call(*args, _blocking=blocking, **kwargs):
             return await asyncio.to_thread(_blocking, *args, **kwargs)
 
+        setattr(owner, name, staticmethod(call) if static else call)
+
+
+def _make_cancellable(module, names):
+    """Make a module's Go functions taking a ``context.Context`` awaitable. Called by
+    generated modules.
+
+    Each runs on a worker thread with a fresh token in place of the context; cancelling the
+    awaiting task cancels that call's context, so the Go code sees ``ctx.Done()``.
+    """
+    import asyncio
+    import functools
+    import itertools
+
+    tokens = itertools.count(1)
+    for name in names.split():
+        blocking = getattr(module, name)
+
+        @functools.wraps(blocking)
+        async def call(*args, _blocking=blocking, **kwargs):
+            token = next(tokens)
+            work = asyncio.ensure_future(asyncio.to_thread(_blocking, token, *args, **kwargs))
+            try:
+                return await asyncio.shield(work)
+            except asyncio.CancelledError:
+                module._cancel_go(token)
+                # The call returns soon (with the context's error, which nobody waits for).
+                work.add_done_callback(lambda w: w.cancelled() or w.exception())
+                raise
+
         setattr(module, name, call)
 
 
-def _codec(cls, name, spec):
-    """Give a C++ class's method ``list[str]``/``dict`` arguments and results. Called by
-    generated modules.
-
-    They cross as a byte payload the generated C++ reads and writes: counts and lengths as
-    little-endian u64, integers as i64, floats as f64, bools as one byte. ``spec``: the Python
-    argument positions and the result with their kinds (``ls``, or ``m`` + key + value letters).
-    """
+def _codec_encode(kind, value, where):
+    """A ``list[str]`` or ``dict`` as the byte payload the generated C++ reads: counts and lengths
+    as little-endian u64, integers as i64, floats as f64, bools as one byte. ``kind``: ``ls``, or
+    ``m`` + key + value letters (``s`` str, ``i`` int, ``f`` float, ``b`` bool)."""
     import struct
 
-    def enc(kind, v):
-        if kind == "s":
-            b = v.encode() if isinstance(v, str) else None
-            if b is None:
-                raise TypeError(f"{cls.__name__}.{name}() expects str keys and values here, not {type(v).__name__}")
+    def enc(k, v):
+        if k == "s":
+            if not isinstance(v, str):
+                raise TypeError(f"{where}() expects str keys and values here, not {type(v).__name__}")
+            b = v.encode()
             return struct.pack("<Q", len(b)) + b
-        if kind == "i":
+        if k == "i":
             return struct.pack("<q", int(v))
-        if kind == "f":
+        if k == "f":
             return struct.pack("<d", float(v))
         return b"\x01" if v else b"\x00"
 
-    def encode(kind, value):
-        if kind == "ls":
-            items = list(value)
-            return struct.pack("<Q", len(items)) + b"".join(enc("s", x) for x in items)
-        if not isinstance(value, dict):
-            raise TypeError(f"{cls.__name__}.{name}() expects a dict, not {type(value).__name__}")
-        return struct.pack("<Q", len(value)) + b"".join(enc(kind[1], k) + enc(kind[2], v) for k, v in value.items())
+    if kind == "ls":
+        if isinstance(value, (str, bytes)):
+            raise TypeError(f"{where}() expects a list of str, not {type(value).__name__}")
+        items = list(value)
+        return struct.pack("<Q", len(items)) + b"".join(enc("s", x) for x in items)
+    if not isinstance(value, dict):
+        raise TypeError(f"{where}() expects a dict, not {type(value).__name__}")
+    return struct.pack("<Q", len(value)) + b"".join(enc(kind[1], k) + enc(kind[2], v) for k, v in value.items())
 
-    def decode(kind, data):
-        view = memoryview(data)
-        at = 8
-        (n,) = struct.unpack_from("<Q", view, 0)
 
-        def dec(k):
-            nonlocal at
-            if k == "s":
-                (size,) = struct.unpack_from("<Q", view, at)
-                text = bytes(view[at + 8 : at + 8 + size]).decode()
-                at += 8 + size
-                return text
-            if k == "i":
-                (x,) = struct.unpack_from("<q", view, at)
-            elif k == "f":
-                (x,) = struct.unpack_from("<d", view, at)
-            else:
-                x = view[at] != 0
-                at += 1
-                return x
-            at += 8
+def _codec_decode(kind, data):
+    """The value of a payload :func:`_codec_encode` describes."""
+    import struct
+
+    view = memoryview(data)
+    at = 8
+    (n,) = struct.unpack_from("<Q", view, 0)
+
+    def dec(k):
+        nonlocal at
+        if k == "s":
+            (size,) = struct.unpack_from("<Q", view, at)
+            text = bytes(view[at + 8 : at + 8 + size]).decode()
+            at += 8 + size
+            return text
+        if k == "i":
+            (x,) = struct.unpack_from("<q", view, at)
+        elif k == "f":
+            (x,) = struct.unpack_from("<d", view, at)
+        else:
+            x = view[at] != 0
+            at += 1
             return x
+        at += 8
+        return x
 
-        if kind == "ls":
-            return [dec("s") for _ in range(n)]
-        out = {}
-        for _ in range(n):
-            key = dec(kind[1])
-            out[key] = dec(kind[2])
-        return out
+    if kind == "ls":
+        return [dec("s") for _ in range(n)]
+    out = {}
+    for _ in range(n):
+        key = dec(kind[1])
+        out[key] = dec(kind[2])
+    return out
+
+
+def _codec_args(where, spec, args):
+    """``args`` with the lists and dicts ``spec`` names (``0:ls 1:msi``) encoded: a C++
+    constructor's arguments. Called by generated modules."""
+    args = list(args)
+    for part in spec.split():
+        i, kind = part.split(":")
+        if i != "ret" and int(i) < len(args):
+            args[int(i)] = _codec_encode(kind, args[int(i)], where)
+    return tuple(args)
+
+
+def _codec(cls, name, spec):
+    """Give a C++ class's method (or a C++ module function) ``list[str]``/``dict`` arguments and
+    results, as a byte payload (see :func:`_codec_encode`). Called by generated modules.
+    ``spec``: the Python argument positions and the result with their kinds."""
+    import types
 
     parts = dict(p.split(":") for p in spec.split())
-    raw = cls.__dict__[name]
-    is_static = isinstance(raw, staticmethod)
-    target = raw.__func__ if is_static else raw
+    # A class's method or static function, or a module's function.
+    module = isinstance(cls, types.ModuleType)
+    raw = getattr(cls, name) if module else cls.__dict__[name]
+    is_static = module or isinstance(raw, staticmethod)
+    target = raw.__func__ if isinstance(raw, staticmethod) else raw
     by_position = {int(k): v for k, v in parts.items() if k != "ret"}
     result = parts.get("ret")
+    where = f"{cls.__name__}.{name}"
 
     def call(*args):
         args = list(args)
         shift = 0 if is_static else 1  # `self` comes first in a method
         for i, kind in by_position.items():
             if i + shift < len(args):
-                args[i + shift] = encode(kind, args[i + shift])
+                args[i + shift] = _codec_encode(kind, args[i + shift], where)
         value = target(*args)
-        return decode(result, value) if result is not None else value
+        return _codec_decode(result, value) if result is not None else value
 
     call.__name__ = name
     call.__doc__ = getattr(target, "__doc__", None)
-    setattr(cls, name, staticmethod(call) if is_static else call)
+    if module:
+        setattr(cls, name, call)
+    else:
+        setattr(cls, name, staticmethod(call) if is_static else call)
 
 
 # Functions marked @export, by name, for the native side to find.

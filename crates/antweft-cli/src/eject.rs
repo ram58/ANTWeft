@@ -267,7 +267,14 @@ fn eject(root: &Path, dest: &Path, want_cmake: bool, want_bazel: bool) -> Result
                     };
                     let text =
                         std::fs::read_to_string(root.join(header)).map_err(|e| io(e, &root.join(header)))?;
-                    let classes = antweft_build::cpp::classes(&text);
+                    let sources: Vec<PathBuf> = l["sources"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|x| x.as_str().map(PathBuf::from))
+                        .collect();
+                    let free = antweft_build::cpp::free_functions_cross(root, &sources, Path::new(header));
+                    let classes = antweft_build::cpp::classes_of(&text, free);
                     write(
                         &dest.join("ext").join(format!("{module}.{i}.classes.cpp")),
                         &antweft_build::cpp::cpp_wrappers(&format!("../src/{header}"), &classes),
@@ -323,7 +330,9 @@ fn eject(root: &Path, dest: &Path, want_cmake: bool, want_bazel: bool) -> Result
         )?;
     }
     if want_bazel {
-        let (module, build) = bazel_files(&name, &core_libs, &c_modules, &syslibs);
+        // The Python whose headers the @antweft.export library builds with (rules_python's own).
+        let py_version = antweft_build::python::find(root).ok().map(|p| p.version);
+        let (module, build) = bazel_files(&name, &core_libs, &c_modules, &syslibs, py_version);
         write(&dest.join("MODULE.bazel"), &module)?;
         write(&dest.join("BUILD.bazel"), &build)?;
         // The Bazel version these files were checked with (bazelisk reads it).
@@ -1020,6 +1029,9 @@ fn cmake_lists(
     s
 }
 
+/// The rules_python release the ejected `MODULE.bazel` names (for Python's headers).
+const RULES_PYTHON: &str = "1.5.1";
+
 /// One C or C++ file as Bazel builds it.
 struct BazelLib {
     lib: String,
@@ -1028,8 +1040,6 @@ struct BazelLib {
     cpp: bool,
     std: Option<String>,
     uses: Vec<String>,
-    /// It calls `@antweft.export` functions, so it needs Python's headers: left to setup.py.
-    calls_python: bool,
     /// Its C++ classes' generated `extern "C"` functions.
     wrappers: Vec<String>,
     /// A library folder's other sources and its include folders (project-relative).
@@ -1039,16 +1049,18 @@ struct BazelLib {
 
 /// `MODULE.bazel` and `BUILD.bazel` for the C and C++ libraries: a `cc_library` per file and a
 /// `cc_shared_library` named as Antweft names it. The Python extensions, Rust and Go stay with
-/// setup.py; a library calling `@antweft.export` functions needs Python's headers, so it isn't
-/// described here.
+/// setup.py. The `@antweft.export` functions' library builds with Python's headers from
+/// rules_python, at the version that ejected the project (`py_version`).
 fn bazel_files(
     name: &str,
     libs: &[serde_json::Value],
     c_modules: &[&project::SourceFile],
     syslibs: &BTreeMap<String, NativeLibs>,
+    py_version: Option<(u32, u32)>,
 ) -> (String, String) {
     use std::fmt::Write as _;
-    let module = format!(
+    let exports = libs.iter().any(|l| l["kind"].as_str() == Some("exports"));
+    let mut module = format!(
         "# Ejected from Antweft {}. Yours now: edit freely.\nmodule(name = \"{}\")\n\nbazel_dep(name = \"rules_cc\", version = \"0.2.29\")\nbazel_dep(name = \"platforms\", version = \"1.0.0\")\n",
         crate::VERSION,
         name.chars()
@@ -1059,11 +1071,42 @@ fn bazel_files(
             })
             .collect::<String>()
     );
+    let (major, minor) = py_version.unwrap_or((3, 12));
+    if exports {
+        let _ = write!(
+            module,
+            "bazel_dep(name = \"rules_python\", version = \"{RULES_PYTHON}\")\n\n\
+             # Python's headers for the @antweft.export library: the version that ejected this project.\n\
+             python = use_extension(\"@rules_python//python/extensions:python.bzl\", \"python\")\n\
+             python.toolchain(python_version = \"{major}.{minor}\", is_default = True)\n"
+        );
+    }
     let mut b = format!(
         "# Ejected from Antweft {}. Yours now: edit freely.\n# The project's C and C++ files as libraries; setup.py builds the Python modules.\n\
          load(\"@rules_cc//cc:defs.bzl\", \"cc_library\", \"cc_shared_library\")\n",
         crate::VERSION
     );
+    let shared_name = |lib: &str| {
+        format!(
+            "select({{\n        \"@platforms//os:windows\": \"lib{lib}.dll\",\n\
+             \x20       \"@platforms//os:macos\": \"lib{lib}.dylib\",\n        \"//conditions:default\": \"lib{lib}.so\",\n    }})"
+        )
+    };
+    if exports {
+        // Python's own symbols come from the process that loads it, as for an extension module;
+        // Windows links Python's import library.
+        let lib = antweft_build::core::EXPORTS_LIB;
+        let _ = write!(
+            b,
+            "\n# The @antweft.export Python functions, for native code to call by name.\ncc_library(\n    name = \"{lib}\",\n    \
+             srcs = [\"ext/{lib}.c\"],\n    deps = [\"@rules_python//python/cc:current_py_cc_headers\"] + select({{\n        \
+             \"@platforms//os:windows\": [\"@rules_python//python/cc:current_py_cc_libs\"],\n        \"//conditions:default\": [],\n    }}),\n    \
+             linkstatic = True,\n)\n\ncc_shared_library(\n    name = \"lib{lib}\",\n    deps = [\":{lib}\"],\n    \
+             user_link_flags = select({{\n        \"@platforms//os:macos\": [\"-Wl,-undefined,dynamic_lookup\"],\n        \"//conditions:default\": [],\n    }}),\n    \
+             shared_lib_name = {},\n)\n",
+            shared_name(lib)
+        );
+    }
     // A project of plain C files may have no headers: Bazel refuses an empty glob unless told.
     let headers = "glob([\"src/**/*.h\", \"src/**/*.hh\", \"src/**/*.hpp\"], allow_empty = True)";
     // Every C or C++ file: as the core describes it, or a plain module's file on its own.
@@ -1074,13 +1117,7 @@ fn bazel_files(
         };
         let uses: Vec<String> = l["uses"]
             .as_array()
-            .map(|u| {
-                u.iter()
-                    .filter_map(|x| x.as_str())
-                    .filter(|u| *u != "antweft_exports")
-                    .map(String::from)
-                    .collect()
-            })
+            .map(|u| u.iter().filter_map(|x| x.as_str()).map(String::from).collect())
             .unwrap_or_default();
         entries.push(BazelLib {
             lib: l["lib"].as_str().unwrap_or_default().to_string(),
@@ -1089,9 +1126,6 @@ fn bazel_files(
             cpp: kind == "cpp",
             std: l["std"].as_str().map(String::from),
             uses,
-            calls_python: l["uses"]
-                .as_array()
-                .is_some_and(|u| u.iter().any(|x| x == "antweft_exports")),
             wrappers: class_wrappers(l),
             more_sources: lib_sources(l).0.into_iter().skip(1).collect(),
             include_dirs: lib_sources(l).1,
@@ -1109,7 +1143,6 @@ fn bazel_files(
                 cpp: antweft_build::is_cpp(&f.path),
                 std: None,
                 uses: Vec::new(),
-                calls_python: false,
                 wrappers: Vec::new(),
                 more_sources: f
                     .c_lib
@@ -1131,19 +1164,11 @@ fn bazel_files(
         cpp,
         std,
         uses,
-        calls_python,
         wrappers,
         more_sources,
         include_dirs,
     } in entries
     {
-        if calls_python {
-            let _ = writeln!(
-                b,
-                "\n# lib{lib} calls @antweft.export Python functions: built by setup.py (CMake), not here."
-            );
-            continue;
-        }
         let dir = Path::new(&source)
             .parent()
             .map(project::display)
@@ -1204,14 +1229,14 @@ fn bazel_files(
             b,
             "{sys_note}\ncc_library(\n    name = \"{lib}\",\n    srcs = [{}],\n    hdrs = {headers},\n    includes = [{include}],{copts}{linkopts}\n    deps = [{}],\n    # Only the cc_shared_library below makes lib{lib}.so; without this, both would.\n    linkstatic = True,\n)\n\n\
              cc_shared_library(\n    name = \"lib{lib}\",\n    deps = [\":{lib}\"],\n    dynamic_deps = [{}],\n\
-             \x20   shared_lib_name = select({{\n        \"@platforms//os:windows\": \"lib{lib}.dll\",\n\
-             \x20       \"@platforms//os:macos\": \"lib{lib}.dylib\",\n        \"//conditions:default\": \"lib{lib}.so\",\n    }}),\n)\n",
+             \x20   shared_lib_name = {},\n)\n",
             srcs.join(", "),
             deps.join(", "),
             uses.iter()
                 .map(|u| format!("\":lib{u}\""))
                 .collect::<Vec<_>>()
-                .join(", ")
+                .join(", "),
+            shared_name(&lib)
         );
     }
     (module, b)

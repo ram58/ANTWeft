@@ -133,7 +133,19 @@ pub fn scan_with(module: &str, path: &Path, source: &str, c_type: CTypeLookup) -
                     });
                     continue;
                 }
-                match function(&decls, node, name, line) {
+                match function(&decls, node, name, line)
+                    .and_then(|f| with_arrays(f, &array_comment(&lines, node)))
+                {
+                    Ok(f) if f.is_async => m.skipped.push(Skipped {
+                        name: shown,
+                        line,
+                        reason:
+                            "a method taking a `context.Context`; functions taking one cross (awaitable, \
+                                 cancelled with their asyncio task), methods don't yet"
+                                .into(),
+                        hint: Some("wrap it in a function taking the context and the object".into()),
+                        file: None,
+                    }),
                     Ok(f) => {
                         let receiver = if pointer { Receiver::Mut } else { Receiver::Shared };
                         class_of(&mut m, &decls, &owner).methods.push(Method {
@@ -172,7 +184,8 @@ pub fn scan_with(module: &str, path: &Path, source: &str, c_type: CTypeLookup) -
                 || matches!(inner, Some(Type::Option { some }) if matches!(&**some, Type::Object { name, .. } if name == c))
         };
         match class {
-            Some(c) if returns(&c) => {
+            // A constructor taking a context stays an awaitable function returning the object.
+            Some(c) if returns(&c) && !f.is_async => {
                 let mut f = m.functions.remove(i);
                 // The constructor gives an object or fails: a nil pointer is reported as an error.
                 f.result = f.result.map(|r| match r {
@@ -236,6 +249,30 @@ fn function(d: &Decls, node: Node, name: &str, line: usize) -> Result<Function, 
                 "parameter_declaration" => {
                     let ty_node = decl.child_by_field_name("type").expect("a parameter has a type");
                     let mut native = text(src, ty_node).to_string();
+                    // `ctx context.Context` first: Python awaits the function, and cancelling the
+                    // asyncio task cancels the context.
+                    if native == "context.Context" {
+                        if !params.is_empty() {
+                            return Err((
+                                "a `context.Context` that isn't the first parameter".into(),
+                                Some("take it first, as Go code usually does"),
+                            ));
+                        }
+                        let mut nc = decl.walk();
+                        let name = decl
+                            .children_by_field_name("name", &mut nc)
+                            .next()
+                            .map_or_else(|| "ctx".to_string(), |n| text(src, n).to_string());
+                        params.push(Param::new(
+                            if name == "_" { "ctx".into() } else { name },
+                            Type::Int {
+                                signed: true,
+                                bits: 64,
+                            },
+                            native,
+                        ));
+                        continue;
+                    }
                     // A `func(..)` parameter, or a named func type: a Python callback.
                     // Its native spelling is the func type itself, which a func literal matches.
                     let func = match ty_node.kind() {
@@ -331,8 +368,10 @@ fn function(d: &Decls, node: Node, name: &str, line: usize) -> Result<Function, 
             ));
         }
     }
+    let cancellable = params.first().is_some_and(Param::is_go_context);
     let mut f = Function::new(name.to_string(), params, result, native_result, line);
     f.gil = Gil::Release; // every Go call releases the GIL
+    f.is_async = cancellable;
     Ok(f)
 }
 

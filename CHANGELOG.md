@@ -2,6 +2,35 @@
 
 ## Unreleased
 
+### Crate folders and eject
+- **Rust crate folders are in the shared native core:** their `#[no_mangle] pub extern "C"` functions, from any
+  file under `src/`, are callable from C and Go, as a single file's are, and eject builds them.
+- **Rust crate folders build for Wasm** (`antweft run --wasm`).
+- **`eject --bazel` builds the `@antweft.export` library** with Python's headers from rules_python (the version that
+  ejected the project), and the C and C++ files calling it link it. Before, they were left to setup.py.
+
+### Async
+- **Rust async methods and static functions are awaitable**, like async functions.
+- **Go functions taking a `context.Context` first are awaitable and cancellable:** Python doesn't pass the context,
+  and cancelling the asyncio task cancels it.
+
+### Arrays
+- **Go methods take arrays** named in `antweft: array`, as functions do (Rust, C and C++ methods already did).
+- **A GPU tensor is refused with its device named**, instead of a NumPy error.
+- **A Rust callback taking or returning an array** is refused by `check` with why, instead of failing the build.
+
+### C++ reach
+- **A C++ header's ordinary functions cross**, global or in namespaces (`geo::mean` is `geo.mean`), through
+  generated `extern "C"` wrappers. Before, they were read as C and failed to link. Overloads: the first crosses,
+  `check` lists the others.
+- **Outputs:** a non-const `T&` of a number or `bool` comes back after the result (`dx, dy = s.delta()`); a `void`
+  function's one `std::string&`, vector, list of strings or map output is its result. C gets the same for
+  `double *out_mean`-style parameters.
+- **Classes as parameters and results:** `const Point&`, `Point&` and `Point*` take an object of another class in
+  the header; a `Point` result is a new object.
+- **Constructors take lists of strings and maps.**
+- **Function templates** cross per instance: `// antweft: instantiate clamp<int64_t> as clamp_i`.
+
 ### C and C++ libraries of many files
 - **A folder with `include/` and C or C++ sources is one module** named after the folder: its API is every header
   under `include/` (functions and C++ classes), and every source (not tests, examples, benchmarks) compiles with

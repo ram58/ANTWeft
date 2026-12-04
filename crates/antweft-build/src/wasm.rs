@@ -289,11 +289,12 @@ pub fn build_wasm(
         // A C++ file's classes: their generated extern "C" functions, built without exceptions.
         let mut extra = Vec::new();
         if crate::c::is_cpp(&m.path)
-            && !m.classes.is_empty()
             && let Some(header) = crate::c::cpp_header(root, &m.path)
+            && let Ok(text) = std::fs::read_to_string(root.join(&header))
+            && crate::cpp::needs_wrappers(&crate::cpp::classes(&text))
         {
+            // A single C++ file (library folders don't build for Wasm): its free functions cross.
             let header = root.join(header);
-            let text = std::fs::read_to_string(&header).map_err(|e| BuildError::io(e, &header))?;
             let classes = crate::cpp::classes(&text);
             let wrappers = dir.join("classes.cpp");
             std::fs::create_dir_all(&dir).map_err(|e| BuildError::io(e, &dir))?;
@@ -354,18 +355,22 @@ pub fn build_wasm(
                 built.left_out.push((m.name.clone(), f.name.clone(), why));
             }
         }
+        let guest_dir = format!("guest-{}", m.name);
+        // A crate folder: the guest depends on it, built from its own Cargo.toml for Wasm.
         if let Some(c) = &m.cargo {
-            return Err(BuildError::new(
-                format!(
-                    "`{}` is a crate folder; Wasm builds take single .rs files for now",
-                    c.dir.display()
-                ),
-                c.dir.display().to_string(),
-                "build it natively (without --wasm)",
-            ));
+            let dir = root.join(&c.dir);
+            let (manifest, lib) = antweft_gen::wasm_guest_on(&names, m, &c.package, &dir.to_string_lossy());
+            write_if_changed(&ws.join(&guest_dir).join("Cargo.toml"), &manifest)?;
+            write_if_changed(&ws.join(&guest_dir).join("lib.rs"), &lib)?;
+            write_if_changed(
+                &ws.join(&guest_dir).join("world.wit"),
+                &antweft_gen::wit_world(&names, m),
+            )?;
+            members.push(guest_dir);
+            jobs.push((m, names));
+            continue;
         }
         let user_dir = format!("user-{}", m.name);
-        let guest_dir = format!("guest-{}", m.name);
         let source = root.join(&m.path);
         write_if_changed(
             &ws.join(&user_dir).join("Cargo.toml"),

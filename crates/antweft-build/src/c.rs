@@ -584,6 +584,20 @@ fn compile_source(
     Ok((obj, deps))
 }
 
+/// The module's sources: a library folder's, or its one file.
+pub fn module_sources(m: &antweft_core::Module) -> Vec<PathBuf> {
+    match &m.c_lib {
+        Some(l) => l.sources.clone(),
+        None => vec![m.path.clone()],
+    }
+}
+
+/// Whether `header`'s functions outside `extern "C"` are C++ functions for this module (see
+/// [`crate::cpp::free_functions_cross`]).
+pub fn free_functions_cross(root: &Path, m: &antweft_core::Module, header: &Path) -> bool {
+    crate::cpp::free_functions_cross(root, &module_sources(m), header)
+}
+
 /// A C++ file's classes as `extern "C"` functions (see `cpp`), compiled beside it with the same
 /// standard; `None` when its header has no class Python can make.
 fn cpp_class_wrappers(
@@ -598,8 +612,8 @@ fn cpp_class_wrappers(
     let Ok(text) = std::fs::read_to_string(header) else {
         return Ok(None);
     };
-    let classes = crate::cpp::classes(&text);
-    if !classes.iter().any(|k| k.constructor.is_some()) {
+    let classes = crate::cpp::classes_of(&text, free_functions_cross(root, m, header));
+    if !crate::cpp::needs_wrappers(&classes) {
         return Ok(None);
     }
     let src = build_dir.join(format!("{tag}.classes.cpp"));

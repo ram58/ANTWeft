@@ -1005,12 +1005,12 @@ fn cpp_classes_are_python_classes() {
         &[
             (
                 "counter.hpp",
-                "#pragma once\n#include <cstdint>\n#include <map>\n#include <string>\n\n\
+                "#pragma once\n#include <cstdint>\n#include <set>\n#include <string>\n\n\
                  /// Counts up.\nclass Counter {\npublic:\n    explicit Counter(int64_t start);\n    ~Counter();\n\
                  \x20   /// Adds and returns the total.\n    int64_t add(int64_t by);\n    int64_t total() const { return n_; }\n\
                  \x20   double half() const;\n    int64_t fail(int64_t x);\n    void rename(const std::string &s);\n\
                  private:\n    int64_t n_;\n};\n\n\
-                 class NoCtor {\npublic:\n    NoCtor(const std::map<int, int> &m);\n    int32_t x() const;\n};\n\n\
+                 class NoCtor {\npublic:\n    NoCtor(const std::set<int> &s);\n    int32_t x() const;\n};\n\n\
                  #ifdef __cplusplus\nextern \"C\" {\n#endif\nint64_t live_counters(void);\n#ifdef __cplusplus\n}\n#endif\n",
             ),
             (
@@ -1020,7 +1020,7 @@ fn cpp_classes_are_python_classes() {
                  int64_t Counter::add(int64_t by) { n_ += by; return n_; }\ndouble Counter::half() const { return n_ / 2.0; }\n\
                  int64_t Counter::fail(int64_t x) { if (x < 0) throw std::runtime_error(\"negative\"); return x; }\n\
                  void Counter::rename(const std::string &) {}\n\
-                 NoCtor::NoCtor(const std::map<int, int> &) {}\nint32_t NoCtor::x() const { return 1; }\n\
+                 NoCtor::NoCtor(const std::set<int> &) {}\nint32_t NoCtor::x() const { return 1; }\n\
                  extern \"C\" int64_t live_counters(void) { return live; }\n",
             ),
             (
@@ -1456,6 +1456,78 @@ fn rust_async_functions_are_awaitable() {
     assert!(text.lines().any(|l| l == "20"), "{text}");
 }
 
+/// Rust `async` methods and static functions are awaitable like async functions (an `async fn
+/// new` is an awaitable static, not the constructor); the stub says `async def`.
+#[test]
+fn rust_async_methods_are_awaitable() {
+    let dir = temp_project(
+        "rust-async-methods",
+        &[
+            (
+                "acct.rs",
+                "pub struct Account { total: i64 }\n\nimpl Account {\n    pub fn new(start: i64) -> Account { Account { total: start } }\n\
+                 \x20   /// Waits, then adds.\n    pub async fn deposit(&mut self, x: i64, ms: u64) -> i64 {\n\
+                 \x20       std::thread::sleep(std::time::Duration::from_millis(ms));\n        self.total += x;\n        self.total\n    }\n\
+                 \x20   pub async fn total(&self) -> i64 { self.total }\n\
+                 \x20   pub async fn open(start: i64) -> Account { Account { total: start * 10 } }\n}\n",
+            ),
+            (
+                "main.py",
+                "import asyncio, inspect, time, acct\n\nasync def main():\n    a = acct.Account(5)\n\
+                 \x20   print(await a.deposit(3, 10), await a.total())\n\
+                 \x20   b = await acct.Account.open(2)\n    print(await b.total())\n\
+                 \x20   t = time.perf_counter()\n    xs = [acct.Account(i) for i in range(4)]\n\
+                 \x20   r = await asyncio.gather(*(x.deposit(1, 200) for x in xs))\n    print(r, time.perf_counter() - t < 0.6)\n\n\
+                 print(inspect.iscoroutinefunction(acct.Account.deposit))\nasyncio.run(main())\n",
+            ),
+        ],
+    );
+    let (code, text) = run_in(&dir, &["run", "main.py"], &[]);
+    assert_eq!(code, Some(0), "{text}");
+    assert!(text.contains("True\n8 8\n20\n[1, 2, 3, 4] True"), "{text}");
+    let stub = std::fs::read_to_string(dir.join("typings/acct.pyi")).unwrap();
+    assert!(
+        stub.contains("async def deposit(self, x: int, ms: int) -> int:"),
+        "{stub}"
+    );
+}
+
+/// A Go function taking a `context.Context` first is awaitable; Python doesn't pass the context,
+/// and cancelling the asyncio task cancels it, so the Go code stops at `ctx.Done()`.
+#[test]
+fn go_contexts_cancel_with_their_task() {
+    let dir = temp_project(
+        "go-context",
+        &[
+            (
+                "waiter.go",
+                "package waiter\n\nimport (\n\t\"context\"\n\t\"sync/atomic\"\n\t\"time\"\n)\n\nvar stopped atomic.Int64\n\n\
+                 // Wait waits ms milliseconds, or until the context is cancelled.\n\
+                 func Wait(ctx context.Context, ms int64) (int64, error) {\n\
+                 \tselect {\n\tcase <-time.After(time.Duration(ms) * time.Millisecond):\n\t\treturn ms, nil\n\
+                 \tcase <-ctx.Done():\n\t\tstopped.Add(1)\n\t\treturn 0, ctx.Err()\n\t}\n}\n\n\
+                 // Stopped is how many waits were cancelled.\nfunc Stopped() int64 { return stopped.Load() }\n",
+            ),
+            (
+                "main.py",
+                "import asyncio, inspect, time, waiter\n\nasync def main():\n    print(await waiter.Wait(10))\n\
+                 \x20   t = time.perf_counter()\n    task = asyncio.create_task(waiter.Wait(10000))\n    await asyncio.sleep(0.1)\n    task.cancel()\n\
+                 \x20   try:\n        await task\n    except asyncio.CancelledError:\n        print('cancelled')\n\
+                 \x20   for _ in range(200):\n        if waiter.Stopped() == 1:\n            break\n        await asyncio.sleep(0.01)\n\
+                 \x20   print(waiter.Stopped(), time.perf_counter() - t < 5)\n\n\
+                 print(inspect.iscoroutinefunction(waiter.Wait))\nasyncio.run(main())\n",
+            ),
+        ],
+    );
+    let (code, text) = run_in(&dir, &["run", "main.py"], &[]);
+    assert_eq!(code, Some(0), "{text}");
+    assert!(text.contains("True\n10\ncancelled\n1 True"), "{text}");
+    let stub = std::fs::read_to_string(dir.join("typings/waiter.pyi")).unwrap();
+    assert!(stub.contains("async def Wait(ms: int) -> int:"), "{stub}");
+    let (_, check) = run_in(&dir, &["check"], &[]);
+    assert!(check.contains("Wait(ms: int) -> int"), "{check}");
+}
+
 /// C++ inheritance (a derived class gets its public base's methods; virtual calls dispatch to
 /// the derived class) and class templates instantiated by `antweft: instantiate`; an abstract
 /// base and an un-instantiated template are explained.
@@ -1532,6 +1604,134 @@ fn cpp_maps_and_string_lists() {
     );
     let stub = std::fs::read_to_string(dir.join("typings/index.pyi")).unwrap();
     assert!(stub.contains("def counts(self) -> dict[str, int]:"), "{stub}");
+}
+
+/// The C++ limits closed in 0.1.2: free functions outside `extern "C"` (and their overloads),
+/// non-const reference outputs, other classes as parameters and results, constructors taking
+/// lists and maps, and function templates through `antweft: instantiate`. Every object is freed
+/// once; C gains scalar out-parameters (`double *out_mean`) the same way.
+#[test]
+fn cpp_outputs_classes_free_functions_and_templates() {
+    let dir = temp_project(
+        "cpp-limits",
+        &[
+            (
+                "geo.hpp",
+                "#pragma once\n#include <cstdint>\n#include <map>\n#include <string>\n#include <vector>\n\n\
+                 int64_t alive();\n\n/// A point.\nclass Point {\npublic:\n    Point(double x, double y);\n    Point(const Point &o);\n    ~Point();\n\
+                 \x20   double x() const { return x_; }\n    double y() const { return y_; }\nprivate:\n    double x_, y_;\n};\n\n\
+                 class Segment {\npublic:\n    Segment(const Point &a, const Point &b) : a_(a), b_(b) {}\n\
+                 \x20   Point mid() const { return Point((a_.x() + b_.x()) / 2, (a_.y() + b_.y()) / 2); }\n\
+                 \x20   void copy_start(Point *p) const { *p = a_; }\n\
+                 \x20   void delta(double &dx, double &dy, bool &flat) const { dx = b_.x() - a_.x(); dy = b_.y() - a_.y(); flat = dy == 0; }\n\
+                 \x20   int64_t split(int64_t n, double &step) const { step = (b_.x() - a_.x()) / n; return n; }\n\
+                 \x20   void label(std::string &out) const { out = \"seg\"; }\n\
+                 \x20   // antweft: instantiate scaled<double> as scaled_f, scaled<int64_t> as scaled_i\n\
+                 \x20   template <class T> T scaled(T k) const { return (T)((b_.x() - a_.x()) * k); }\n\
+                 \x20   Point &start() { return a_; }\nprivate:\n    Point a_, b_;\n};\n\n\
+                 class Tags {\npublic:\n    Tags(const std::vector<std::string> &names, const std::map<std::string, int64_t> &w) : n_((int64_t)names.size() + (int64_t)w.size()) {}\n\
+                 \x20   int64_t count() const { return n_; }\nprivate:\n    int64_t n_;\n};\n\n\
+                 namespace geo {\ndouble mean(const std::vector<double> &xs);\nint64_t twice(int64_t x);\nint64_t twice(double x);\n\
+                 void divmod(int64_t a, int64_t b, int64_t &q, int64_t &r);\nstd::map<std::string, int64_t> census(const std::vector<std::string> &names);\n\
+                 // antweft: instantiate clamp<int64_t> as clamp_i, clamp<double> as clamp_f\n\
+                 template <class T> T clamp(T x, T lo, T hi) { return x < lo ? lo : (x > hi ? hi : x); }\n\
+                 inline double dist2(const Point &a, const Point &b) { double dx = a.x() - b.x(), dy = a.y() - b.y(); return dx * dx + dy * dy; }\n}\n",
+            ),
+            (
+                "geo.cpp",
+                "#include \"geo.hpp\"\nstatic int64_t live = 0;\nint64_t alive() { return live; }\n\
+                 Point::Point(double x, double y) : x_(x), y_(y) { live++; }\nPoint::Point(const Point &o) : x_(o.x_), y_(o.y_) { live++; }\nPoint::~Point() { live--; }\n\
+                 namespace geo {\ndouble mean(const std::vector<double> &xs) { double s = 0; for (double x : xs) s += x; return xs.empty() ? 0 : s / xs.size(); }\n\
+                 int64_t twice(int64_t x) { return 2 * x; }\nint64_t twice(double x) { return (int64_t)(2 * x); }\n\
+                 void divmod(int64_t a, int64_t b, int64_t &q, int64_t &r) { q = a / b; r = a % b; }\n\
+                 std::map<std::string, int64_t> census(const std::vector<std::string> &names) { std::map<std::string, int64_t> m; for (auto &n : names) m[n]++; return m; }\n}\n",
+            ),
+            (
+                "stats.c",
+                "#include <stddef.h>\n#include <stdbool.h>\n\
+                 int count_mean(const double *xs, size_t n, double *out_mean, bool *out_empty) {\n\
+                 \x20   double s = 0;\n    for (size_t i = 0; i < n; i++) s += xs[i];\n    *out_mean = n ? s / n : 0;\n    *out_empty = n == 0;\n    return (int)n;\n}\n",
+            ),
+            (
+                "main.py",
+                "import gc, geo, stats\nfrom geo import Point, Segment, Tags\n\
+                 a, b = Point(0, 0), Point(3, 4)\ns = Segment(a, b)\nm = s.mid()\nprint(m.x(), m.y())\n\
+                 print(s.delta(), s.split(3), s.label(), s.scaled_f(2.0), s.scaled_i(3))\n\
+                 p = Point(9, 9)\ns.copy_start(p)\nprint(p.x())\n\
+                 print(geo.mean([1.0, 2.0, 6.0]), geo.twice(21), geo.divmod(17, 5), geo.census([\"a\", \"b\", \"a\"]))\n\
+                 print(geo.clamp_i(15, 0, 10), geo.clamp_f(-1.5, 0.0, 1.0), geo.dist2(a, b))\n\
+                 print(Tags([\"x\", \"y\"], {\"k\": 1}).count())\n\
+                 print(stats.count_mean([1.0, 2.0]), stats.count_mean([]))\n\
+                 del a, b, s, m, p\ngc.collect()\nprint(\"alive\", geo.alive())\n",
+            ),
+        ],
+    );
+    let (code, text) = run_in(&dir, &["run", "main.py"], &[]);
+    assert_eq!(code, Some(0), "{text}");
+    assert!(
+        text.contains(
+            "1.5 2.0\n(3.0, 4.0, False) (3, 1.0) seg 6.0 9\n0.0\n3.0 42 (3, 2) {'a': 2, 'b': 1}\n10 0.0 25.0\n3\n(2, 1.5, False) (0, 0.0, True)\nalive 0"
+        ),
+        "{text}"
+    );
+    let (_, check) = run_in(&dir, &["check"], &[]);
+    for want in [
+        "mean(xs: list[float]) -> float",
+        "divmod(a: int, b: int) -> tuple[int, int]",
+        "clamp_f(x: float, lo: float, hi: float) -> float",
+        "dist2(a: Point, b: Point) -> float",
+        "class Segment(a: Point, b: Point)",
+        "delta() -> tuple[float, float, bool]",
+        "label() -> str",
+        "class Tags(names: list[str], w: dict[str, int])",
+        "returns a pointer or reference to `Point`",
+        "an overload of a function already crossing",
+        "count_mean(xs: list[float]) -> tuple[int, float, bool]",
+    ] {
+        assert!(check.contains(want), "missing {want:?}: {check}");
+    }
+}
+
+/// A Rust crate folder (its own Cargo.toml, `mod` files) builds for Wasm from that manifest and
+/// prints what the native build prints.
+#[test]
+fn crate_folders_build_for_wasm() {
+    let dir = temp_project(
+        "crate-wasm",
+        &[
+            (
+                "textkit/Cargo.toml",
+                "[package]\nname = \"text-kit\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            ),
+            (
+                "textkit/src/lib.rs",
+                "mod util;\n/// Words in the text.\npub fn words(text: &str) -> usize { util::split(text).len() }\npub fn shout(text: &str) -> String { text.to_uppercase() }\n",
+            ),
+            (
+                "textkit/src/util.rs",
+                "pub fn split(t: &str) -> Vec<&str> { t.split_whitespace().collect() }\n",
+            ),
+            (
+                "main.py",
+                "import textkit\nprint(textkit.words('a b  c'), textkit.shout('hi'))\n",
+            ),
+        ],
+    );
+    let output = |args: &[&str]| {
+        let _machine = shared_machine();
+        let out = Command::new(env!("CARGO_BIN_EXE_antweft"))
+            .args(args)
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        (out.status.code(), stdout(&out), stderr(&out))
+    };
+    let (code, native, err) = output(&["run", "main.py"]);
+    assert_eq!(code, Some(0), "{err}");
+    let (code, wasm, err) = output(&["run", "--wasm", "--yes", "main.py"]);
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(wasm, native, "{err}");
+    assert_eq!(wasm.trim_end(), "3 HI");
 }
 
 /// A C++ class crosses into Wasm as a component resource (strings, numbers and number lists,
@@ -1649,7 +1849,7 @@ fn numpy_arrays_cross_in_every_language() {
             ),
             (
                 "main.py",
-                "# /// script\n# dependencies = [\"numpy\"]\n# ///\nimport gc, sys\nimport numpy as np\nimport img, inplace, norm, post, pre\n\n# Rust: ndarray views in, owned arrays out; &mut [f32] written in place.\nim = np.arange(24, dtype=np.uint8).reshape(2, 3, 4)\nchw = img.to_chw(im)\nprint(\"rust\", chw.shape, chw.dtype, np.allclose(chw, im.transpose(2, 0, 1) / 255))\na = np.arange(4, dtype=np.float32); inplace.scale(a, 2); print(\"inplace\", a.tolist())\nprint(\"strided\", img.col_sums(np.arange(6, dtype=np.float32).reshape(2, 3)[:, ::-1]).tolist())\nprint(\"list\", img.col_sums([[1, 2], [3, 4]]).tolist())\n# C: sizes from shapes, a malloc'd result handed over.\nprint(\"c\", pre.grey(np.full((2, 3, 3), 200, dtype=np.uint8)).tolist(), pre.squares(4).tolist())\n# C++: written in place.\nm = np.array([[3, 4], [0, 5]], dtype=np.float32); norm.normalize_rows(m); print(\"cpp\", m.tolist())\n# Go: slices over the caller's memory, a slice result.\nprint(\"go\", post.Argmax(np.array([[1, 9, 3], [7, 0, 0]], dtype=np.float32)).tolist())\n\n# DLPack: an object with only __dlpack__ (as a PyTorch tensor has).\nclass Tensor:\n    def __init__(self, a): self.a = a\n    def __dlpack__(self, **kw): return self.a.__dlpack__(**kw)\n    def __dlpack_device__(self): return self.a.__dlpack_device__()\nprint(\"dlpack\", pre.dot(Tensor(np.arange(3.0)), np.ones(3)))\n\n# Errors name the argument.\nfor call in (lambda: pre.dot(np.arange(3.0), np.ones(4)),\n             lambda: inplace.scale(np.arange(3.0), 1),\n             lambda: img.to_chw(np.zeros((2, 2), dtype=np.uint8))):\n    try:\n        call()\n    except (TypeError, ValueError) as e:\n        print(type(e).__name__, e)\n\n# Results are freed with their arrays: memory stays flat over many big results.\ndef rss():\n    if sys.platform == \"win32\":\n        import ctypes, ctypes.wintypes as w\n        class C(ctypes.Structure):\n            _fields_ = [(\"cb\", w.DWORD), (\"faults\", w.DWORD)] + [(n, ctypes.c_size_t) for n in (\"peak\", \"ws\", \"a\", \"b\", \"c\", \"d\", \"e\", \"f\")]\n        c = C(); c.cb = ctypes.sizeof(c)\n        ctypes.WinDLL(\"psapi\").GetProcessMemoryInfo(ctypes.WinDLL(\"kernel32\").GetCurrentProcess(), ctypes.byref(c), c.cb)\n        return c.peak / (1 << 20)\n    import resource\n    r = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss\n    return r / (1 << 20) if sys.platform == \"darwin\" else r / 1024\nfor _ in range(20):\n    img.grid(1000, 1000); pre.grey(np.zeros((1000, 1000, 3), dtype=np.uint8)); post.Grid(1000, 1000)\ngc.collect(); before = rss()\nfor _ in range(200):\n    img.grid(1000, 1000); pre.grey(np.zeros((1000, 1000, 3), dtype=np.uint8)); post.Grid(1000, 1000)\ngc.collect()\nprint(\"flat\", rss() - before < 64)\n",
+                "# /// script\n# dependencies = [\"numpy\"]\n# ///\nimport gc, sys\nimport numpy as np\nimport img, inplace, norm, post, pre\n\n# Rust: ndarray views in, owned arrays out; &mut [f32] written in place.\nim = np.arange(24, dtype=np.uint8).reshape(2, 3, 4)\nchw = img.to_chw(im)\nprint(\"rust\", chw.shape, chw.dtype, np.allclose(chw, im.transpose(2, 0, 1) / 255))\na = np.arange(4, dtype=np.float32); inplace.scale(a, 2); print(\"inplace\", a.tolist())\nprint(\"strided\", img.col_sums(np.arange(6, dtype=np.float32).reshape(2, 3)[:, ::-1]).tolist())\nprint(\"list\", img.col_sums([[1, 2], [3, 4]]).tolist())\n# C: sizes from shapes, a malloc'd result handed over.\nprint(\"c\", pre.grey(np.full((2, 3, 3), 200, dtype=np.uint8)).tolist(), pre.squares(4).tolist())\n# C++: written in place.\nm = np.array([[3, 4], [0, 5]], dtype=np.float32); norm.normalize_rows(m); print(\"cpp\", m.tolist())\n# Go: slices over the caller's memory, a slice result.\nprint(\"go\", post.Argmax(np.array([[1, 9, 3], [7, 0, 0]], dtype=np.float32)).tolist())\n\n# DLPack: an object with only __dlpack__ (as a PyTorch tensor has).\nclass Tensor:\n    def __init__(self, a): self.a = a\n    def __dlpack__(self, **kw): return self.a.__dlpack__(**kw)\n    def __dlpack_device__(self): return self.a.__dlpack_device__()\nprint(\"dlpack\", pre.dot(Tensor(np.arange(3.0)), np.ones(3)))\n# On a GPU (as `__dlpack_device__` says): refused before reading its memory.\nclass GpuTensor(Tensor):\n    def __dlpack_device__(self): return (2, 0)\ntry:\n    pre.dot(GpuTensor(np.arange(3.0)), np.ones(3))\nexcept TypeError as e:\n    print(\"gpu\", e)\n\n# Errors name the argument.\nfor call in (lambda: pre.dot(np.arange(3.0), np.ones(4)),\n             lambda: inplace.scale(np.arange(3.0), 1),\n             lambda: img.to_chw(np.zeros((2, 2), dtype=np.uint8))):\n    try:\n        call()\n    except (TypeError, ValueError) as e:\n        print(type(e).__name__, e)\n\n# Results are freed with their arrays: memory stays flat over many big results.\ndef rss():\n    if sys.platform == \"win32\":\n        import ctypes, ctypes.wintypes as w\n        class C(ctypes.Structure):\n            _fields_ = [(\"cb\", w.DWORD), (\"faults\", w.DWORD)] + [(n, ctypes.c_size_t) for n in (\"peak\", \"ws\", \"a\", \"b\", \"c\", \"d\", \"e\", \"f\")]\n        c = C(); c.cb = ctypes.sizeof(c)\n        ctypes.WinDLL(\"psapi\").GetProcessMemoryInfo(ctypes.WinDLL(\"kernel32\").GetCurrentProcess(), ctypes.byref(c), c.cb)\n        return c.peak / (1 << 20)\n    import resource\n    r = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss\n    return r / (1 << 20) if sys.platform == \"darwin\" else r / 1024\nfor _ in range(20):\n    img.grid(1000, 1000); pre.grey(np.zeros((1000, 1000, 3), dtype=np.uint8)); post.Grid(1000, 1000)\ngc.collect(); before = rss()\nfor _ in range(200):\n    img.grid(1000, 1000); pre.grey(np.zeros((1000, 1000, 3), dtype=np.uint8)); post.Grid(1000, 1000)\ngc.collect()\nprint(\"flat\", rss() - before < 64)\n",
             ),
         ],
     );
@@ -1664,6 +1864,7 @@ fn numpy_arrays_cross_in_every_language() {
         "cpp [[0.6000000238418579, 0.800000011920929], [0.0, 1.0]]",
         "go [1, 0]",
         "dlpack 3.0",
+        "gpu dot() argument 'a' is on a CUDA GPU (DLPack device 2:0); Antweft's arrays are CPU memory",
         "ValueError dot() argument 'b' has 4 along axis 0, but `n` is 3 (from argument 'a')",
         "TypeError scale() argument 'xs' is an array of float64 ('d'); it needs float32 ('f')",
         "TypeError to_chw() argument 'img' has 2 dimensions; it needs 3",
@@ -1684,6 +1885,59 @@ fn numpy_arrays_cross_in_every_language() {
     assert!(
         stub.contains("def row_means(img: npt.ArrayLike, out: npt.NDArray[numpy.float32]) -> None:"),
         "{stub}"
+    );
+}
+
+/// NumPy arrays in class methods, in every language (Rust views, C and C++ `antweft: array`, Go
+/// slices named with their sizes); a callback taking an array is refused with why.
+#[test]
+fn arrays_in_methods_in_every_language() {
+    let dir = temp_project(
+        "array-methods",
+        &[
+            (
+                "img.rs",
+                "//! ```cargo\n//! [dependencies]\n//! ndarray = \"0.16\"\n//! ```\nuse ndarray::*;\n\npub struct Scaler { k: f32 }\n\nimpl Scaler {\n    pub fn new(k: f32) -> Scaler { Scaler { k } }\n    pub fn apply(&self, x: ArrayView2<f32>) -> Array2<f32> { x.mapv(|v| v * self.k) }\n    pub fn fill(&self, mut out: ArrayViewMut1<f32>) { out.fill(self.k); }\n}\n\npub fn each_row(x: ArrayView2<f32>, f: impl Fn(Vec<f32>) -> f32) -> Vec<f32> {\n    x.rows().into_iter().map(|r| f(r.to_vec())).collect()\n}\n\n\npub fn with_cb(f: impl Fn(ArrayView1<f32>) -> f32) -> f32 {\n    f(ArrayView1::from(&[1.0f32, 2.0][..]))\n}\n",
+            ),
+            (
+                "cls.hpp",
+                "#pragma once\n#include <cstddef>\n#include <cstdint>\nclass Norm {\npublic:\n    explicit Norm(float k) : k_(k) {}\n    // antweft: array mut m[n]\n    void scale(float *m, size_t n) const { for (size_t i = 0; i < n; i++) m[i] *= k_; }\n    // antweft: array x[n]\n    double sum(const double *x, size_t n) const { double t = 0; for (size_t i = 0; i < n; i++) t += x[i]; return t; }\nprivate:\n    float k_;\n};\n",
+            ),
+            ("cls.cpp", "#include \"cls.hpp\"\n"),
+            (
+                "gp.go",
+                "package gp\n\ntype Acc struct{ total float64 }\n\nfunc NewAcc() *Acc { return &Acc{} }\n\n// antweft: array xs[n]\nfunc (a *Acc) Add(xs []float64, n int) float64 {\n\tfor _, x := range xs {\n\t\ta.total += x\n\t}\n\treturn a.total\n}\n\nfunc Each(xs []float64, f func(float64) float64) float64 {\n\tt := 0.0\n\tfor _, x := range xs {\n\t\tt += f(x)\n\t}\n\treturn t\n}\n",
+            ),
+            (
+                "cobj.c",
+                "#include <stdlib.h>\n#include <stddef.h>\ntypedef struct counter { double t; } Counter;\nCounter *counter_new(void) { return calloc(1, sizeof(Counter)); }\nvoid counter_free(Counter *c) { free(c); }\n// antweft: array xs[n]\ndouble counter_add(Counter *c, const double *xs, size_t n) { for (size_t i = 0; i < n; i++) c->t += xs[i]; return c->t; }\n",
+            ),
+            (
+                "main.py",
+                "# /// script\n# dependencies = [\"numpy\"]\n# ///\nimport numpy as np\nfor name, fn in [\n    (\"rust method\", lambda: __import__(\"img\").Scaler(2.0).apply(np.ones((2, 2), np.float32)).tolist()),\n    (\"rust rows\", lambda: __import__(\"img\").each_row(np.ones((2, 3), np.float32), lambda r: sum(r))),\n    (\"cpp method\", lambda: __import__(\"cls\").Norm(2.0).sum(np.arange(3.0))),\n    (\"go method\", lambda: __import__(\"gp\").Acc().Add(np.arange(3.0))),\n    (\"go fn+cb\", lambda: __import__(\"gp\").Each(np.arange(3.0), lambda x: x * 2)),\n    (\"c method\", lambda: __import__(\"cobj\").Counter().add(np.arange(3.0))),\n]:\n    try:\n        print(name, fn())\n    except Exception as e:\n        print(name, \"ERR\", type(e).__name__, e)\n",
+            ),
+        ],
+    );
+    let (code, text) = run_in(&dir, &["run", "--yes", "main.py"], &[]);
+    assert_eq!(code, Some(0), "{text}");
+    for want in [
+        "rust method [[2.0, 2.0], [2.0, 2.0]]",
+        "rust rows [3.0, 3.0]",
+        "cpp method 3.0",
+        "go method 3.0",
+        "go fn+cb 6.0",
+        "c method 3.0",
+    ] {
+        assert!(text.contains(want), "missing {want:?} in:\n{text}");
+    }
+    let (_, check) = run_in(&dir, &["check"], &[]);
+    assert!(
+        check.contains("Add(xs: NDArray[float64, (n,)]) -> float"),
+        "{check}"
+    );
+    assert!(
+        check.contains("an array, which a callback can't receive yet"),
+        "{check}"
     );
 }
 

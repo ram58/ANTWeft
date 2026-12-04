@@ -1324,20 +1324,30 @@ fn map(
         // Only trailing ones, so Python's arguments keep their positions, and only when
         // the name says so (or `antweft: out` is on the declaration): a plain `struct px *p` may
         // be read as well as written, and handing it zeroes would silently give wrong answers.
+        // Numbers and `bool` too (`double *out_mean`): each comes back after the result.
+        let out_value = |base: &str, warnings: &mut Vec<String>| -> Option<Type> {
+            if base != "char"
+                && !is_byte_pointee(base)
+                && let Some(Ok(t @ (Type::Int { .. } | Type::Float { .. } | Type::Bool))) =
+                    scalar(base, long_bits, warnings)
+            {
+                return Some(t);
+            }
+            match types.resolve(base, long_bits, warnings, &mut Vec::new()) {
+                Some(Ok(t @ Type::Record(_))) => Some(t),
+                _ => None,
+            }
+        };
         if p.ty.pointers == 1
             && !p.ty.is_const
             && (out_marked || out_named(&pname))
-            && let Some(Ok(rec @ Type::Record(_))) =
-                types.resolve(&p.ty.base, long_bits, &mut warnings, &mut Vec::new())
+            && let Some(rec) = out_value(&p.ty.base, &mut warnings)
         {
             let trailing = sig.params[i + 1..n_params].iter().all(|q| {
                 q.ty.pointers == 1
                     && !q.ty.is_const
                     && (out_marked || q.name.as_deref().is_some_and(out_named))
-                    && matches!(
-                        types.resolve(&q.ty.base, long_bits, &mut Vec::new(), &mut Vec::new()),
-                        Some(Ok(Type::Record(_)))
-                    )
+                    && out_value(&q.ty.base, &mut Vec::new()).is_some()
             });
             if trailing {
                 let mut param = Param::new(pname, rec, shown);
@@ -1876,6 +1886,19 @@ fn scan_impl(
         });
     }
     pair_buffer_destructors(&mut m, &defs);
+    // A C++ header's free functions cross through generated `aw_cpp_fn_<name>` wrappers; Python
+    // calls them by their own name.
+    for f in &mut m.functions {
+        if let Some(own) = f.name.strip_prefix("aw_cpp_fn_") {
+            f.native_name = Some(f.name.clone());
+            f.name = own.to_string();
+        }
+    }
+    for s in &mut m.skipped {
+        if let Some(own) = s.name.strip_prefix("aw_cpp_fn_") {
+            s.name = own.to_string();
+        }
+    }
     m.functions.sort_by_key(|f| f.line);
     m.skipped.sort_by_key(|s| s.line);
     m

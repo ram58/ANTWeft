@@ -530,6 +530,17 @@ impl Param {
         !self.out && self.shape.is_none()
     }
 
+    /// Go only: a leading `ctx context.Context`. The extension passes a cancel token in its place
+    /// (Python's awaitable wrapper supplies it), so Python's signature doesn't show it.
+    pub fn is_go_context(&self) -> bool {
+        self.native.trim() == "context.Context"
+    }
+
+    /// Shown in Python's signature: a Python argument other than a Go context's token.
+    pub fn is_shown(&self) -> bool {
+        self.is_python_arg() && !self.is_go_context()
+    }
+
     /// Its Python type, as `check` shows it: an array with its shape, `NDArray[float32, (h, w, 3)]`.
     pub fn python_type(&self) -> String {
         match &self.ty {
@@ -722,7 +733,7 @@ impl Function {
         let params: Vec<String> = self
             .params
             .iter()
-            .filter(|p| p.is_python_arg())
+            .filter(|p| p.is_shown())
             .map(|p| {
                 let none = if p.callback.nullable() { " | None" } else { "" };
                 format!("{}: {}{none}", p.name, p.python_type())

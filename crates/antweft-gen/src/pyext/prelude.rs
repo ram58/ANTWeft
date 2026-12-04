@@ -1226,6 +1226,28 @@ static int aw_array_in(PyObject *o, const char *fn, const char *path, char kind,
         PyObject *np = aw_numpy();
         PyObject *conv = NULL;
         int dl = PyObject_HasAttrString(o, "__dlpack__");
+        if (dl && PyObject_HasAttrString(o, "__dlpack_device__")) {
+            /* A tensor on a GPU: its memory isn't the CPU's, so native code can't read it. DLPack
+               device types: 1 CPU, 3 CUDA host memory (CPU-readable); 2 CUDA, 4 OpenCL, 7 Vulkan,
+               8 Metal, 10 ROCm, ... */
+            PyObject *dev = PyObject_CallMethod(o, "__dlpack_device__", NULL);
+            long type = -1, id = 0;
+            if (dev && PyTuple_Check(dev) && PyTuple_Size(dev) == 2) {
+                type = PyLong_AsLong(PyTuple_GetItem(dev, 0));
+                id = PyLong_AsLong(PyTuple_GetItem(dev, 1));
+            }
+            Py_XDECREF(dev);
+            PyErr_Clear();
+            if (type != -1 && type != 1 && type != 3) {
+                const char *where = type == 2 ? "a CUDA GPU" : type == 10 ? "a ROCm GPU" : type == 8 ? "a Metal GPU"
+                                                                                                  : "a device";
+                PyErr_Format(PyExc_TypeError,
+                             "%s() argument '%s' is on %s (DLPack device %ld:%ld); Antweft's arrays are CPU memory, "
+                             "so pass a CPU copy (`t.cpu()` for a PyTorch tensor)",
+                             fn, path, where, type, id);
+                return -1;
+            }
+        }
         if (np && dl) {
             conv = PyObject_CallMethod(np, "from_dlpack", "O", o);
         } else if (np && !writable && PySequence_Check(o)) {

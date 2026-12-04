@@ -633,6 +633,76 @@ fn crate_folders_are_modules() {
     assert!(names_a_hidden_path(&text).is_none(), "{text}");
 }
 
+/// A crate folder exporting C functions (from its `src/` files, not only the root) is in the
+/// shared native core like a single file: C calls it, Python calls both, and the ejected project
+/// (setup.py) builds and runs the same.
+#[test]
+fn crate_folders_export_c_functions() {
+    let _machine = shared_machine();
+    let dir = temp_project(
+        "crate-exports",
+        &[
+            (
+                "fastmath/Cargo.toml",
+                "[package]\nname = \"fast-math\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            ),
+            (
+                "fastmath/src/lib.rs",
+                "mod ops;\npub use ops::fm_double;\n/// Squares it.\npub fn square(x: i64) -> i64 { x * x }\n",
+            ),
+            (
+                "fastmath/src/ops.rs",
+                "#[no_mangle]\npub extern \"C\" fn fm_double(x: i64) -> i64 { 2 * x }\n",
+            ),
+            (
+                "user.c",
+                "#include <stdint.h>\nint64_t fm_double(int64_t x);\nint64_t quad(int64_t x) { return fm_double(fm_double(x)); }\n",
+            ),
+            (
+                "main.py",
+                "import fastmath, user\nprint(fastmath.square(7), user.quad(5))\n",
+            ),
+        ],
+    );
+    let (code, text) = run_in(&dir, &["run", "main.py"], &[]);
+    assert_eq!(code, Some(0), "{text}");
+    assert!(text.lines().any(|l| l == "49 20"), "{text}");
+
+    let out = dir.join("out");
+    let (code, text) = run_in(
+        &dir,
+        &["eject", ".", "--out", out.to_str().unwrap(), "--yes"],
+        &[],
+    );
+    assert_eq!(code, Some(0), "{text}");
+    let venv = dir.join("venv-eject");
+    assert!(
+        Command::new(python_path())
+            .args(["-m", "venv"])
+            .arg(&venv)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let bin = venv.join(if cfg!(windows) { "Scripts" } else { "bin" });
+    let pip = Command::new(bin.join("python"))
+        .args(["-m", "pip", "install", "-q"])
+        .arg(&out)
+        .output()
+        .unwrap();
+    assert!(pip.status.success(), "{}{}", stdout(&pip), stderr(&pip));
+    let run_dir = dir.join("elsewhere");
+    std::fs::create_dir_all(&run_dir).unwrap();
+    std::fs::copy(dir.join("main.py"), run_dir.join("main.py")).unwrap();
+    let got = Command::new(bin.join("python"))
+        .arg("main.py")
+        .current_dir(&run_dir)
+        .output()
+        .unwrap();
+    assert!(got.status.success(), "{}", stderr(&got));
+    assert_eq!(stdout(&got).trim_end(), "49 20");
+}
+
 /// A folder with its own go.mod is one module: its root package's files together, built from
 /// its go.mod; each function's stub names its own file; an error in any of its files is the
 /// user's; `package main` gets a note.

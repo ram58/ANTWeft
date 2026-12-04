@@ -16,7 +16,7 @@ mod stubs;
 mod wasm;
 pub use wasm::{
     WIT_BINDGEN, c_in_wasm, c_wasm_user, c_wasm_user_with_classes, go_wasm, not_in_wasm, wasm_functions,
-    wasm_guest, wasm_python, wit_world,
+    wasm_guest, wasm_guest_on, wasm_python, wit_world,
 };
 
 pub use exports::exports_library;

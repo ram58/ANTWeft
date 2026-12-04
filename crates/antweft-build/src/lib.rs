@@ -33,7 +33,7 @@ pub mod zig;
 
 pub use c::{c_shims, cpp_header, is_cpp, long_bits, preprocess, preprocess_with, same_file};
 
-use antweft_core::{Lang, Module, project};
+use antweft_core::{Lang, Module};
 use antweft_gen::Names;
 use python::Python;
 use std::fmt;
@@ -186,10 +186,7 @@ pub fn build(
     let rust_abi: Vec<(String, antweft_scan_rust::CAbi)> = modules
         .iter()
         .filter(|m| m.lang == Lang::Rust)
-        .map(|m| {
-            let text = std::fs::read_to_string(root.join(&m.path)).unwrap_or_default();
-            (m.name.clone(), antweft_scan_rust::c_abi(&text))
-        })
+        .map(|m| (m.name.clone(), rust_c_abi(root, m)))
         .collect();
     let cgo = modules.iter().any(|m| {
         m.lang == Lang::Go && std::fs::read_to_string(root.join(&m.path)).is_ok_and(|t| go::uses_cgo(&t))
@@ -521,18 +518,10 @@ fn build_rust(
         let user_dir = format!("user-{}", m.name);
         let shim_dir = format!("shim-{}", m.name);
         let source = root.join(&m.path);
-        // A crate folder: its own Cargo.toml builds it; the shim depends on it.
+        // A crate folder: its own Cargo.toml builds it; the shim depends on it. Exporting C
+        // functions, the shim and the crate are one C-ABI library, as for a single file.
         if let Some(c) = &m.cargo {
-            if native.is_some_and(|n| n.rust_libs.iter().any(|(mm, _)| *mm == m.name)) {
-                return Err(BuildError::new(
-                    format!(
-                        "`{}` is a crate folder exporting C functions; the shared C core takes single .rs files for now",
-                        project::display(&c.dir)
-                    ),
-                    project::display(&c.dir),
-                    "move the `extern \"C\"` functions into a single .rs file next to it",
-                ));
-            }
+            let exporter = native.is_some_and(|n| n.rust_libs.iter().any(|(mm, _)| *mm == m.name));
             let dir = root.join(&c.dir);
             crate_manifests.push(dir.join("Cargo.toml"));
             // Its dependencies may need fetching.
@@ -544,7 +533,7 @@ fn build_rust(
                 m,
                 &c.package,
                 &dir.to_string_lossy(),
-                false,
+                exporter,
                 cargo_toml.as_deref(),
             );
             write_if_changed(&rust_dir.join(&shim_dir).join("Cargo.toml"), &manifest)?;
@@ -903,7 +892,7 @@ fn write_native_manifest(
         let text = c::module_text(root, m);
         let has_classes = |h: &Path| {
             std::fs::read_to_string(root.join(h))
-                .is_ok_and(|h| cpp::classes(&h).iter().any(|k| k.constructor.is_some()))
+                .is_ok_and(|t| cpp::needs_wrappers(&cpp::classes_of(&t, c::free_functions_cross(root, m, h))))
         };
         let classes = match &m.c_lib {
             Some(l) => cpp && l.api.iter().any(|h| has_classes(h)),
@@ -1369,6 +1358,38 @@ fn windows_import_libs(tc: &Toolchain, build_dir: &Path) -> Result<PathBuf, Buil
         ));
     }
     Ok(dir)
+}
+
+/// The C functions a Rust module exports and declares: its file's, or, for a crate folder,
+/// those of every `.rs` file under its `src/`.
+pub fn rust_c_abi(root: &Path, m: &Module) -> antweft_scan_rust::CAbi {
+    let files: Vec<PathBuf> = match &m.cargo {
+        Some(c) => {
+            let mut out = Vec::new();
+            let mut stack = vec![root.join(&c.dir).join("src")];
+            while let Some(d) = stack.pop() {
+                let Ok(rd) = std::fs::read_dir(&d) else { continue };
+                let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+                entries.sort();
+                for p in entries {
+                    if p.is_dir() {
+                        stack.push(p);
+                    } else if p.extension().is_some_and(|e| e == "rs") {
+                        out.push(p);
+                    }
+                }
+            }
+            out
+        }
+        None => vec![root.join(&m.path)],
+    };
+    let mut abi = antweft_scan_rust::CAbi::default();
+    for f in files {
+        let one = antweft_scan_rust::c_abi(&std::fs::read_to_string(&f).unwrap_or_default());
+        abi.imports.extend(one.imports);
+        abi.exports.extend(one.exports);
+    }
+    abi
 }
 
 #[cfg(test)]

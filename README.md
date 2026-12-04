@@ -164,12 +164,16 @@ Two flags work with any command:
   - **`impl Iterator<Item = T>`** results come back as a list.
   - **`pub async fn`** is awaitable: `await fast.fetch(url)`. The future runs to completion on a worker thread,
     with the GIL released, so `asyncio.gather` runs several at once. With Tokio among the file's dependencies, it
-    runs on a Tokio runtime, so Tokio's timers and I/O work. Async methods don't cross yet.
+    runs on a Tokio runtime, so Tokio's timers and I/O work. Async methods and static functions are awaitable the
+    same way (`await account.deposit(5)`); an `async fn new` is an awaitable static, since a constructor can't
+    await.
 - **C:** every non-`static` function in the `.c` file. If there's a `.h` with the same name next to it, only the
   functions declared in the `.h`.
 - **C++:** a `.cpp` (or `.cc`, `.cxx`) file with a header of the same stem (`.hpp`, `.hh`, `.h`), or a library
   folder (below).
-  - **What Python sees:** the functions the header declares inside `extern "C"`, and its classes.
+  - **What Python sees:** the functions the header declares inside `extern "C"`, its other functions (global or
+    in namespaces, `geo::mean` as `geo.mean`), and its classes. An overloaded function crosses once, as the first
+    one declared; `antweft check` lists the others.
   - **How it's built:** as C++20 (`// antweft: std = c++17` at the top changes that), always as a shared library
     that C, Rust and Go files can call too.
   - **Classes:** a `class` in the header with a public constructor is a Python class, with its public methods and
@@ -184,12 +188,22 @@ Two flags work with any command:
     - `std::vector<std::string>` (a `list[str]`), and `std::map` / `std::unordered_map` with `std::string` or number
       keys and `std::string`, number or `bool` values (a `dict`), in and out of methods and static functions;
     - `const T&` of a number (the value);
+    - outputs: a non-const `T&` of a number or `bool` isn't passed from Python; it starts at zero and comes back
+      after the result (`void delta(double &dx, double &dy)` → `dx, dy = s.delta()`; `int64_t split(int64_t n,
+      double &step)` → `(n, step)`). A `void` function whose one output is a `std::string&`, a `std::vector&`, a
+      list of strings or a map returns it (`void label(std::string &out)` → `s.label()`);
+    - the header's other classes (and this one): `const Point&`, `Point&` and `Point*` parameters take an object,
+      and a `Point` result is a new object. A returned `Point&` or `Point*` doesn't cross, since who owns it isn't
+      known;
     - the class itself as `const Doc&`, for operators: `==`, `!=`, `<`, `<=`, `>`, `>=`, `+`, `-`, `*` and `/`
-      become Python's operators, and `+` returns a new object. Antweft generates `extern "C"`
-    functions for them and builds them into the file's library. Each object is deleted exactly once, by `close()`,
+      become Python's operators, and `+` returns a new object.
+    - **Templates:** a class template crosses once per instance you name (above), and a function template, member
+      or free, the same way: `// antweft: instantiate clamp<int64_t> as clamp_i, clamp<double> as clamp_f`.
+
+    Antweft generates `extern "C"` functions for them and builds them into the file's library. Each object is deleted exactly once, by `close()`,
     `with`, or garbage collection. A C++ exception stops at that boundary: it's printed, and the method returns
-    zero. `antweft check` lists the members it left out (templates, other `std::` types, non-const references),
-    with why.
+    zero. `antweft check` lists the members it left out (templates without `instantiate`, other `std::` types,
+    returned references), with why.
   - **Headers read from C:** the header needn't guard its C++ with `#ifdef __cplusplus`. Antweft reads its
     `extern "C"` functions from a copy with the classes, templates and namespaces blanked out. It also supplies C
     stand-ins for `<cstdint>`-style headers and empty ones for C++-only headers like `<string>`, from cgo too.
@@ -199,6 +213,9 @@ Two flags work with any command:
     line it came from.
   - **Threads:** Go calls always let other Python threads run.
   - **Memory:** strings and bytes are copied into Go memory, so Go code may keep them.
+  - **Cancelling:** a function whose first parameter is a `ctx context.Context` is awaitable, and Python doesn't
+    pass the context: `await waiter.Wait(500)`. Cancelling the asyncio task (`task.cancel()`, a timeout) cancels
+    that context, so the Go code sees `ctx.Done()`. Methods taking a context don't cross yet.
 
 ### Types
 
@@ -286,7 +303,10 @@ installed). [examples/08-ml-pipeline](examples/08-ml-pipeline) uses all three ki
   another thread while a call is using it.
 - **Stubs:** parameters are `npt.ArrayLike` (or `npt.NDArray[numpy.float32]` when written into), results
   `npt.NDArray[...]`; `antweft check` shows the shapes: `grey(img: NDArray[uint8, (h, w, 3)], ...)`.
-- **Not yet:** arrays in class methods and records, in callbacks, and in Wasm.
+- **Methods:** class methods take and return arrays as functions do, in every language.
+- **GPUs:** a tensor on a GPU (CUDA, ROCm, Metal) is refused with a message naming its device: pass a CPU copy
+  (`t.cpu()`).
+- **Not yet:** arrays in records, in callbacks (Rust says so in `check`; use a `Vec`), and in Wasm.
 
 ### C outputs
 
@@ -298,6 +318,7 @@ installed). [examples/08-ml-pipeline](examples/08-ml-pipeline) uses all three ki
 - **Out-parameters** are named as outputs (`out`, `out_...`, `..._out`, `result`) or marked `/* antweft: out */`.
   Python doesn't pass them, and gets them back after the function's own result:
   - a struct: `PacketMeta *out_meta` → `rc, meta = f(...)`;
+  - a number or `bool`: `double *out_mean, bool *out_empty` → `(n, mean, empty)`, each starting at zero;
   - a text buffer: `char *out_buf, size_t out_cap` → `(rc, text)`, with a 4,096-byte buffer;
   - number arrays: `int32_t *out_ids, float *out_scores, size_t out_cap` → `(n, ids, scores)`, with 4,096 items
     each. The function's integer result says how many items it wrote, and a negative result gives empty lists.
@@ -424,8 +445,9 @@ In C, declare `double scale(double x, const char *label);`, and in Go put that p
   project with no dependencies never goes online. A Go import with no `require` line still builds with the newest
   version, and Antweft prints the line that pins it.
 - **A folder with its own `Cargo.toml`** and a library is one module, `import <folder name>`, built from that
-  manifest: its dependencies, edition and `mod` files. A binary crate, a workspace or a `cdylib`-only library gets a
-  note saying why it isn't a module.
+  manifest: its dependencies, edition and `mod` files. Its `#[no_mangle] pub extern "C"` functions (in any file
+  under `src/`) are callable from C and Go like a single file's, and it builds for Wasm. A binary crate, a workspace
+  or a `cdylib`-only library gets a note saying why it isn't a module.
 - **A folder with its own `go.mod`** is one module too: its root package (every non-test `.go` file there), built from
   that `go.mod` with its dependencies. A type, its `New...` constructor and its methods may be in different files.
 - **Leaving a folder out:** put an empty `.antweft-skip` file in it (vendored or generated code).
@@ -588,7 +610,9 @@ contains:
 - **`--cmake`** writes `CMakeLists.txt` for any project. On its own (`cmake -S ejected -B build`), it also builds the
   C and C++ modules' Python extensions; Rust and Go stay with `setup.py`.
 - **`--bazel`** writes `MODULE.bazel` and `BUILD.bazel`: a `cc_library` and `cc_shared_library` per C or C++ file.
-  A file calling `@antweft.export` functions needs Python's headers, so it's left to `setup.py`.
+  The `@antweft.export` functions' library builds with Python's headers from
+  [rules_python](https://github.com/bazel-contrib/rules_python), pinned to the Python version that ejected the
+  project, and the files calling it link it.
 - **Its own folder:** `ejected/` has a `.antweft-skip` file, so Antweft doesn't scan it.
 - **Not yet supported:** Wasm builds.
 
@@ -617,7 +641,7 @@ with the same name, functions, records and enums, so the same `main.py` runs eit
 - **Go:** a Go file (Go 1.24 or newer) is built by Go itself as a WASI module; its functions taking and returning
   numbers, `bool` and strings cross, and a panic raises `antweft.GoPanic`. Go module folders, cgo and dependencies
   stay native-only for now.
-- **Not yet:** Rust `async fn`s, dicts and sets, and crate folders.
+- **Not yet:** Rust `async fn`s, dicts and sets.
 - **Speed:** a call into Wasm costs about 15 µs, against tens of nanoseconds natively, so batch the work.
 
 ## 9. Using Antweft in CI and production
@@ -701,10 +725,9 @@ The same settings as environment variables win over the file:
   library module (`json.rs`, `math.c`) is skipped with a note and a suggested new name. So is a file hidden by a
   `.py` file of the same name.
 - **C++:** a C++ file needs a header (a library folder needs its `include/`). Library folders aren't built for Wasm
-  yet. Not yet crossing: function templates, a constructor taking a list of strings
-  or a map, non-const references (outputs), and other classes as parameters.
-- **Crate folders:** their own `[profile]` and `[patch]` sections don't apply, and they can't be in the shared
-  native core or built for Wasm yet.
+  yet. Not yet crossing: returned pointers or references to classes, `std::` types other than strings, vectors,
+  and maps, and overloads after the first. In Wasm, C++ outputs and class parameters don't cross yet.
+- **Crate folders:** their own `[profile]` and `[patch]` sections don't apply.
 - **Dependencies:** the exact versions live in `antweft.lock`. Without a lock, `antweft clean` forgets which versions
   were picked (versions you wrote down are kept).
 - **Free-threaded Python** (3.14t): writable buffers (`bytearray`, a writable NumPy array) are copied for each call

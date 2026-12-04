@@ -589,7 +589,9 @@ pub(super) fn c_prototype(f: &Function, native: &str, receiver: bool) -> String 
             Type::Bytes => ps.push("const void *".to_string()),
             Type::List { item, .. } if p.out => ps.push(format!("{} *", c_type(item))),
             Type::List { item, .. } => ps.push(format!("const {} *", c_type(item))),
-            t @ Type::Record(_) if p.out => ps.push(format!("{} *", c_type(t))),
+            t @ (Type::Record(_) | Type::Int { .. } | Type::Float { .. } | Type::Bool) if p.out => {
+                ps.push(format!("{} *", c_type(t)))
+            }
             t @ Type::Record(_) if p.native.contains('*') => ps.push(format!("const {} *", c_type(t))),
             Type::Callback { params, result } if !p.callback.is_context() => {
                 ps.push(bare_fn_type(params, result.as_deref()));
@@ -1047,6 +1049,8 @@ pub(super) fn wrapper_c(names: &Names, f: &Function, path: &str, callee: &Callee
                     "aw_out_{}(((aw_list){{(void *)out{i}, {count}}}))",
                     mangle(t)
                 ));
+            } else if matches!(t, Type::Int { .. } | Type::Float { .. } | Type::Bool) {
+                items.push(scalar_to_python(t, &format!("out{i}")));
             } else {
                 items.push(format!("aw_out_{}(out{i})", mangle(t)));
             }

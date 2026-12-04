@@ -207,8 +207,9 @@ jobs:
           "$GITHUB_WORKSPACE/target/debug/antweft" eject /tmp/proj --out /tmp/ejected --bazel --yes
           cd /tmp/ejected
           bazel build //...
-          ls -l bazel-bin/libutil.so bazel-bin/libmathx.so bazel-bin/libshape.so
+          ls -l bazel-bin/libutil.so bazel-bin/libmathx.so bazel-bin/libshape.so bazel-bin/libask.so bazel-bin/libantweft_exports.so
           nm -D --defined-only bazel-bin/libshape.so | grep square_area
+          nm -D --defined-only bazel-bin/libantweft_exports.so | grep py_triple
 
   # Calls within 2x of PyO3 (Rust) and cffi (C), and big inputs running in parallel.
   speed:

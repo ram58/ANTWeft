@@ -91,6 +91,7 @@ static inline int32_t aw_cb_invoke(aw_callback cb, const void *args, void *out) 
 import "C"
 
 import (
+	"context"
 	"fmt"
 	"runtime"
 	"runtime/cgo"
@@ -102,6 +103,27 @@ import (
 
 const HELPERS: &str = r#"
 func main() {}
+
+// Contexts of the calls in flight that Python may cancel, by the token Python gave each.
+var awCancels sync.Map
+
+func awContext(token int64) (context.Context, func()) {
+	ctx, cancel := context.WithCancel(context.Background())
+	awCancels.Store(token, cancel)
+	return ctx, func() {
+		awCancels.Delete(token)
+		cancel()
+	}
+}
+
+// Cancels the context of the call Python gave `token` (its asyncio task was cancelled).
+//
+//export antweft_go_cancel
+func antweft_go_cancel(token C.int64_t) {
+	if c, ok := awCancels.Load(int64(token)); ok {
+		c.(context.CancelFunc)()
+	}
+}
 
 // The Go side of gc.collect(), for memory measurements (each module's `_collect_go`).
 //
@@ -534,6 +556,15 @@ impl<'a> Gen<'a> {
         for (i, p) in f.params.iter().enumerate() {
             if let Some(expr) = size_of(p) {
                 args.push(expr);
+                continue;
+            }
+            if p.is_go_context() {
+                params.push(format!("a{i} C.int64_t"));
+                let _ = write!(
+                    locks,
+                    "\tctx{i}, done{i} := awContext(int64(a{i}))\n\tdefer done{i}()\n"
+                );
+                args.push(format!("ctx{i}"));
                 continue;
             }
             match &p.ty {

@@ -198,11 +198,21 @@ pub fn python_extension_with(names: &Names, module: &Module, go_stem: &str) -> S
              (void)self;\n    (void)unused;\n    Py_BEGIN_ALLOW_THREADS antweft_go_collect();\n    Py_END_ALLOW_THREADS\n    Py_RETURN_NONE;\n}\n",
         );
         go_symbols.push("antweft_go_collect".into());
+        // Cancels a call's `context.Context` (its asyncio task was cancelled).
+        s.push_str(
+            "\nstatic void (*antweft_go_cancel)(int64_t);\nstatic PyObject *aw_cancel_go(PyObject *self, PyObject *token) {\n    \
+             (void)self;\n    long long t = PyLong_AsLongLong(token);\n    if (t == -1 && PyErr_Occurred()) return NULL;\n    \
+             antweft_go_cancel((int64_t)t);\n    Py_RETURN_NONE;\n}\n",
+        );
+        go_symbols.push("antweft_go_cancel".into());
     }
     s.push_str("\nstatic PyMethodDef methods[] = {\n");
     s.push_str("    {\"__getattr__\", aw_getattr, METH_O, NULL},\n");
     if module.lang == Lang::Go {
         s.push_str("    {\"_collect_go\", aw_collect_go, METH_NOARGS, \"Run Go's garbage collector and return free memory to the OS.\"},\n");
+        s.push_str(
+            "    {\"_cancel_go\", aw_cancel_go, METH_O, \"Cancel the context of a call in flight.\"},\n",
+        );
     }
     for f in &functions {
         let _ = writeln!(
@@ -255,6 +265,7 @@ PyMODINIT_FUNC PyInit_{}(void) {{
         enum_inits(&all, &names.module)
             + &record_inits(&all, &names.module)
             + &class_inits(module)
+            + &function_codec_inits(module)
             + &async_init(module),
     );
     s
@@ -275,19 +286,26 @@ fn go_binds(symbols: &[String]) -> String {
 /// Module init code making each `async fn` awaitable: Python gets `async def` wrappers that run
 /// the blocking call on a worker thread (`antweft._make_async`).
 fn async_init(module: &Module) -> String {
-    let names: Vec<&str> = module
-        .functions
-        .iter()
-        .filter(|f| f.is_async && crate::not_built_yet(f).is_none())
-        .map(|f| f.name.as_str())
-        .collect();
-    if names.is_empty() {
-        return String::new();
+    let mut s = String::new();
+    // Rust `async fn`s, and Go functions taking a `context.Context` (cancellable).
+    for (helper, cancellable) in [("_make_async", false), ("_make_cancellable", true)] {
+        let names: Vec<&str> = module
+            .functions
+            .iter()
+            .filter(|f| f.is_async && crate::not_built_yet(f).is_none())
+            .filter(|f| f.params.first().is_some_and(|p| p.is_go_context()) == cancellable)
+            .map(|f| f.name.as_str())
+            .collect();
+        if names.is_empty() {
+            continue;
+        }
+        let _ = write!(
+            s,
+            "    {{\n        PyObject *rt = PyImport_ImportModule(\"antweft\");\n        PyObject *r = rt ? PyObject_CallMethod(rt, \"{helper}\", \"Os\", m, {}) : NULL;\n        Py_XDECREF(rt);\n        if (!r) {{\n            Py_DECREF(m);\n            return NULL;\n        }}\n        Py_DECREF(r);\n    }}\n",
+            c_str(&names.join(" "))
+        );
     }
-    format!(
-        "    {{\n        PyObject *rt = PyImport_ImportModule(\"antweft\");\n        PyObject *r = rt ? PyObject_CallMethod(rt, \"_make_async\", \"Os\", m, {}) : NULL;\n        Py_XDECREF(rt);\n        if (!r) {{\n            Py_DECREF(m);\n            return NULL;\n        }}\n        Py_DECREF(r);\n    }}\n",
-        c_str(&names.join(" "))
-    )
+    s
 }
 
 /// Does any function or method of the module return an array?

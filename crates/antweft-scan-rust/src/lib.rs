@@ -536,16 +536,8 @@ fn signature(
         return Err(skip(&name, line, format!("returns {why}"), None));
     }
     let mut f = Function::new(name, params, result, native_result, line);
-    // An `async fn` runs to completion on a worker thread while Python awaits it.
+    // An `async fn` (or method) runs to completion on a worker thread while Python awaits it.
     if sig.asyncness.is_some() {
-        if method {
-            return Err(skip(
-                &f.name,
-                line,
-                "is an `async` method; async free functions cross, async methods come later",
-                Some("call it from an `async fn` that takes the object's data"),
-            ));
-        }
         f.is_async = true;
         f.gil = antweft_core::Gil::Release;
     }
@@ -675,11 +667,27 @@ fn callback(p: &syn::ParenthesizedGenericArguments, cx: &Types) -> Result<Type, 
                 None,
             ));
         }
+        if matches!(t, Type::Array { .. }) {
+            return Err((
+                format!(
+                    "its argument {} is `{}`, an array, which a callback can't receive yet",
+                    i + 1,
+                    pretty(input)
+                ),
+                Some("pass it a `Vec<f32>` (a list in Python), e.g. `view.to_vec()`"),
+            ));
+        }
         params.push((t, pretty(input)));
     }
     let result = match &p.output {
         ReturnType::Default => None,
         ReturnType::Type(_, t) => match return_type(t, cx) {
+            Ok(Some(Type::Array { .. })) => {
+                return Err((
+                    "a callback returning an array; return a `Vec` (a list in Python)".into(),
+                    None,
+                ));
+            }
             Ok(Some(Type::Result { .. })) => {
                 return Err((
                     "a callback returning `Result`; raise an exception in Python instead".into(),
@@ -1846,7 +1854,10 @@ fn impl_block(i: &syn::ItemImpl, cx: &Types, lines: &[&str], out: &mut Module, p
                 receiver,
                 function: func,
             }),
-            None if func.name == "new" && returns_self(&func.result) => class.constructor = Some(func),
+            // An `async fn new` is an awaitable static function: Python's constructor can't await.
+            None if func.name == "new" && returns_self(&func.result) && !func.is_async => {
+                class.constructor = Some(func)
+            }
             None => class.statics.push(func),
         }
     }

@@ -310,7 +310,7 @@ fn scan_cpp(root: &Path, path: &Path, module: &str, cc: &CCompiler) -> Result<Op
         return Ok(None);
     };
     let sys = antweft_build::syslibs::for_file(root, path)?;
-    scan_header(root, path, &header, module, module, &[], &sys.compile, cc).map(Some)
+    scan_header(root, path, &header, module, module, &[], &sys.compile, cc, true).map(Some)
 }
 
 /// A C or C++ library folder: the API of every header under its `include/`, as one module.
@@ -331,6 +331,7 @@ fn scan_c_lib(root: &Path, file: &project::SourceFile, cc: &CCompiler) -> Result
             &includes,
             &sys.compile,
             cc,
+            antweft_build::cpp::free_functions_cross(root, &lib.sources, header),
         )?;
         match &mut merged {
             None => merged = Some(m),
@@ -358,13 +359,14 @@ fn scan_header(
     includes: &[&Path],
     sys_compile: &[String],
     cc: &CCompiler,
+    free: bool,
 ) -> Result<Module, BuildError> {
     let header = header.to_path_buf();
     let shims = antweft_build::c_shims(root)?;
     let original = std::fs::read_to_string(root.join(&header)).unwrap_or_default();
     // C reads a view of the header with its C++ blanked out, lines kept where they were; the
     // header's own folder stays on the include path for its quoted includes.
-    let view = antweft_build::cpp::c_view(&original);
+    let view = antweft_build::cpp::c_view_of(&original, free);
     let build_dir = root.join(".antweft").join("build");
     std::fs::create_dir_all(&build_dir).map_err(|e| BuildError::io(e, &build_dir))?;
     let view_path = build_dir.join(format!("{tag}.cview.h"));
@@ -394,11 +396,13 @@ fn scan_header(
         c.file = Some(header.clone());
     }
     // C++ classes: generated `extern "C"` functions over each, scanned as a C object.
-    let classes = antweft_build::cpp::classes(&original);
+    let classes = antweft_build::cpp::classes_of(&original, free);
     for k in &classes {
         for (member, line, why) in &k.skipped {
             m.skipped.push(antweft_core::Skipped {
-                name: if *member == k.name {
+                name: if k.is_free() {
+                    member.clone()
+                } else if *member == k.name {
                     k.name.clone()
                 } else {
                     format!("{}.{member}", k.name)
@@ -414,7 +418,7 @@ fn scan_header(
             .skipped
             .iter()
             .any(|(_, _, why)| why.starts_with("a class template"));
-        if k.constructor.is_none() && !template {
+        if k.constructor.is_none() && !template && !k.is_free() {
             let abstract_class = k.skipped.iter().any(|(_, _, why)| why.contains("pure virtual"));
             m.skipped.push(antweft_core::Skipped {
                 name: k.name.clone(),
@@ -437,7 +441,7 @@ fn scan_header(
             });
         }
     }
-    if classes.iter().any(|k| k.constructor.is_some()) {
+    if antweft_build::cpp::needs_wrappers(&classes) {
         let generated = antweft_build::cpp::c_header(&project::display(&header), &classes);
         let gen_path = root
             .join(".antweft")
@@ -481,6 +485,18 @@ fn scan_header(
                 f.line = line_of(&f.name);
             }
             m.classes.push(c);
+        }
+        // Free C++ functions: their wrappers, under their own names (the scanner renames them).
+        if let Some(free) = classes.iter().find(|k| k.is_free()) {
+            for mut f in extra.functions {
+                f.file = Some(header.clone());
+                f.line = free
+                    .methods
+                    .iter()
+                    .find(|x| x.name == f.name)
+                    .map_or(f.line, |x| x.line);
+                m.functions.push(f);
+            }
         }
         for mut sk in extra.skipped {
             sk.file = Some(header.clone());

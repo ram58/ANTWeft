@@ -164,7 +164,7 @@ fn function(f: &Function, path: &str) -> String {
     let mut params: Vec<String> = f
         .params
         .iter()
-        .filter(|p| p.is_python_arg())
+        .filter(|p| p.is_shown())
         .map(|p| {
             let name = if is_keyword(&p.name) {
                 format!("{}_", p.name)

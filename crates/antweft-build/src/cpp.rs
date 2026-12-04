@@ -18,6 +18,9 @@ pub struct CppMethod {
     pub is_static: bool,
     pub line: usize,
     pub doc: Vec<String>,
+    /// What C++ calls when it isn't `name`: a template instance (`get<int64_t>`), or a free
+    /// function's qualified name (`geo::mean`).
+    pub call: Option<String>,
 }
 
 /// A parameter or result type as it crosses: each has a C shape the C scanner reads, and the
@@ -41,6 +44,21 @@ pub enum CppType {
     /// The class itself: a `const T&` parameter (an object Python passes) or a `T` result (a new
     /// object, copied).
     Object,
+    /// A non-const `T&` of a number or `bool`: an output Python doesn't pass; it comes back
+    /// after the result. Crosses as a trailing `T *out_<name>`.
+    Out(String),
+    /// A non-const `std::string&`, `std::vector<number>&`, list of strings or map: the result of a
+    /// `void` function with no other output (checked in [`member`]).
+    OutRet(Box<CppType>),
+    /// Another class of the header (or this one, non-const): `const Other&`, `Other&`, `Other*` or
+    /// `Other` as a parameter, `Other` as a result (a new object). `by`: `&`, `*` or `v` (value);
+    /// `qualified` is filled in once the whole header is read.
+    Class {
+        name: String,
+        qualified: String,
+        mutable: bool,
+        by: char,
+    },
 }
 
 impl CppType {
@@ -67,8 +85,21 @@ impl CppType {
             .to_string();
         let plain = base.trim_start_matches("std::");
         if plain == "string" || plain == "string_view" {
-            // A non-const reference would be an output Python can't see.
-            return (!by_ref || is_const).then_some(CppType::Str);
+            // A non-const `std::string&` is an output.
+            if by_ref && !is_const {
+                return (plain == "string").then(|| CppType::OutRet(Box::new(CppType::Str)));
+            }
+            return Some(CppType::Str);
+        }
+        if by_ref && !is_const {
+            // An output: numbers and `bool` come back after the result; a vector, list of
+            // strings or map is the result of a `void` function.
+            if c_type_ok(&base) && !base.contains('*') && base != "void" && base != "char" {
+                return Some(CppType::Out(base));
+            }
+            let inner = CppType::parse(&format!("const {base}&"))?;
+            return matches!(inner, CppType::Vec(_) | CppType::Codec { .. })
+                .then(|| CppType::OutRet(Box::new(inner)));
         }
         // Lists of strings and maps: the byte payload (see `Codec`).
         let letter = |t: &str| -> Option<char> {
@@ -171,6 +202,11 @@ impl CppClass {
 
     fn opaque(&self) -> String {
         format!("aw_cls_{}", self.name)
+    }
+
+    /// The header's free functions, not a class.
+    pub fn is_free(&self) -> bool {
+        self.name.is_empty()
     }
 }
 
@@ -309,6 +345,12 @@ fn split_top(s: &str) -> Vec<&str> {
 /// line and column where it was, so a C++ header needn't guard them with `#ifdef __cplusplus`
 /// for its `extern "C"` functions to be found.
 pub fn c_view(header: &str) -> String {
+    c_view_of(header, true)
+}
+
+/// [`c_view`]; with `free` false, the header's functions outside `extern "C"` stay as C reads
+/// them (a C header: see [`free_functions_cross`]).
+pub fn c_view_of(header: &str, free: bool) -> String {
     let (code, _) = strip_comments(header);
     let chars: Vec<char> = code.chars().collect();
     let mut out: Vec<char> = header.chars().collect();
@@ -341,6 +383,16 @@ pub fn c_view(header: &str) -> String {
     };
     let mut i = 0;
     let mut stmt_start: Option<usize> = None;
+    // Open blocks: 'n' namespace, 'C' `extern "C"`, 'o' anything else (a struct, an enum).
+    // Functions declared where every open block is a namespace are C++ functions, not C's.
+    let mut open: Vec<char> = Vec::new();
+    let cpp_function = |head: &str, open: &[char]| {
+        let first = head.split_whitespace().next().unwrap_or("");
+        free && open.iter().all(|b| *b == 'n')
+            && head.contains('(')
+            && !head.contains("extern \"C\"")
+            && !["typedef", "using", "static_assert", "struct", "enum", "union"].contains(&first)
+    };
     while i < chars.len() {
         let c = chars[i];
         if c == '#' && stmt_start.is_none() {
@@ -362,7 +414,11 @@ pub fn c_view(header: &str) -> String {
                     let end = close_of(i);
                     blank(&mut out, start, i + 1);
                     blank(&mut out, end - 1, end);
-                } else if first == "template" || (first == "class" && !head.contains('(')) {
+                    open.push('n');
+                } else if first == "template"
+                    || (first == "class" && !head.contains('('))
+                    || cpp_function(&head, &open)
+                {
                     // The whole declaration, through its body and `;`.
                     let mut end = if c == '{' { close_of(i) } else { i + 1 };
                     while end < chars.len() && chars[end] != ';' && chars[end].is_whitespace() {
@@ -377,10 +433,16 @@ pub fn c_view(header: &str) -> String {
                     continue;
                 } else if c == '{' && head.contains("extern \"C\"") {
                     // `extern "C" {`: its functions are C's to read.
+                    open.push('C');
+                } else if c == '{' {
+                    open.push('o');
                 }
                 stmt_start = None;
             }
-            '}' => stmt_start = None,
+            '}' => {
+                open.pop();
+                stmt_start = None;
+            }
             _ => {}
         }
         i += 1;
@@ -388,10 +450,19 @@ pub fn c_view(header: &str) -> String {
     out.into_iter().collect()
 }
 
-/// The public classes declared in a C++ header.
+/// The public classes declared in a C++ header, and its free functions (see [`CppClass::is_free`]).
 pub fn classes(header: &str) -> Vec<CppClass> {
+    classes_of(header, true)
+}
+
+/// [`classes`]; with `free` false, without the free functions (a C header).
+pub fn classes_of(header: &str, free: bool) -> Vec<CppClass> {
     let original: Vec<&str> = header.lines().collect();
     let mut out = classes_in(header, &original);
+    if !free {
+        out.retain(|k| !k.is_free());
+    }
+    resolve_classes(&mut out);
     inherit(&mut out);
     out
 }
@@ -544,6 +615,17 @@ fn classes_in(header: &str, original: &[&str]) -> Vec<CppClass> {
     // Scopes: (kind, name, depth when opened). kind: 'n' namespace, 'c' class, 'o' other.
     let mut scopes: Vec<(char, String)> = Vec::new();
     let mut out: Vec<CppClass> = Vec::new();
+    // The header's free functions (outside `extern "C"`), kept as a class with no name.
+    let mut free = CppClass {
+        name: String::new(),
+        qualified: String::new(),
+        line: 0,
+        doc: Vec::new(),
+        constructor: None,
+        methods: Vec::new(),
+        skipped: Vec::new(),
+        bases: Vec::new(),
+    };
     let mut public = false;
     let mut stmt = String::new();
     let mut stmt_start = 0;
@@ -658,9 +740,17 @@ fn classes_in(header: &str, original: &[&str]) -> Vec<CppClass> {
                     } else {
                         scopes.push(('o', name));
                     }
-                } else if in_class && head.contains('(') {
+                } else if (in_class || scopes.iter().all(|s| s.0 == 'n') && !head.contains("extern \"C\""))
+                    && head.contains('(')
+                {
                     // An inline body: the declaration is everything before it; skip the body.
-                    member(&mut out, &head, line_at(stmt_start), public, original);
+                    if in_class {
+                        if let Some(k) = out.last_mut() {
+                            member(k, &head, line_at(stmt_start), public, original);
+                        }
+                    } else {
+                        free_function(&mut free, &scopes, &head, line_at(stmt_start), original);
+                    }
                     let mut d = 1;
                     i += 1;
                     while i < chars.len() && d > 0 {
@@ -687,9 +777,13 @@ fn classes_in(header: &str, original: &[&str]) -> Vec<CppClass> {
                 stmt.clear();
             }
             ';' => {
+                let head = stmt.trim().to_string();
                 if in_class {
-                    let head = stmt.trim().to_string();
-                    member(&mut out, &head, line_at(stmt_start), public, original);
+                    if let Some(k) = out.last_mut() {
+                        member(k, &head, line_at(stmt_start), public, original);
+                    }
+                } else if scopes.iter().all(|s| s.0 == 'n') && head.contains('(') {
+                    free_function(&mut free, &scopes, &head, line_at(stmt_start), original);
                 }
                 stmt.clear();
             }
@@ -713,16 +807,265 @@ fn classes_in(header: &str, original: &[&str]) -> Vec<CppClass> {
         }
         i += 1;
     }
+    if !free.methods.is_empty() || !free.skipped.is_empty() {
+        out.push(free);
+    }
     out
 }
 
-/// One declaration inside the class being read.
-fn member(out: &mut [CppClass], decl: &str, line: usize, public: bool, original: &[&str]) {
-    let Some(class) = out.last_mut() else { return };
+/// A free function declared outside `extern "C"`: a C++ function Python calls through a generated
+/// `aw_cpp_fn_<name>`. Not `static` ones (they're the header's own), operators, or macro calls.
+fn free_function(free: &mut CppClass, scopes: &[(char, String)], head: &str, line: usize, original: &[&str]) {
+    let decl = head.split_whitespace().collect::<Vec<_>>().join(" ");
+    let Some(open) = decl.find('(') else { return };
+    let before = &decl[..open];
+    let words: Vec<&str> = before.split_whitespace().collect();
+    if words.len() < 2
+        || decl.contains("extern \"C\"")
+        || before.contains("operator")
+        || words.iter().any(|w| {
+            [
+                "static",
+                "typedef",
+                "using",
+                "static_assert",
+                "friend",
+                "extern",
+                "#define",
+            ]
+            .contains(w)
+        })
+    {
+        return;
+    }
+    let ns: String = scopes
+        .iter()
+        .filter(|s| s.0 == 'n' && !s.1.is_empty())
+        .map(|s| format!("{}::", s.1))
+        .collect();
+    let first = free.methods.len();
+    member(free, &decl, line, true, original);
+    for m in &mut free.methods[first..] {
+        m.is_static = true;
+        m.call = Some(format!(
+            "{ns}{}",
+            m.call.clone().unwrap_or_else(|| m.name.clone())
+        ));
+    }
+}
+
+/// Are `header`'s functions outside `extern "C"` C++ functions (crossing through wrappers)? Yes
+/// when the code is C++ (some source in `sources`, relative to `root`, is), unless a C source
+/// includes the header: then it's a C header, its functions defined in C.
+pub fn free_functions_cross(
+    root: &std::path::Path,
+    sources: &[std::path::PathBuf],
+    header: &std::path::Path,
+) -> bool {
+    let ext = |s: &std::path::PathBuf| s.extension().and_then(|e| e.to_str()).unwrap_or("").to_string();
+    if !sources
+        .iter()
+        .any(|s| matches!(ext(s).as_str(), "cpp" | "cc" | "cxx"))
+    {
+        return false;
+    }
+    let Some(name) = header.file_name().and_then(|n| n.to_str()) else {
+        return true;
+    };
+    !sources.iter().filter(|s| ext(s) == "c").any(|s| {
+        std::fs::read_to_string(root.join(s)).is_ok_and(|t| {
+            t.lines()
+                .any(|l| l.trim_start().starts_with("#") && l.contains("include") && l.contains(name))
+        })
+    })
+}
+
+/// Does the header need generated wrappers: a class Python can make, or a free function?
+pub fn needs_wrappers(classes: &[CppClass]) -> bool {
+    classes
+        .iter()
+        .any(|k| k.constructor.is_some() || k.is_free() && !k.methods.is_empty())
+}
+
+/// Other classes as parameters and results: each must be a class of this header Python can make;
+/// members naming any other type are left out, with why.
+fn resolve_classes(out: &mut [CppClass]) {
+    let known: Vec<(String, String)> = out
+        .iter()
+        .filter(|k| k.constructor.is_some())
+        .map(|k| (k.name.clone(), k.qualified.clone()))
+        .collect();
+    let fix = |t: &mut CppType| -> Result<(), String> {
+        if let CppType::Class { name, qualified, .. } = t {
+            match known.iter().find(|(n, _)| n == name) {
+                Some((_, q)) => *qualified = q.clone(),
+                None => {
+                    return Err(format!(
+                        "uses `{name}`, which isn't a class of this header Python can make (crossing: numbers, bool, \
+                         strings, std::vector of numbers, lists of strings, maps, and the header's classes)"
+                    ));
+                }
+            }
+        }
+        Ok(())
+    };
+    for k in out.iter_mut() {
+        let mut why = Vec::new();
+        if let Some(c) = &mut k.constructor
+            && let Err(e) = c.params.iter_mut().try_for_each(|(t, _)| fix(t))
+        {
+            why.push((k.name.clone(), c.line, e));
+            k.constructor = None;
+        }
+        k.methods.retain_mut(|m| {
+            let r = m
+                .params
+                .iter_mut()
+                .map(|(t, _)| t)
+                .chain(std::iter::once(&mut m.ret))
+                .try_for_each(&fix);
+            match r {
+                Ok(()) => true,
+                Err(e) => {
+                    why.push((m.name.clone(), m.line, e));
+                    false
+                }
+            }
+        });
+        k.skipped.extend(why);
+    }
+}
+
+/// The `antweft: instantiate ...` list in the comment lines just above `line` (1-based).
+fn instantiate_list(original: &[&str], line: usize) -> Option<String> {
+    let mut l = line.saturating_sub(1);
+    while l > 0 && l <= original.len() {
+        let t = original[l - 1].trim_start();
+        if !(t.starts_with("//") || t.starts_with("/*") || t.starts_with('*')) {
+            break;
+        }
+        if let Some(i) = original[l - 1].find("antweft: instantiate") {
+            return Some(
+                original[l - 1][i + "antweft: instantiate".len()..]
+                    .trim()
+                    .trim_end_matches("*/")
+                    .trim()
+                    .to_string(),
+            );
+        }
+        l -= 1;
+    }
+    None
+}
+
+/// `text` with every whole-word `from` replaced by `to`.
+fn replace_word(text: &str, from: &str, to: &str) -> String {
+    let mut s = String::new();
+    let mut rest = text;
+    while let Some(i) = rest.find(from) {
+        let before = rest[..i].chars().next_back();
+        let after = rest[i + from.len()..].chars().next();
+        let ident = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_');
+        s.push_str(&rest[..i]);
+        s.push_str(if ident(before) || ident(after) { from } else { to });
+        rest = &rest[i + from.len()..];
+    }
+    s.push_str(rest);
+    s
+}
+
+/// A function template's instances, each read as its own function: `antweft: instantiate
+/// get<int64_t> as get_int, get<double> as get_float` above it.
+fn member_template(class: &mut CppClass, decl: &str, line: usize, public: bool, original: &[&str]) {
+    let Some(rest) = decl.strip_prefix("template").map(str::trim_start) else {
+        return;
+    };
+    // `<class T, typename U>`: the parameters' names, and the declaration after them.
+    let mut d = 0;
+    let Some(close) = rest.char_indices().find_map(|(k, c)| {
+        match c {
+            '<' => d += 1,
+            '>' => d -= 1,
+            _ => {}
+        }
+        (d == 0 && c == '>').then_some(k)
+    }) else {
+        return;
+    };
+    let params: Vec<String> = split_top(&rest[1..close])
+        .into_iter()
+        .filter_map(|p| p.split('=').next()?.split_whitespace().last().map(String::from))
+        .collect();
+    let body = rest[close + 1..].trim();
+    let name = body
+        .find('(')
+        .and_then(|i| body[..i].split_whitespace().last())
+        .unwrap_or("")
+        .trim_start_matches(['*', '&'])
+        .to_string();
+    let Some(list) = instantiate_list(original, line) else {
+        class.skipped.push((
+            name.clone(),
+            line,
+            format!(
+                "a function template; add `// antweft: instantiate {name}<int64_t> as {name}_i64` above it"
+            ),
+        ));
+        return;
+    };
+    for entry in split_top(&list) {
+        let Some((inst, alias)) = entry.trim().split_once(" as ") else {
+            continue;
+        };
+        let (inst, alias) = (inst.trim(), alias.trim());
+        let Some(args) = inst
+            .find('<')
+            .and_then(|a| inst.rfind('>').map(|b| &inst[a + 1..b]))
+        else {
+            continue;
+        };
+        if inst[..inst.find('<').unwrap_or(0)].trim() != name {
+            continue;
+        }
+        let args: Vec<&str> = split_top(args).into_iter().map(str::trim).collect();
+        if args.len() != params.len() {
+            class.skipped.push((
+                alias.to_string(),
+                line,
+                format!(
+                    "`{inst}` names {} types; `{name}` takes {}",
+                    args.len(),
+                    params.len()
+                ),
+            ));
+            continue;
+        }
+        let mut b = body.to_string();
+        for (p, a) in params.iter().zip(&args) {
+            b = replace_word(&b, p, a);
+        }
+        let before = class.methods.len();
+        member(class, &b, line, public, original);
+        if class.methods.len() > before
+            && let Some(m) = class.methods.last_mut()
+        {
+            m.name = alias.to_string();
+            m.call = Some(format!("{name}<{}>", args.join(", ")));
+            m.doc.retain(|d| !d.contains("antweft:"));
+        }
+    }
+}
+
+/// One declaration inside the class being read (or, for `class.name` empty, a free function).
+fn member(class: &mut CppClass, decl: &str, line: usize, public: bool, original: &[&str]) {
     if !public || !decl.contains('(') {
         return; // private, or a data member
     }
     let decl = decl.split_whitespace().collect::<Vec<_>>().join(" ");
+    if decl.starts_with("template") {
+        member_template(class, &decl, line, public, original);
+        return;
+    }
     let open = decl.find('(').expect("checked");
     // The `)` matching it: a constructor's initialiser list (`: side_(side)`) comes after.
     let close = {
@@ -793,9 +1136,6 @@ fn member(out: &mut [CppClass], decl: &str, line: usize, public: bool, original:
         .iter()
         .any(|w| ["template", "friend", "using", "typedef"].contains(w))
     {
-        if words.contains(&"template") {
-            skip(class, "a template; only concrete signatures cross");
-        }
         return;
     }
     let is_static = words.contains(&"static");
@@ -806,16 +1146,41 @@ fn member(out: &mut [CppClass], decl: &str, line: usize, public: bool, original:
         );
         return;
     }
-    let supported = "numbers, bool, pointers to them, const char *, std::string, std::vector of numbers";
+    let supported = "numbers, bool, pointers to them, const char *, std::string, std::vector of numbers, \
+                     lists of strings, maps, the header's classes";
     // The class itself, as a `const T&` operand or a `T` result.
     let class_name = class.name.clone();
     let parse = |t: &str| {
-        let bare = t.replace("const ", "").replace(['&', ' '], "");
-        if bare == class_name && !t.contains('*') && (!t.contains('&') || t.trim_start().starts_with("const"))
+        let bare = t.replace("const ", "").replace(['&', '*', ' '], "");
+        if !class_name.is_empty()
+            && bare == class_name
+            && !t.contains('*')
+            && (!t.contains('&') || t.trim_start().starts_with("const"))
         {
             return Some(CppType::Object);
         }
-        CppType::parse(t)
+        CppType::parse(t).or_else(|| {
+            // Another class (or this one by pointer or non-const reference): checked against the
+            // header's classes once all are read.
+            let name = bare.rsplit("::").next().unwrap_or(&bare).to_string();
+            let ident = !name.is_empty()
+                && name.chars().all(|c| c.is_alphanumeric() || c == '_')
+                && !name.starts_with(|c: char| c.is_ascii_digit())
+                && !C_WORDS.contains(&name.as_str());
+            let stars = t.matches('*').count();
+            (ident && stars <= 1 && !(stars == 1 && t.contains('&'))).then(|| CppType::Class {
+                name,
+                qualified: String::new(),
+                mutable: !t.trim_start().starts_with("const"),
+                by: if t.contains('*') {
+                    '*'
+                } else if t.contains('&') {
+                    '&'
+                } else {
+                    'v'
+                },
+            })
+        })
     };
     let mut params = Vec::new();
     for (k, p) in split_top(params_text).into_iter().enumerate() {
@@ -840,12 +1205,13 @@ fn member(out: &mut [CppClass], decl: &str, line: usize, public: bool, original:
         }
     }
     let doc = doc_above(original, line);
+    let outputs = params
+        .iter()
+        .filter(|(t, _)| matches!(t, CppType::Out(_) | CppType::OutRet(_)))
+        .count();
     if name == class.name {
-        if params.iter().any(|(t, _)| matches!(t, CppType::Codec { .. })) {
-            skip(
-                class,
-                "a constructor taking a list of strings or a map; pass them to a method instead",
-            );
+        if outputs > 0 {
+            skip(class, "a constructor with an output (a non-const reference)");
             return;
         }
         if class.constructor.is_none() {
@@ -857,8 +1223,17 @@ fn member(out: &mut [CppClass], decl: &str, line: usize, public: bool, original:
                 is_static: false,
                 line,
                 doc,
+                call: None,
             });
         }
+        return;
+    }
+    if class.methods.iter().any(|m| m.name == name) {
+        skip(
+            class,
+            "an overload of a function already crossing; Python has one function per name, so the first one crosses \
+             (give this one its own name, or an `antweft: instantiate` alias for a template)",
+        );
         return;
     }
     // The result: what comes before the name, without specifiers, plus any `*`/`&` on the name.
@@ -884,16 +1259,41 @@ fn member(out: &mut [CppClass], decl: &str, line: usize, public: bool, original:
     } else {
         ret_text
     };
-    let Some(ret) = parse(&ret_text) else {
+    let ret = match parse(&ret_text) {
+        Some(CppType::Class {
+            by: '*' | '&',
+            name: cls,
+            ..
+        }) => {
+            skip(
+                class,
+                &format!(
+                    "returns a pointer or reference to `{cls}`, and who owns it isn't known; return `{cls}` by value"
+                ),
+            );
+            return;
+        }
+        Some(CppType::Out(_) | CppType::OutRet(_)) | None => {
+            skip(
+                class,
+                &format!(
+                    "returns `{}`, which doesn't cross ({supported} do)",
+                    ret_text.trim()
+                ),
+            );
+            return;
+        }
+        Some(r) => r,
+    };
+    // A string, vector, list or map output is the result: only of a `void` function, alone.
+    if params.iter().any(|(t, _)| matches!(t, CppType::OutRet(_))) && (outputs > 1 || ret != CppType::Void) {
         skip(
             class,
-            &format!(
-                "returns `{}`, which doesn't cross ({supported} do)",
-                ret_text.trim()
-            ),
+            "a non-const reference to a string, vector or map is an output only for a `void` function with no other \
+             output (numbers and bool can be several)",
         );
         return;
-    };
+    }
     class.methods.push(CppMethod {
         name,
         ret,
@@ -902,6 +1302,7 @@ fn member(out: &mut [CppClass], decl: &str, line: usize, public: bool, original:
         is_static,
         line,
         doc,
+        call: None,
     });
 }
 
@@ -919,10 +1320,48 @@ fn split_cpp_param(p: &str) -> (String, String) {
     (ty.to_string(), name.to_string())
 }
 
+/// The C name of another class: its typedef in the generated header, its struct in the wrappers.
+fn class_c(name: &str, wrapper: bool) -> String {
+    if wrapper {
+        format!("struct aw_cls_{name}")
+    } else {
+        name.to_string()
+    }
+}
+
+/// The C parameters of a function: inputs in order, then outputs (`T *out_x`), which the C
+/// scanner reads as results when they're last.
+fn c_param_list(params: &[(CppType, String)], class: &str, wrapper: bool) -> Vec<String> {
+    let (outs, ins): (Vec<_>, Vec<_>) = params.iter().partition(|(t, _)| matches!(t, CppType::Out(_)));
+    ins.into_iter()
+        .chain(outs)
+        .flat_map(|(t, n)| c_params(t, n, class, wrapper))
+        .collect()
+}
+
+/// What a function returns in C: a single non-number output's value, or its own result.
+fn c_result(m: &CppMethod) -> CppType {
+    m.params
+        .iter()
+        .find_map(|(t, _)| match t {
+            CppType::OutRet(inner) => Some((**inner).clone()),
+            _ => None,
+        })
+        .unwrap_or_else(|| m.ret.clone())
+}
+
 /// A parameter as the C scanner reads it.
-fn c_params(t: &CppType, name: &str, class: &str) -> Vec<String> {
+fn c_params(t: &CppType, name: &str, class: &str, wrapper: bool) -> Vec<String> {
     match t {
-        CppType::Void => Vec::new(),
+        CppType::Void | CppType::OutRet(_) => Vec::new(),
+        CppType::Out(c) => vec![format!("{c} *out_{name}")],
+        CppType::Class {
+            name: cn, mutable, ..
+        } => vec![format!(
+            "{}{} *{name}",
+            if *mutable { "" } else { "const " },
+            class_c(cn, wrapper)
+        )],
         CppType::Object => vec![format!("const {class} *{name}")],
         CppType::C(c) => vec![format!("{c} {name}")],
         // With its length: the C scanner reads the pair as one `str`, and the next parameter
@@ -939,8 +1378,9 @@ fn c_params(t: &CppType, name: &str, class: &str) -> Vec<String> {
 /// The C declaration of one generated function: its result, name and parameters.
 fn c_decl(ret: &CppType, fname: &str, mut params: Vec<String>, class: &str) -> String {
     let (owned, ret_c) = match ret {
-        CppType::Void => (false, "void".to_string()),
+        CppType::Void | CppType::Out(_) | CppType::OutRet(_) => (false, "void".to_string()),
         CppType::Object => (true, format!("{class} *")),
+        CppType::Class { name, .. } => (true, format!("{name} *")),
         CppType::C(c) => (false, c.clone()),
         CppType::Str => (true, "char *".to_string()),
         CppType::Vec(e) => {
@@ -981,16 +1421,26 @@ pub fn c_header(source_header: &str, classes: &[CppClass]) -> String {
          typedef uint8_t aw_codec_mff;\n\
          typedef uint8_t aw_codec_mfb;\n"
     );
+    // Every class's type first: a method may take or return another class.
+    for k in classes.iter().filter(|k| k.constructor.is_some()) {
+        let _ = writeln!(s, "typedef struct {} {};", k.opaque(), k.name);
+    }
+    for k in classes.iter().filter(|k| k.is_free()) {
+        for m in &k.methods {
+            let ps = c_param_list(&m.params, "", false);
+            let _ = writeln!(s, "{}", m.doc.join("\n"));
+            let _ = writeln!(
+                s,
+                "{}",
+                c_decl(&c_result(m), &format!("aw_cpp_fn_{}", m.name), ps, "")
+            );
+        }
+    }
     for k in classes.iter().filter(|k| k.constructor.is_some()) {
         let p = k.prefix();
         let _ = writeln!(s, "\n{}", k.doc.join("\n"));
-        let _ = writeln!(s, "typedef struct {} {};", k.opaque(), k.name);
         let ctor = k.constructor.as_ref().expect("filtered");
-        let ps: Vec<String> = ctor
-            .params
-            .iter()
-            .flat_map(|(t, n)| c_params(t, n, &k.name))
-            .collect();
+        let ps = c_param_list(&ctor.params, &k.name, false);
         let _ = writeln!(s, "{}\n/* antweft: owned */", ctor.doc.join("\n"));
         let _ = writeln!(
             s,
@@ -1009,9 +1459,13 @@ pub fn c_header(source_header: &str, classes: &[CppClass]) -> String {
                 let cst = if m.is_const { "const " } else { "" };
                 ps.push(format!("{cst}{} *self", k.name));
             }
-            ps.extend(m.params.iter().flat_map(|(t, n)| c_params(t, n, &k.name)));
+            ps.extend(c_param_list(&m.params, &k.name, false));
             let _ = writeln!(s, "{}", m.doc.join("\n"));
-            let _ = writeln!(s, "{}", c_decl(&m.ret, &format!("{p}_{}", m.name), ps, &k.name));
+            let _ = writeln!(
+                s,
+                "{}",
+                c_decl(&c_result(m), &format!("{p}_{}", m.name), ps, &k.name)
+            );
         }
     }
     s
@@ -1021,11 +1475,110 @@ pub fn c_header(source_header: &str, classes: &[CppClass]) -> String {
 fn cpp_arg(t: &CppType, name: &str, qualified: &str) -> String {
     match t {
         CppType::Object => format!("*reinterpret_cast<const {qualified} *>({name})"),
+        CppType::Out(_) => format!("*out_{name}"),
+        CppType::OutRet(_) => "aw_o".to_string(),
+        CppType::Class {
+            qualified: q,
+            mutable,
+            by,
+            ..
+        } => {
+            let cst = if *mutable { "" } else { "const " };
+            let deref = if *by == '*' { "" } else { "*" };
+            format!("{deref}reinterpret_cast<{cst}{q} *>({name})")
+        }
         CppType::Str => format!("({name} ? std::string({name}, {name}_len) : std::string())"),
         CppType::Vec(e) => format!("std::vector<{e}>({name}, {name} + {name}_len)"),
         CppType::Codec { cpp, .. } => format!("aw_codec_get<{cpp}>({name}, {name}_len)"),
         _ => name.to_string(),
     }
+}
+
+/// One generated `extern "C"` function: `decl` holds its first parameters (`self`), `call` the C++
+/// expression it runs, `o` the class's opaque type (for a `T` result).
+#[allow(clippy::too_many_arguments)]
+fn wrapper_fn(
+    s: &mut String,
+    fname: &str,
+    mut decl: Vec<String>,
+    m: &CppMethod,
+    (o, q): (&str, &str),
+    call: &str,
+    shown: &str,
+    catch: &dyn Fn(&str, &str) -> String,
+) {
+    decl.extend(c_param_list(&m.params, o, true));
+    // A string, vector or map output: a local the function fills, returned like a result.
+    let (local, call) = match m.params.iter().find_map(|(t, _)| match t {
+        CppType::OutRet(inner) => Some(inner.as_ref()),
+        _ => None,
+    }) {
+        Some(inner) => {
+            let ty = match inner {
+                CppType::Str => "std::string".to_string(),
+                CppType::Vec(e) => format!("std::vector<{e}>"),
+                CppType::Codec { cpp, .. } => cpp.clone(),
+                _ => unreachable!("only these are OutRet"),
+            };
+            (
+                format!("{ty} aw_o;\n        {call};\n        "),
+                "aw_o".to_string(),
+            )
+        }
+        None => (String::new(), call.to_string()),
+    };
+    let shown = format!("{shown}()");
+    let (ret_c, body, fallback) = match &c_result(m) {
+        CppType::Void | CppType::Out(_) | CppType::OutRet(_) => {
+            ("void".to_string(), format!("{call};"), String::new())
+        }
+        CppType::Object => (
+            format!("{o} *"),
+            format!("return reinterpret_cast<{o} *>(new {q}({call}));"),
+            "    return nullptr;\n".to_string(),
+        ),
+        CppType::Class { name, qualified, .. } => (
+            format!("struct aw_cls_{name} *"),
+            format!("return reinterpret_cast<struct aw_cls_{name} *>(new {qualified}({call}));"),
+            "    return nullptr;\n".to_string(),
+        ),
+        CppType::C(c) => (
+            c.clone(),
+            format!("return {call};"),
+            "    return {};\n".to_string(),
+        ),
+        CppType::Str => (
+            "char *".to_string(),
+            format!("return aw_cpp_str({call});"),
+            "    return nullptr;\n".to_string(),
+        ),
+        CppType::Vec(e) => {
+            decl.push("size_t *out_len".to_string());
+            (
+                format!("{e} *"),
+                format!("return aw_cpp_vec<{e}>({call}, out_len);"),
+                "    *out_len = 0;\n    return nullptr;\n".to_string(),
+            )
+        }
+        CppType::Codec { kind, cpp } => {
+            decl.push("size_t *out_len".to_string());
+            (
+                format!("aw_codec_{kind} *"),
+                format!("return aw_codec_put<{cpp}>({call}, out_len);"),
+                "    *out_len = 0;\n    return nullptr;\n".to_string(),
+            )
+        }
+    };
+    let _ = writeln!(
+        s,
+        "{ret_c} {fname}({}) {{\n    try {{\n        {local}{body}\n{}}}",
+        if decl.is_empty() {
+            "void".into()
+        } else {
+            decl.join(", ")
+        },
+        catch(&shown, &fallback)
+    );
 }
 
 /// [`cpp_wrappers`] for a build without C++ exceptions (Wasm): no `try`/`catch`, and a malformed
@@ -1159,13 +1712,33 @@ pub fn cpp_wrappers(include: &str, classes: &[CppClass]) -> String {
             "    }} catch (const std::exception &e) {{\n        aw_cpp_failed(\"{shown}\", e.what());\n    }} catch (...) {{\n        aw_cpp_failed(\"{shown}\", \"(not a std::exception)\");\n    }}\n{fallback}"
         )
     };
+    // Every class's type first: a method may take or return another class.
+    for k in classes.iter().filter(|k| k.constructor.is_some()) {
+        let _ = writeln!(s, "struct {};", k.opaque());
+    }
+    for k in classes.iter().filter(|k| k.is_free()) {
+        for m in &k.methods {
+            let call = m.call.clone().unwrap_or_else(|| m.name.clone());
+            let args: Vec<String> = m.params.iter().map(|(t, n)| cpp_arg(t, n, "")).collect();
+            let expr = format!("{call}({})", args.join(", "));
+            wrapper_fn(
+                &mut s,
+                &format!("aw_cpp_fn_{}", m.name),
+                Vec::new(),
+                m,
+                ("", ""),
+                &expr,
+                &m.name,
+                &catch,
+            );
+        }
+    }
     for k in classes.iter().filter(|k| k.constructor.is_some()) {
         let p = k.prefix();
         let o = k.opaque();
         let q = &k.qualified;
-        let _ = writeln!(s, "struct {o};");
         let ctor = k.constructor.as_ref().expect("filtered");
-        let decl: Vec<String> = ctor.params.iter().flat_map(|(t, n)| c_params(t, n, &o)).collect();
+        let decl = c_param_list(&ctor.params, &o, true);
         let args: Vec<String> = ctor.params.iter().map(|(t, n)| cpp_arg(t, n, q)).collect();
         let shown = format!("{}()", k.name);
         let _ = writeln!(
@@ -1185,15 +1758,10 @@ pub fn cpp_wrappers(include: &str, classes: &[CppClass]) -> String {
         );
         for m in &k.methods {
             let mut decl = Vec::new();
+            let cst = if m.is_const { "const " } else { "" };
             if !m.is_static {
-                let cst = if m.is_const { "const " } else { "" };
                 decl.push(format!("{cst}{o} *self"));
             }
-            decl.extend(
-                m.params
-                    .iter()
-                    .flat_map(|(t, n)| c_params(t, n, &format!("struct {o}"))),
-            );
             let args: Vec<String> = m.params.iter().map(|(t, n)| cpp_arg(t, n, q)).collect();
             // An operator is called as one: `*self == other`.
             let op = match m.name.as_str() {
@@ -1209,64 +1777,27 @@ pub fn cpp_wrappers(include: &str, classes: &[CppClass]) -> String {
                 "__truediv__" => Some("/"),
                 _ => None,
             };
+            let callee = m.call.clone().unwrap_or_else(|| m.name.clone());
             let call = if let Some(op) = op {
-                let cst = if m.is_const { "const " } else { "" };
                 format!("(*reinterpret_cast<{cst}{q} *>(self) {op} {})", args.join(", "))
             } else if m.is_static {
-                format!("{q}::{}({})", m.name, args.join(", "))
+                format!("{q}::{callee}({})", args.join(", "))
             } else {
-                let cst = if m.is_const { "const " } else { "" };
                 format!(
-                    "reinterpret_cast<{cst}{q} *>(self)->{}({})",
-                    m.name,
+                    "reinterpret_cast<{cst}{q} *>(self)->{callee}({})",
                     args.join(", ")
                 )
             };
-            let shown = format!("{}.{}()", k.name, m.name);
-            let (ret_c, body, fallback) = match &m.ret {
-                CppType::Void => ("void".to_string(), format!("{call};"), String::new()),
-                CppType::Object => (
-                    format!("{o} *"),
-                    format!("return reinterpret_cast<{o} *>(new {q}({call}));"),
-                    "    return nullptr;\n".to_string(),
-                ),
-                CppType::C(c) => (
-                    c.clone(),
-                    format!("return {call};"),
-                    "    return {};\n".to_string(),
-                ),
-                CppType::Str => (
-                    "char *".to_string(),
-                    format!("return aw_cpp_str({call});"),
-                    "    return nullptr;\n".to_string(),
-                ),
-                CppType::Vec(e) => {
-                    decl.push("size_t *out_len".to_string());
-                    (
-                        format!("{e} *"),
-                        format!("return aw_cpp_vec<{e}>({call}, out_len);"),
-                        "    *out_len = 0;\n    return nullptr;\n".to_string(),
-                    )
-                }
-                CppType::Codec { kind, cpp } => {
-                    decl.push("size_t *out_len".to_string());
-                    (
-                        format!("aw_codec_{kind} *"),
-                        format!("return aw_codec_put<{cpp}>({call}, out_len);"),
-                        "    *out_len = 0;\n    return nullptr;\n".to_string(),
-                    )
-                }
-            };
-            let _ = writeln!(
-                s,
-                "{ret_c} {p}_{}({}) {{\n    try {{\n        {body}\n{}}}",
-                m.name,
-                if decl.is_empty() {
-                    "void".into()
-                } else {
-                    decl.join(", ")
-                },
-                catch(&shown, &fallback)
+            let shown = format!("{}.{}", k.name, m.name);
+            wrapper_fn(
+                &mut s,
+                &format!("{p}_{}", m.name),
+                decl,
+                m,
+                (&o, q),
+                &call,
+                &shown,
+                &catch,
             );
         }
     }
@@ -1349,8 +1880,17 @@ mod tests {
         assert_eq!(m("lengths").params[0].0, CppType::Str);
         assert_eq!(m("scale").params[0].0, CppType::C("double".into()));
         assert!(m("made").is_static);
+        // `int64_t &out` is an output; a template without `instantiate` says how to add one.
+        assert_eq!(m("set").params[0].0, CppType::Out("int64_t".into()));
         let skipped: Vec<&str> = k.skipped.iter().map(|s| s.0.as_str()).collect();
-        assert_eq!(skipped, vec!["set", "get"]);
+        assert_eq!(skipped, vec!["get"]);
+        assert!(
+            k.skipped[0]
+                .2
+                .contains("antweft: instantiate get<int64_t> as get_i64"),
+            "{:?}",
+            k.skipped
+        );
         assert!(matches!(&m("words").ret, CppType::Codec { kind, .. } if kind == "ls"));
         assert_eq!(m("__eq__").params[0].0, CppType::Object);
         let h = c_header("doc.hpp", std::slice::from_ref(k));
@@ -1385,16 +1925,21 @@ mod tests {
     #[test]
     fn the_c_view_keeps_only_c() {
         let v = c_view(
-            "#include <string>\nnamespace n {\nclass A {\npublic:\n  A(int x);\n};\n}\ntemplate <class T> T id(T x) { return x; }\nint f(void);\n",
+            "#include <string>\nnamespace n {\nclass A {\npublic:\n  A(int x);\n};\ndouble mean(const std::vector<double> &xs);\n}\ntemplate <class T> T id(T x) { return x; }\nextern \"C\" int f(void);\ntypedef int (*cb)(int);\ninline int g(int x) { return x; }\nstruct s { int (*run)(int); };\n",
         );
-        assert_eq!(v.lines().count(), 9);
+        assert_eq!(v.lines().count(), 13);
+        assert!(!v.contains("mean") && !v.contains("g(int"), "{v}");
+        assert!(
+            v.contains("typedef int (*cb)(int);") && v.contains("int (*run)(int);"),
+            "{v}"
+        );
         assert!(v.contains("#include <string>"), "{v}");
         assert!(v.contains("int f(void);"), "{v}");
         assert!(
             !v.contains("class") && !v.contains("namespace") && !v.contains("template"),
             "{v}"
         );
-        assert_eq!(v.lines().nth(8), Some("int f(void);"));
+        assert_eq!(v.lines().nth(9), Some("extern \"C\" int f(void);"));
     }
 
     #[test]
@@ -1424,5 +1969,73 @@ mod tests {
             c.contains("delete reinterpret_cast<antweft_ai::VectorIndex *>(self);"),
             "{c}"
         );
+    }
+
+    #[test]
+    fn outputs_other_classes_free_functions_and_templates() {
+        let k = classes(
+            "#include <string>\n#include <vector>\nclass P {\npublic:\n    P(double x);\n};\nclass Q {\npublic:\n    Q(const P &p, P *q);\n\
+                 void stats(double &a, bool &b) const;\n    int64_t f(int64_t n, double &step);\n    void name(std::string &out) const;\n\
+                 P make() const;\n    P &peek();\n    // antweft: instantiate g<double> as g_f\n    template <class T> T g(T x);\n\
+                 void two(std::string &a, double &b);\n    void z(Unknown u);\n};\nnamespace ns {\nint64_t twice(int64_t x);\nint64_t twice(double x);\n\
+                 // antweft: instantiate id<int64_t> as id_i\ntemplate <class T> T id(T x) { return x; }\nstatic int hidden(int);\n}\n",
+        );
+        let q = k.iter().find(|k| k.name == "Q").unwrap();
+        let ctor = q.constructor.as_ref().unwrap();
+        assert!(
+            matches!(&ctor.params[0].0, CppType::Class { qualified, mutable: false, by: '&', .. } if qualified == "P")
+        );
+        assert!(matches!(
+            &ctor.params[1].0,
+            CppType::Class {
+                mutable: true,
+                by: '*',
+                ..
+            }
+        ));
+        let m = |n: &str| q.methods.iter().find(|m| m.name == n).unwrap();
+        assert_eq!(c_result(m("name")), CppType::Str);
+        assert!(matches!(&m("make").ret, CppType::Class { name, .. } if name == "P"));
+        assert_eq!(m("g_f").call.as_deref(), Some("g<double>"));
+        let skipped: Vec<&str> = q.skipped.iter().map(|s| s.0.as_str()).collect();
+        assert_eq!(skipped, ["peek", "two", "z"], "{:?}", q.skipped);
+        let free = k.iter().find(|k| k.is_free()).unwrap();
+        let names: Vec<(&str, Option<&str>)> = free
+            .methods
+            .iter()
+            .map(|m| (m.name.as_str(), m.call.as_deref()))
+            .collect();
+        assert_eq!(
+            names,
+            [("twice", Some("ns::twice")), ("id_i", Some("ns::id<int64_t>"))]
+        );
+        assert_eq!(free.skipped.len(), 1, "{:?}", free.skipped);
+        let h = c_header("q.hpp", &k);
+        assert!(
+            h.contains("void q_stats(const Q *self, double *out_a, bool *out_b);"),
+            "{h}"
+        );
+        assert!(
+            h.contains("int64_t q_f(Q *self, int64_t n, double *out_step);"),
+            "{h}"
+        );
+        assert!(
+            h.contains("/* antweft: owned */\nchar * q_name(const Q *self);"),
+            "{h}"
+        );
+        assert!(
+            h.contains("/* antweft: owned */\nP * q_make(const Q *self);"),
+            "{h}"
+        );
+        assert!(h.contains("int64_t aw_cpp_fn_twice(int64_t x);"), "{h}");
+        let c = cpp_wrappers("q.hpp", &k);
+        assert!(c.contains("std::string aw_o;"), "{c}");
+        assert!(c.contains("->stats(*out_a, *out_b)"), "{c}");
+        assert!(
+            c.contains("new Q(*reinterpret_cast<const P *>(p), reinterpret_cast<P *>(q))"),
+            "{c}"
+        );
+        assert!(c.contains("return ns::id<int64_t>(x);"), "{c}");
+        assert!(needs_wrappers(&k));
     }
 }
