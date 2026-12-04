@@ -149,13 +149,28 @@ fn candidates(root: &Path) -> Vec<Vec<String>> {
         out.push(vec![own.to_string_lossy().into_owned()]);
     }
     if cfg!(windows) {
-        out.push(vec!["python".into()]);
-        out.push(vec!["py".into(), "-3".into()]);
+        // Found on PATH here: Windows would look in antweft.exe's own folder first, and find a
+        // pipx environment's python.exe, which `own_venv` just ruled out.
+        for (name, args) in [("python", &[][..]), ("py", &["-3"][..])] {
+            if let Some(exe) = on_path(&format!("{name}.exe")) {
+                let mut cmd = vec![exe.to_string_lossy().into_owned()];
+                cmd.extend(args.iter().map(|a| a.to_string()));
+                out.push(cmd);
+            }
+        }
     } else {
         out.push(vec!["python3".into()]);
         out.push(vec!["python".into()]);
     }
     out
+}
+
+/// `exe` in the first `PATH` folder that has it.
+fn on_path(exe: &str) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path)
+        .map(|d| d.join(exe))
+        .find(|p| p.is_file())
 }
 
 /// The virtual environment whose `bin/` (`Scripts\` on Windows) holds the running `antweft`, if
@@ -185,11 +200,7 @@ pub fn locate(root: &Path) -> Option<PathBuf> {
         } else {
             cmd[0].clone()
         };
-        let path = std::env::var_os("PATH")?;
-        if let Some(found) = std::env::split_paths(&path)
-            .map(|d| d.join(&exe))
-            .find(|p| p.is_file())
-        {
+        if let Some(found) = on_path(&exe) {
             return Some(found);
         }
     }
@@ -254,7 +265,11 @@ pub fn find(root: &Path) -> Result<Python, BuildError> {
         return Ok(py);
     }
     Err(BuildError::new(
-        format!("couldn't find Python (tried {})", tried.join(", ")),
+        if tried.is_empty() {
+            "couldn't find Python: none is on PATH".to_string()
+        } else {
+            format!("couldn't find Python (tried {})", tried.join(", "))
+        },
         "finding Python",
         "install Python 3.11 or newer from python.org, or set ANTWEFT_PYTHON to the one to use",
     ))
