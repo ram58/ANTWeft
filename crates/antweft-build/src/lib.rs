@@ -26,6 +26,7 @@ pub mod lock;
 pub mod pydeps;
 pub mod python;
 pub mod state;
+pub mod syslibs;
 pub mod toolchain;
 pub mod wasm;
 pub mod zig;
@@ -899,11 +900,15 @@ fn write_native_manifest(
             continue;
         };
         let cpp = c::is_cpp(&m.path);
-        let text = std::fs::read_to_string(root.join(&m.path)).unwrap_or_default();
-        let classes = cpp
-            && c::cpp_header(root, &m.path)
-                .and_then(|h| std::fs::read_to_string(root.join(h)).ok())
-                .is_some_and(|h| cpp::classes(&h).iter().any(|k| k.constructor.is_some()));
+        let text = c::module_text(root, m);
+        let has_classes = |h: &Path| {
+            std::fs::read_to_string(root.join(h))
+                .is_ok_and(|h| cpp::classes(&h).iter().any(|k| k.constructor.is_some()))
+        };
+        let classes = match &m.c_lib {
+            Some(l) => cpp && l.api.iter().any(|h| has_classes(h)),
+            None => cpp && c::cpp_header(root, &m.path).is_some_and(|h| has_classes(&h)),
+        };
         let mut uses: Vec<String> = n
             .c_uses
             .iter()
@@ -928,6 +933,12 @@ fn write_native_manifest(
             "source": antweft_core::project::display(&m.path),
             "header": c::cpp_header(root, &m.path).map(|h| antweft_core::project::display(&h)),
             "std": cpp.then(|| c::cpp_std(&text)),
+            // A library folder: every source, its API headers and include folders.
+            "sources": m.c_lib.as_ref().map(|l| l.sources.iter().map(|s| antweft_core::project::display(s)).collect::<Vec<_>>()),
+            "api": m.c_lib.as_ref().map(|l| l.api.iter().map(|s| antweft_core::project::display(s)).collect::<Vec<_>>()),
+            "include_dirs": m.c_lib.as_ref().map(|l| l.include_dirs.iter().map(|s| antweft_core::project::display(s)).collect::<Vec<_>>()),
+            // Which of those headers have classes: their wrappers are `<module>.<i>.classes.cpp`.
+            "class_api": m.c_lib.as_ref().map(|l| l.api.iter().enumerate().filter(|(_, h)| cpp && has_classes(h)).map(|(i, _)| i).collect::<Vec<_>>()),
             "classes": classes,
             "uses": uses,
             "after_rust": n.after_rust.iter().any(|a| a == lib),

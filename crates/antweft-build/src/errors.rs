@@ -477,6 +477,7 @@ mod tests {
             skipped: vec![],
             cargo: None,
             go_mod: None,
+            c_lib: None,
         };
         let e = import_failure("ImportError: /x/mathx.so: undefined symbol: helper_fn\n", &m, &[]);
         assert!(!e.bug);

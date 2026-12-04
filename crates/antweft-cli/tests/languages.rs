@@ -1857,3 +1857,187 @@ fn abi3_wheel_carries_every_kind_of_value() {
         .unwrap();
     assert_eq!(stdout(&out), want, "{}", stderr(&out));
 }
+
+/// System libraries: zlib through antweft.toml's [c] table (library, include folder, define), the
+/// same through a file's own `// antweft: link z` line, and through pkg-config (a stand-in script,
+/// so the test needs no .pc files), including the error when pkg-config can't find a package.
+#[test]
+fn c_files_use_system_libraries() {
+    if cfg!(windows) {
+        return; // no zlib on Windows runners
+    }
+    let c = "#include <stdint.h>\n#include <string.h>\n#include <zlib.h>\n#include \"cfg.h\"\n\
+             int64_t crc(const char *s) { return (int64_t)crc32(0, (const unsigned char *)s, (unsigned)strlen(s)) + BASE + EXTRA; }\n";
+    let main = "import zlib, sysz\nprint(sysz.crc('hello') == zlib.crc32(b'hello') + 10 + 1)\n";
+    let dir = temp_project(
+        "syslibs-toml",
+        &[
+            ("sysz.c", c),
+            ("inc/cfg.h", "#define BASE 10\n"),
+            ("main.py", main),
+            (
+                "antweft.toml",
+                "[c]\ninclude-dirs = [\"inc\"]\nlibraries = [\"z\"]\ndefines = [\"EXTRA=1\"]\n",
+            ),
+        ],
+    );
+    let (code, out) = run_in(&dir, &["run", "main.py"], &[]);
+    assert_eq!(code, Some(0), "{out}");
+    assert!(out.lines().any(|l| l == "True"), "{out}");
+    let (code, out) = run_in(&dir, &["check"], &[]);
+    assert_eq!(
+        code,
+        Some(0),
+        "check reads it with the same include folders: {out}"
+    );
+    assert!(out.contains("crc"), "{out}");
+
+    // Wasm can't link the system's libraries: refused, saying so.
+    let (code, out) = run_in(&dir, &["run", "--wasm", "--yes", "main.py"], &[]);
+    assert_ne!(code, Some(0), "{out}");
+    assert!(
+        out.contains("links system libraries (z), which can't be built for Wasm"),
+        "{out}"
+    );
+
+    // The file says it itself.
+    let own = format!("// antweft: link z\n#define EXTRA 1\n{c}");
+    let dir = temp_project(
+        "syslibs-marker",
+        &[
+            ("sysz.c", own.as_str()),
+            ("cfg.h", "#define BASE 10\n"),
+            ("main.py", main),
+        ],
+    );
+    let (code, out) = run_in(&dir, &["run", "main.py"], &[]);
+    assert_eq!(code, Some(0), "{out}");
+    assert!(out.lines().any(|l| l == "True"), "{out}");
+
+    // pkg-config, played by a script that knows one package.
+    let pc = format!("// antweft: pkg-config fakez\n{c}");
+    let dir = temp_project(
+        "syslibs-pkgconfig",
+        &[
+            ("sysz.c", pc.as_str()),
+            ("pc/inc/cfg.h", "#define BASE 10\n"),
+            ("main.py", main),
+        ],
+    );
+    let inc = dir.join("pc").join("inc");
+    let script = dir.join("pc").join("pkg-config");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\nfor a in \"$@\"; do case \"$a\" in --*) ;; fakez) ;; *) echo \"Package $a was not found\" >&2; exit 1;; esac; done\n\
+             case \"$1\" in --cflags) echo \"-I{} -DEXTRA=1\";; --libs) echo \"-lz\";; esac\n",
+            inc.display()
+        ),
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let pkg = script.to_string_lossy().into_owned();
+    let (code, out) = run_in(&dir, &["run", "main.py"], &[("PKG_CONFIG", &pkg)]);
+    assert_eq!(code, Some(0), "{out}");
+    assert!(out.lines().any(|l| l == "True"), "{out}");
+
+    // A package pkg-config doesn't know: the user's error, naming it and what to install.
+    std::fs::write(
+        dir.join("sysz.c"),
+        format!("// antweft: pkg-config nosuchlib\n{c}"),
+    )
+    .unwrap();
+    let (code, out) = run_in(&dir, &["run", "main.py"], &[("PKG_CONFIG", &pkg)]);
+    assert_eq!(code, Some(1), "{out}");
+    assert!(out.contains("pkg-config can't find nosuchlib"), "{out}");
+    assert!(out.contains("development package"), "{out}");
+    assert!(!out.contains("bug in Antweft"), "{out}");
+}
+
+/// A library folder (`include/` with the API, sources beside it) is one module named after the
+/// folder: a C++ class and free functions split across two .cpp files, a C library of three .c
+/// files; their tests/ and examples/ (each with a `main`) are left out. `check` shows the API.
+#[test]
+fn library_folders_are_one_module() {
+    let dir = temp_project(
+        "c-lib-folders",
+        &[
+            (
+                "vision/include/vision/vision.hpp",
+                "#pragma once\n#include <cstdint>\n#include \"vision/detail.hpp\"\n\
+                 extern \"C\" {\nint64_t vision_scale(int64_t x);\n}\n\
+                 class Box {\npublic:\n    Box(double w, double h);\n    double area() const;\n    double grow(double k);\nprivate:\n    double w_, h_;\n};\n",
+            ),
+            (
+                "vision/include/vision/detail.hpp",
+                "#pragma once\nnamespace vision { constexpr double FACTOR = 3.0; }\n",
+            ),
+            (
+                "vision/src/box.cpp",
+                "#include \"vision/vision.hpp\"\nBox::Box(double w, double h) : w_(w), h_(h) {}\ndouble Box::area() const { return w_ * h_; }\n",
+            ),
+            (
+                "vision/src/grow.cpp",
+                "#include \"vision/vision.hpp\"\ndouble Box::grow(double k) { w_ *= k; h_ *= k; return area(); }\n\
+                 extern \"C\" int64_t vision_scale(int64_t x) { return (int64_t)(x * vision::FACTOR); }\n",
+            ),
+            (
+                "vision/tests/test_box.cpp",
+                "#include \"vision/vision.hpp\"\nint main() { return Box(1, 2).area() == 2 ? 0 : 1; }\n",
+            ),
+            (
+                "clib/include/clib.h",
+                "#pragma once\n#include <stdint.h>\nint64_t add3(int64_t a, int64_t b, int64_t c);\nint64_t mul2(int64_t a, int64_t b);\n",
+            ),
+            (
+                "clib/src/add.c",
+                "#include \"clib.h\"\nint64_t add3(int64_t a, int64_t b, int64_t c) { return a + b + c; }\n",
+            ),
+            (
+                "clib/src/mul.c",
+                "#include \"clib.h\"\nint64_t mul2(int64_t a, int64_t b) { return a * b; }\n",
+            ),
+            (
+                "clib/src/util/helper.c",
+                "#include <stdint.h>\nint64_t clib_unused(void) { return 0; }\n",
+            ),
+            (
+                "clib/examples/demo.c",
+                "#include \"clib.h\"\nint main(void) { return (int)add3(1, 2, 3); }\n",
+            ),
+            (
+                "main.py",
+                "import vision, clib\nb = vision.Box(2.0, 3.0)\nprint(b.area(), b.grow(2.0), vision.vision_scale(7), clib.add3(1, 2, 3), clib.mul2(4, 5))\n",
+            ),
+        ],
+    );
+    let (code, out) = run_in(&dir, &["run", "main.py"], &[]);
+    assert_eq!(code, Some(0), "{out}");
+    assert!(out.lines().any(|l| l == "6.0 24.0 21 6 20"), "{out}");
+    let (code, out) = run_in(&dir, &["check"], &[]);
+    assert_eq!(code, Some(0), "{out}");
+    for want in ["vision", "Box", "vision_scale", "clib", "add3", "mul2"] {
+        assert!(out.contains(want), "check should show {want}: {out}");
+    }
+    assert!(!out.contains("test_box"), "{out}");
+    assert!(
+        out.contains("vision/ (library: 2 sources, 2 headers) → import vision"),
+        "{out}"
+    );
+    let (code, out) = run_in(&dir, &["run", "--wasm", "--yes", "main.py"], &[]);
+    assert_ne!(code, Some(0), "{out}");
+    assert!(
+        out.contains("library folder, which Antweft can't build for Wasm yet"),
+        "{out}"
+    );
+    // An edit to one source rebuilds the module.
+    std::fs::write(
+        dir.join("clib/src/mul.c"),
+        "#include \"clib.h\"\nint64_t mul2(int64_t a, int64_t b) { return a * b * 10; }\n",
+    )
+    .unwrap();
+    let (code, out) = run_in(&dir, &["run", "main.py"], &[]);
+    assert_eq!(code, Some(0), "{out}");
+    assert!(out.lines().any(|l| l == "6.0 24.0 21 6 200"), "{out}");
+}

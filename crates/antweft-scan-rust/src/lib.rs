@@ -139,6 +139,7 @@ pub fn scan(module: &str, path: &Path, source: &str) -> Result<Module, ScanError
         skipped: Vec::new(),
         cargo: None,
         go_mod: None,
+        c_lib: None,
     };
     for item in &file.items {
         match item {

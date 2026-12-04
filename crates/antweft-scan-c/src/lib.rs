@@ -1743,6 +1743,7 @@ fn scan_impl(
         skipped: Vec::new(),
         cargo: None,
         go_mod: None,
+        c_lib: None,
     };
     let has = |marker: &str, d: &CSig, h: Option<&CSig>| {
         annotated(c.original, d, marker)

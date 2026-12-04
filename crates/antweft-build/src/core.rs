@@ -128,7 +128,7 @@ impl NativeCore {
         // C files calling Rust's C-ABI functions: built after Rust, as is any C library calling
         // them. Rust calling one of those would be a cycle.
         for m in modules.iter().filter(|m| m.lang == Lang::C) {
-            let src = std::fs::read_to_string(root.join(&m.path)).unwrap_or_default();
+            let src = crate::c::module_text(root, m);
             let calls = antweft_scan_c::called_functions(&src);
             let used: Vec<String> = rust_abi
                 .iter()
@@ -329,8 +329,7 @@ fn c_uses(root: &Path, modules: &[Module]) -> Result<Vec<(String, Vec<String>)>,
         c.iter().map(|m| (*m, c_defines(m))).collect();
     let mut out = Vec::new();
     for m in &c {
-        let src = std::fs::read_to_string(root.join(&m.path))
-            .map_err(|e| BuildError::io(e, &root.join(&m.path)))?;
+        let src = crate::c::module_text(root, m);
         let calls = antweft_scan_c::called_functions(&src);
         let own = &defines.iter().find(|(d, _)| d.name == m.name).expect("listed").1;
         let used: Vec<String> = defines

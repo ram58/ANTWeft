@@ -167,7 +167,8 @@ Two flags work with any command:
     runs on a Tokio runtime, so Tokio's timers and I/O work. Async methods don't cross yet.
 - **C:** every non-`static` function in the `.c` file. If there's a `.h` with the same name next to it, only the
   functions declared in the `.h`.
-- **C++:** a `.cpp` (or `.cc`, `.cxx`) file with a header of the same stem (`.hpp`, `.hh`, `.h`).
+- **C++:** a `.cpp` (or `.cc`, `.cxx`) file with a header of the same stem (`.hpp`, `.hh`, `.h`), or a library
+  folder (below).
   - **What Python sees:** the functions the header declares inside `extern "C"`, and its classes.
   - **How it's built:** as C++20 (`// antweft: std = c++17` at the top changes that), always as a shared library
     that C, Rust and Go files can call too.
@@ -384,6 +385,7 @@ In C, declare `double scale(double x, const char *label);`, and in Go put that p
 | `// antweft: require <module> <version>` | above `package` in a `.go` file | a Go module dependency |
 | `/* antweft: owned */`, `/* antweft: status */`, `/* antweft: out */` | above a C declaration | see [C outputs](#c-outputs) and the types table |
 | `// antweft: array img[h][w][3], mut out[n], return[n]` | above a C, C++ or Go function | NumPy arrays; see [NumPy arrays](#numpy-arrays-and-pytorch-tensors) |
+| `// antweft: pkg-config zlib openssl`, `// antweft: link z` | anywhere in a `.c` or `.cpp` file | system libraries for that file; see [System libraries](#system-libraries-for-c-and-c) |
 
 ### Folders and dependencies
 
@@ -427,6 +429,62 @@ In C, declare `double scale(double x, const char *label);`, and in Go put that p
 - **A folder with its own `go.mod`** is one module too: its root package (every non-test `.go` file there), built from
   that `go.mod` with its dependencies. A type, its `New...` constructor and its methods may be in different files.
 - **Leaving a folder out:** put an empty `.antweft-skip` file in it (vendored or generated code).
+
+### C and C++ libraries of many files
+
+A folder with an `include/` folder and C or C++ sources is one module, named after the folder, the usual layout of a
+C or C++ library:
+
+```
+vision/
+  include/vision/vision.hpp     # the API: what Python sees
+  include/vision/detail.hpp
+  src/box.cpp                   # every .c/.cc/.cpp/.cxx under the folder is compiled
+  src/grow.cpp
+  tests/test_box.cpp            # left out: test(s), example(s), bench(es/mark/marks), build, docs
+```
+
+`import vision` then has the functions every header under `include/` declares (inside `extern "C"` for C++) and its
+classes. All the sources compile with `include/` on the include path and link into one library, so they can call each
+other freely. `antweft check` shows it as `vision/ (library: 2 sources, 2 headers) → import vision`, and eject builds it
+the same way (setup.py, CMake, Bazel). Not yet: Wasm.
+
+### System libraries for C and C++
+
+C and C++ files can use libraries installed on the machine (zlib, OpenSSL, FFmpeg, OpenCV's C API, BLAS, ...). Name
+them in `antweft.toml` for every C and C++ file:
+
+```toml
+[c]
+pkg-config = ["zlib", "openssl"]        # their flags come from pkg-config
+include-dirs = ["third_party/include"]  # -I (folders relative to the project)
+library-dirs = ["/opt/foo/lib"]         # -L, and an rpath so the library loads at run time
+libraries = ["foo"]                     # -lfoo
+defines = ["USE_FOO", "LEVEL=2"]        # -D
+cflags = ["-Wno-deprecated"]            # anything else, for compiling
+ldflags = ["-framework", "Accelerate"]  # anything else, for linking
+```
+
+or in the file itself, for that file only:
+
+```c
+// antweft: pkg-config zlib
+// antweft: link m
+#include <zlib.h>
+```
+
+- **pkg-config** is the usual way on Linux and with Homebrew. If it can't find a package, Antweft says which and
+  what to install (`apt install zlib1g-dev`, `brew install zlib`), or set `PKG_CONFIG_PATH` to the folder with its
+  `.pc` file.
+- **Run time:** every library folder (named, or from pkg-config) is an rpath, so a library outside the system folders
+  loads without `LD_LIBRARY_PATH` or `DYLD_LIBRARY_PATH`.
+- **`antweft check`** reads the headers with the same include folders and defines.
+- **Eject** keeps them: setup.py runs pkg-config when it builds, CMake uses `pkg_check_modules`, and Bazel gets the
+  flags as they were on the machine that ejected (Bazel has no pkg-config).
+- **Wasm** can't link a machine's libraries: a file that needs one is refused under `--wasm` (include folders and
+  defines still apply).
+- **Packaging:** `antweft package` links the libraries the wheel's modules need, but doesn't put them in the wheel;
+  the machine installing it needs them too, as with any wheel that uses system libraries.
 
 ### Code that calls across languages: the shared native core
 
@@ -610,6 +668,10 @@ windows-toolchain = "gnullvm"   # "msvc" or "gnullvm"
 cpp-std = "c++17"               # the C++ standard for every C++ file (default c++20)
 exclude = ["vendor/", "tools/gen.rs"]   # files and folders to leave out
 
+[c]                             # system libraries for C and C++; see "System libraries"
+pkg-config = ["zlib"]
+libraries = ["m"]
+
 [functions]
 "mathx.checksum" = { gil = "release" }  # or "keep": overrides the GIL policy
 "fast.debug_dump" = { skip = true }     # not exposed to Python
@@ -631,13 +693,15 @@ The same settings as environment variables win over the file:
 | `ANTWEFT_LOCKED` | `1`: the same as `--locked`. |
 | `ANTWEFT_CACHE_DIR` | Where Antweft keeps downloads. |
 | `RUSTFLAGS`, `CGO_CFLAGS`, `CGO_LDFLAGS`, `ASAN_OPTIONS`, `UBSAN_OPTIONS` | Passed on, added to Antweft's own. |
+| `PKG_CONFIG`, `PKG_CONFIG_PATH` | The pkg-config to use, and where it looks for `.pc` files. |
 
 ## 11. Known limits
 
 - **File names:** a file whose name isn't a valid Python module name, is a Python keyword, or matches a standard
   library module (`json.rs`, `math.c`) is skipped with a note and a suggested new name. So is a file hidden by a
   `.py` file of the same name.
-- **C++:** a C++ file needs a header. Not yet crossing: function templates, a constructor taking a list of strings
+- **C++:** a C++ file needs a header (a library folder needs its `include/`). Library folders aren't built for Wasm
+  yet. Not yet crossing: function templates, a constructor taking a list of strings
   or a map, non-const references (outputs), and other classes as parameters.
 - **Crate folders:** their own `[profile]` and `[patch]` sections don't apply, and they can't be in the shared
   native core or built for Wasm yet.

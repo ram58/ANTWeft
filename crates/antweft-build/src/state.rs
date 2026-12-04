@@ -27,6 +27,9 @@ const ENV: &[&str] = &[
     "ANTWEFT_LOCKED",
     "VIRTUAL_ENV",
     "CC",
+    // pkg-config finds system libraries' .pc files through these.
+    "PKG_CONFIG",
+    "PKG_CONFIG_PATH",
 ];
 
 #[derive(Serialize, Deserialize, PartialEq, Eq, Debug)]

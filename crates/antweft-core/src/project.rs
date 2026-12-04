@@ -361,6 +361,8 @@ pub struct SourceFile {
     pub cargo: Option<crate::CrateInfo>,
     /// A folder with its own `go.mod`: its root package, built from that module.
     pub go_mod: Option<crate::GoModInfo>,
+    /// A C or C++ library folder (`include/` and its sources), built as one module.
+    pub c_lib: Option<crate::CLibInfo>,
 }
 
 /// Something about the folder layout the user should know, e.g. a file that can't be imported.
@@ -434,6 +436,68 @@ pub fn discover(root: &Path) -> std::io::Result<Discovery> {
     Ok(Discovery { files, notes })
 }
 
+/// Folders inside a C or C++ library that aren't part of it.
+const C_LIB_SKIP: &[&str] = &[
+    "test",
+    "tests",
+    "example",
+    "examples",
+    "bench",
+    "benches",
+    "benchmark",
+    "benchmarks",
+    "build",
+    "docs",
+];
+
+fn is_cpp_source(p: &Path) -> bool {
+    matches!(p.extension().and_then(|e| e.to_str()), Some("cpp" | "cc" | "cxx"))
+}
+
+/// `dir` as a C or C++ library: every source under it (not in tests, examples, benchmarks or
+/// build output) and every header under `include/`. `None` when it has no sources or no headers.
+fn c_library(root: &Path, dir: &Path, rel_dir: &Path) -> std::io::Result<Option<crate::CLibInfo>> {
+    fn collect(dir: &Path, top: bool, exts: &[&str], out: &mut Vec<PathBuf>) -> std::io::Result<()> {
+        let mut entries: Vec<_> = std::fs::read_dir(dir)?.filter_map(Result::ok).collect();
+        entries.sort_by_key(|e| e.file_name());
+        for e in entries {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let path = e.path();
+            if e.file_type()?.is_dir() {
+                let skipped = name.starts_with('.')
+                    || SKIP_DIRS.contains(&name.as_str())
+                    || C_LIB_SKIP.contains(&name.as_str())
+                    || (top && name == "include" && exts.contains(&"c"))
+                    || path.join(SKIP_MARKER).exists();
+                if !skipped {
+                    collect(&path, false, exts, out)?;
+                }
+            } else if path
+                .extension()
+                .and_then(|x| x.to_str())
+                .is_some_and(|x| exts.contains(&x))
+            {
+                out.push(path);
+            }
+        }
+        Ok(())
+    }
+    let mut sources = Vec::new();
+    collect(dir, true, &["c", "cpp", "cc", "cxx"], &mut sources)?;
+    let mut api = Vec::new();
+    collect(&dir.join("include"), false, &["h", "hh", "hpp", "hxx"], &mut api)?;
+    if sources.is_empty() || api.is_empty() {
+        return Ok(None);
+    }
+    let rel = |p: PathBuf| p.strip_prefix(root).map(Path::to_path_buf).unwrap_or(p);
+    Ok(Some(crate::CLibInfo {
+        dir: rel_dir.to_path_buf(),
+        sources: sources.into_iter().map(rel).collect(),
+        api: api.into_iter().map(rel).collect(),
+        include_dirs: vec![rel_dir.join("include")],
+    }))
+}
+
 /// A folder holding this file isn't scanned: vendored code, generated code, an `antweft eject`
 /// output.
 pub const SKIP_MARKER: &str = ".antweft-skip";
@@ -453,6 +517,7 @@ fn walk(root: &Path, dir: &Path, files: &mut Vec<SourceFile>, notes: &mut Vec<No
                 match module_name_problem(&module, "folder") {
                     None => files.push(SourceFile {
                         go_mod: None,
+                        c_lib: None,
                         path: rel_dir.join(lib_root),
                         lang: Lang::Rust,
                         module,
@@ -489,6 +554,7 @@ fn walk(root: &Path, dir: &Path, files: &mut Vec<SourceFile>, notes: &mut Vec<No
                         module,
                         cargo: None,
                         go_mod: Some(crate::GoModInfo { dir: rel_dir, path }),
+                        c_lib: None,
                     }),
                     Some(problem) => notes.push(Note {
                         path: rel_dir,
@@ -499,6 +565,36 @@ fn walk(root: &Path, dir: &Path, files: &mut Vec<SourceFile>, notes: &mut Vec<No
             Err(why) => notes.push(Note {
                 path: rel_dir,
                 message: why,
+            }),
+        }
+        return Ok(());
+    }
+    // A C or C++ library: `include/` with the API, sources beside it. One module, named after the folder.
+    if dir != root
+        && dir.join("include").is_dir()
+        && let Some(lib) = c_library(root, dir, &rel_dir)?
+    {
+        let module = dir
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        match module_name_problem(&module, "folder") {
+            None => files.push(SourceFile {
+                path: lib
+                    .sources
+                    .iter()
+                    .find(|p| is_cpp_source(p))
+                    .unwrap_or(&lib.sources[0])
+                    .clone(),
+                lang: Lang::C,
+                module,
+                cargo: None,
+                go_mod: None,
+                c_lib: Some(lib),
+            }),
+            Some(problem) => notes.push(Note {
+                path: rel_dir,
+                message: problem,
             }),
         }
         return Ok(());
@@ -554,6 +650,7 @@ fn walk(root: &Path, dir: &Path, files: &mut Vec<SourceFile>, notes: &mut Vec<No
         match module_name_problem(&stem, ext) {
             None => files.push(SourceFile {
                 go_mod: None,
+                c_lib: None,
                 path: rel,
                 lang,
                 module: stem,

@@ -70,6 +70,7 @@ pub fn scan_with(module: &str, path: &Path, source: &str, c_type: CTypeLookup) -
         classes: Vec::new(),
         cargo: None,
         go_mod: None,
+        c_lib: None,
     };
     let mut cursor = root.walk();
     for node in root.children(&mut cursor) {

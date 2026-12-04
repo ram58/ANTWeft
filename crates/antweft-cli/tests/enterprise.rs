@@ -1073,3 +1073,190 @@ fn pyproject_dependencies_are_installed() {
     assert_eq!(code, Some(1), "{text}");
     assert!(text.contains("no closing `# ///` line"), "{text}");
 }
+
+// --- System libraries in an ejected project ---------------------------------------
+
+/// System libraries survive eject: a zlib file in the shared native core (another C file calls it,
+/// so CMake builds it, through `antweft_syslibs`) and a plain module whose own `// antweft: link z`
+/// reaches setup.py. Installed and run elsewhere, it prints what `antweft run` printed. With a real
+/// pkg-config that knows zlib (Linux CI), the same through `pkg-config = ["zlib"]`.
+#[test]
+fn ejected_projects_keep_their_system_libraries() {
+    if cfg!(windows) {
+        return; // no zlib on Windows runners
+    }
+    let _machine = shared_machine();
+    let crc = "#include <stdint.h>\n#include <string.h>\n#include <zlib.h>\n#include \"cfg.h\"\n\
+               int64_t crc(const char *s) { return (int64_t)crc32(0, (const unsigned char *)s, (unsigned)strlen(s)) + BASE + EXTRA; }\n";
+    let real_pkg_config = Command::new("pkg-config")
+        .args(["--exists", "zlib"])
+        .status()
+        .is_ok_and(|s| s.success());
+    let mut variants = vec![(
+        "libraries",
+        "[c]\ninclude-dirs = [\"inc\"]\nlibraries = [\"z\"]\ndefines = [\"EXTRA=1\"]\n",
+    )];
+    if real_pkg_config {
+        variants.push((
+            "pkg-config",
+            "[c]\ninclude-dirs = [\"inc\"]\npkg-config = [\"zlib\"]\ndefines = [\"EXTRA=1\"]\n",
+        ));
+    }
+    for (how, toml) in variants {
+        let dir = temp_project(
+            &format!("eject-syslibs-{how}"),
+            &[
+                ("crcz.c", crc),
+                ("inc/cfg.h", "#define BASE 10\n"),
+                (
+                    "use.c",
+                    "#include <stdint.h>\nint64_t crc(const char *s);\nint64_t crc_plus(const char *s) { return crc(s) + 100; }\n",
+                ),
+                (
+                    "plain.c",
+                    "// antweft: link z\n#include <zlib.h>\nint zmajor(void) { return ZLIB_VERNUM >> 12; }\nconst char *zver(void) { return zlibVersion(); }\n",
+                ),
+                (
+                    "main.py",
+                    "import zlib, crcz, use, plain\n\
+                     print(use.crc_plus('hello') == zlib.crc32(b'hello') + 111, plain.zmajor() >= 1, bool(plain.zver()))\n",
+                ),
+                ("antweft.toml", toml),
+            ],
+        );
+        let (code, native) = run_in(&dir, &["run", "main.py"], &[]);
+        assert_eq!(code, Some(0), "{how}: {native}");
+        assert!(native.lines().any(|l| l == "True True True"), "{how}: {native}");
+        let out = dir.join("out");
+        let (code, text) = run_in(
+            &dir,
+            &["eject", ".", "--out", out.to_str().unwrap(), "--bazel"],
+            &[],
+        );
+        assert_eq!(code, Some(0), "{text}");
+        let cmake = std::fs::read_to_string(out.join("CMakeLists.txt")).unwrap();
+        assert!(cmake.contains("function(antweft_syslibs t)"), "{cmake}");
+        assert!(cmake.contains("antweft_syslibs(aw_crcz PKG"), "{cmake}");
+        assert!(cmake.contains("INCLUDE \"src/inc\""), "{cmake}");
+        let setup = std::fs::read_to_string(out.join("setup.py")).unwrap();
+        assert!(setup.contains("def sys_flags(module):"), "{setup}");
+        let bazel = std::fs::read_to_string(out.join("BUILD.bazel")).unwrap();
+        assert!(bazel.contains("\"-lz\""), "{bazel}");
+        assert!(bazel.contains("\"-Isrc/inc\""), "{bazel}");
+
+        let venv = dir.join("venv-eject");
+        assert!(
+            Command::new(python_path())
+                .args(["-m", "venv"])
+                .arg(&venv)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let bin = venv.join("bin");
+        let pip = Command::new(bin.join("python"))
+            .args(["-m", "pip", "install", "-q"])
+            .arg(&out)
+            .output()
+            .unwrap();
+        assert!(pip.status.success(), "{how}: {}{}", stdout(&pip), stderr(&pip));
+        let run_dir = dir.join("elsewhere");
+        std::fs::create_dir_all(&run_dir).unwrap();
+        std::fs::copy(dir.join("main.py"), run_dir.join("main.py")).unwrap();
+        let got = Command::new(bin.join("python"))
+            .arg("main.py")
+            .current_dir(&run_dir)
+            .output()
+            .unwrap();
+        assert!(got.status.success(), "{how}: {}", stderr(&got));
+        assert_eq!(stdout(&got).trim_end(), "True True True", "{how}");
+    }
+}
+
+/// Library folders survive eject: a C++ library (in the shared native core, so CMake builds it
+/// from every source with its classes) beside a C library, and a C library alone (a plain
+/// setuptools extension). Installed and run elsewhere, each prints what `antweft run` printed.
+#[test]
+fn ejected_library_folders_build_and_run() {
+    let _machine = shared_machine();
+    let clib: &[(&str, &str)] = &[
+        (
+            "clib/include/clib.h",
+            "#pragma once\n#include <stdint.h>\nint64_t add3(int64_t a, int64_t b, int64_t c);\nint64_t mul2(int64_t a, int64_t b);\n",
+        ),
+        (
+            "clib/src/add.c",
+            "#include \"clib.h\"\nint64_t add3(int64_t a, int64_t b, int64_t c) { return a + b + c; }\n",
+        ),
+        (
+            "clib/src/mul.c",
+            "#include \"clib.h\"\nint64_t mul2(int64_t a, int64_t b) { return a * b; }\n",
+        ),
+    ];
+    let vision: &[(&str, &str)] = &[
+        (
+            "vision/include/vision/vision.hpp",
+            "#pragma once\n#include <cstdint>\nextern \"C\" {\nint64_t vision_scale(int64_t x);\n}\n\
+             class Box {\npublic:\n    Box(double w, double h);\n    double area() const;\nprivate:\n    double w_, h_;\n};\n",
+        ),
+        (
+            "vision/src/box.cpp",
+            "#include \"vision/vision.hpp\"\nBox::Box(double w, double h) : w_(w), h_(h) {}\ndouble Box::area() const { return w_ * h_; }\n",
+        ),
+        (
+            "vision/src/scale.cpp",
+            "#include \"vision/vision.hpp\"\nextern \"C\" int64_t vision_scale(int64_t x) { return 3 * x; }\n",
+        ),
+    ];
+    let both_main = "import vision, clib\nprint(vision.Box(2.0, 3.0).area(), vision.vision_scale(7), clib.add3(1, 2, 3), clib.mul2(4, 5))\n";
+    let c_main = "import clib\nprint(clib.add3(1, 2, 3), clib.mul2(4, 5))\n";
+    let mut both: Vec<(&str, &str)> = clib.iter().chain(vision).copied().collect();
+    both.push(("main.py", both_main));
+    let mut c_only: Vec<(&str, &str)> = clib.to_vec();
+    c_only.push(("main.py", c_main));
+    for (name, files, want) in [
+        ("eject-libs-core", both, "6.0 21 6 20"),
+        ("eject-libs-c", c_only, "6 20"),
+    ] {
+        let dir = temp_project(name, &files);
+        let (code, native) = run_in(&dir, &["run", "main.py"], &[]);
+        assert_eq!(code, Some(0), "{name}: {native}");
+        assert!(native.lines().any(|l| l == want), "{name}: {native}");
+        let out = dir.join("out");
+        let (code, text) = run_in(
+            &dir,
+            &["eject", ".", "--out", out.to_str().unwrap(), "--bazel"],
+            &[],
+        );
+        assert_eq!(code, Some(0), "{name}: {text}");
+        let bazel = std::fs::read_to_string(out.join("BUILD.bazel")).unwrap();
+        assert!(bazel.contains("\"src/clib/src/mul.c\""), "{bazel}");
+        assert!(bazel.contains("\"src/clib/include\""), "{bazel}");
+        let venv = dir.join("venv-eject");
+        assert!(
+            Command::new(python_path())
+                .args(["-m", "venv"])
+                .arg(&venv)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let bin = venv.join(if cfg!(windows) { "Scripts" } else { "bin" });
+        let pip = Command::new(bin.join("python"))
+            .args(["-m", "pip", "install", "-q"])
+            .arg(&out)
+            .output()
+            .unwrap();
+        assert!(pip.status.success(), "{name}: {}{}", stdout(&pip), stderr(&pip));
+        let run_dir = dir.join("elsewhere");
+        std::fs::create_dir_all(&run_dir).unwrap();
+        std::fs::copy(dir.join("main.py"), run_dir.join("main.py")).unwrap();
+        let got = Command::new(bin.join("python"))
+            .arg("main.py")
+            .current_dir(&run_dir)
+            .output()
+            .unwrap();
+        assert!(got.status.success(), "{name}: {}", stderr(&got));
+        assert_eq!(stdout(&got).trim_end(), want, "{name}");
+    }
+}

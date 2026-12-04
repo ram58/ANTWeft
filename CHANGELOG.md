@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+### C and C++ libraries of many files
+- **A folder with `include/` and C or C++ sources is one module** named after the folder: its API is every header
+  under `include/` (functions and C++ classes), and every source (not tests, examples, benchmarks) compiles with
+  `include/` on the path into one library. `antweft check` shows it as a library; eject builds it with setup.py,
+  CMake and Bazel. Not yet in Wasm.
+
+### System libraries for C and C++
+- **`[c]` in `antweft.toml`** names what C and C++ files need from the machine: `pkg-config` packages, `include-dirs`,
+  `library-dirs`, `libraries`, `defines`, `cflags`, `ldflags`. A file can add its own with
+  `// antweft: pkg-config zlib` and `// antweft: link z`. Library folders become rpaths; a package pkg-config can't
+  find is an error naming what to install. Eject keeps them (setup.py, CMake `pkg_check_modules`, Bazel options);
+  Wasm refuses them with a message.
+
 ### Installing and sharing
 - **`antweft-runtime` is on PyPI.** The small `import antweft` package is its own project; the `antweft` wheel
   depends on it instead of carrying a copy, so Antweft and wheels made by `antweft package` install side by side

@@ -1032,6 +1032,7 @@ mod tests {
             classes: Vec::new(),
             cargo: None,
             go_mod: None,
+            c_lib: None,
         };
         let go = go_wrappers(&[&m]);
         assert!(go.contains("\tm_geo \"antweft.local/geo\"\n"), "{go}");

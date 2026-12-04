@@ -28,6 +28,9 @@ pub(crate) struct ParseError {
     /// The compiler's own output, e.g. a C preprocessor error, shown before the summary.
     #[serde(skip_serializing_if = "Option::is_none")]
     details: Option<String>,
+    /// What to do, when the error knows better than "fix the error above" (e.g. pkg-config's).
+    #[serde(skip)]
+    next: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -119,6 +122,7 @@ pub(crate) fn scan(root: &Path, cc: &dyn Fn() -> Result<CCompiler, BuildError>) 
             column,
             message,
             details,
+            next: None,
         };
         let source = match std::fs::read_to_string(root.join(&file.path)) {
             Ok(s) => s,
@@ -193,6 +197,16 @@ pub(crate) fn scan(root: &Path, cc: &dyn Fn() -> Result<CCompiler, BuildError>) 
                         continue;
                     }
                 };
+                if file.c_lib.is_some() {
+                    match scan_c_lib(root, &file, cc) {
+                        Ok(m) => out.modules.push(m),
+                        Err(e) => out.errors.push(ParseError {
+                            next: Some(e.next),
+                            ..error(0, 0, e.what, e.details)
+                        }),
+                    }
+                    continue;
+                }
                 if antweft_build::is_cpp(&file.path) {
                     match scan_cpp(root, &file.path, &file.module, cc) {
                         Ok(Some(m)) => out.modules.push(m),
@@ -204,13 +218,19 @@ pub(crate) fn scan(root: &Path, cc: &dyn Fn() -> Result<CCompiler, BuildError>) 
                                 project::display(&file.path.with_extension("hpp"))
                             ),
                         }),
-                        Err(e) => out.errors.push(error(0, 0, e.what, e.details)),
+                        Err(e) => out.errors.push(ParseError {
+                            next: Some(e.next),
+                            ..error(0, 0, e.what, e.details)
+                        }),
                     }
                     continue;
                 }
                 match scan_c(root, &file.path, &file.module, &source, cc) {
                     Ok(m) => out.modules.push(m),
-                    Err(e) => out.errors.push(error(0, 0, e.what, e.details)),
+                    Err(e) => out.errors.push(ParseError {
+                        next: Some(e.next),
+                        ..error(0, 0, e.what, e.details)
+                    }),
                 }
             }
         }
@@ -279,7 +299,7 @@ fn cgo_preamble_c(
     std::fs::write(&file, antweft_build::go::cgo_preamble(source)).ok()?;
     let user_dir = root.join(path).parent()?.to_path_buf();
     let shims = antweft_build::c_shims(root).ok()?;
-    antweft_build::preprocess_with(cc, root, &file, &[&user_dir, &shims]).ok()
+    antweft_build::preprocess_with(cc, root, &file, &[&user_dir, &shims], &[]).ok()
 }
 
 /// A C++ file's module: the `extern "C"` API its header declares, read
@@ -289,6 +309,57 @@ fn scan_cpp(root: &Path, path: &Path, module: &str, cc: &CCompiler) -> Result<Op
     let Some(header) = antweft_build::cpp_header(root, path) else {
         return Ok(None);
     };
+    let sys = antweft_build::syslibs::for_file(root, path)?;
+    scan_header(root, path, &header, module, module, &[], &sys.compile, cc).map(Some)
+}
+
+/// A C or C++ library folder: the API of every header under its `include/`, as one module.
+fn scan_c_lib(root: &Path, file: &project::SourceFile, cc: &CCompiler) -> Result<Module, BuildError> {
+    let lib = file.c_lib.as_ref().expect("a library");
+    let sys = antweft_build::syslibs::for_files(root, &lib.sources)?;
+    let includes: Vec<PathBuf> = lib.include_dirs.iter().map(|d| root.join(d)).collect();
+    let includes: Vec<&Path> = includes.iter().map(PathBuf::as_path).collect();
+    let mut merged: Option<Module> = None;
+    for (i, header) in lib.api.iter().enumerate() {
+        let tag = format!("{}.{i}", file.module);
+        let m = scan_header(
+            root,
+            &file.path,
+            header,
+            &file.module,
+            &tag,
+            &includes,
+            &sys.compile,
+            cc,
+        )?;
+        match &mut merged {
+            None => merged = Some(m),
+            Some(all) => {
+                all.functions.extend(m.functions);
+                all.skipped.extend(m.skipped);
+                all.classes.extend(m.classes);
+            }
+        }
+    }
+    let mut m = merged.expect("a library has headers");
+    m.c_lib = file.c_lib.clone();
+    Ok(m)
+}
+
+/// One header's API: its C declarations (C++ blanked out) and its C++ classes. `tag` names the
+/// generated files; `includes` are folders on the include path besides the header's own.
+#[allow(clippy::too_many_arguments)]
+fn scan_header(
+    root: &Path,
+    path: &Path,
+    header: &Path,
+    module: &str,
+    tag: &str,
+    includes: &[&Path],
+    sys_compile: &[String],
+    cc: &CCompiler,
+) -> Result<Module, BuildError> {
+    let header = header.to_path_buf();
     let shims = antweft_build::c_shims(root)?;
     let original = std::fs::read_to_string(root.join(&header)).unwrap_or_default();
     // C reads a view of the header with its C++ blanked out, lines kept where they were; the
@@ -296,7 +367,7 @@ fn scan_cpp(root: &Path, path: &Path, module: &str, cc: &CCompiler) -> Result<Op
     let view = antweft_build::cpp::c_view(&original);
     let build_dir = root.join(".antweft").join("build");
     std::fs::create_dir_all(&build_dir).map_err(|e| BuildError::io(e, &build_dir))?;
-    let view_path = build_dir.join(format!("{module}.cview.h"));
+    let view_path = build_dir.join(format!("{tag}.cview.h"));
     std::fs::write(&view_path, &view).map_err(|e| BuildError::io(e, &view_path))?;
     let view_rel = view_path.strip_prefix(root).unwrap_or(&view_path).to_path_buf();
     let header_dir = root
@@ -304,7 +375,9 @@ fn scan_cpp(root: &Path, path: &Path, module: &str, cc: &CCompiler) -> Result<Op
         .parent()
         .map(Path::to_path_buf)
         .unwrap_or_else(|| root.to_path_buf());
-    let pp = antweft_build::preprocess_with(cc, root, &view_rel, &[&shims, &header_dir])?;
+    let mut dirs: Vec<&Path> = vec![&shims, &header_dir];
+    dirs.extend_from_slice(includes);
+    let pp = antweft_build::preprocess_with(cc, root, &view_rel, &dirs, sys_compile)?;
     let own = antweft_scan_c::own_lines(&pp, |marker| antweft_build::same_file(root, marker, &view_rel));
     let api = antweft_scan_c::CFile {
         own: &own,
@@ -369,13 +442,13 @@ fn scan_cpp(root: &Path, path: &Path, module: &str, cc: &CCompiler) -> Result<Op
         let gen_path = root
             .join(".antweft")
             .join("build")
-            .join(format!("{module}.classes.h"));
+            .join(format!("{tag}.classes.h"));
         if let Some(d) = gen_path.parent() {
             std::fs::create_dir_all(d).map_err(|e| BuildError::io(e, d))?;
         }
         std::fs::write(&gen_path, &generated).map_err(|e| BuildError::io(e, &gen_path))?;
         let rel = gen_path.strip_prefix(root).unwrap_or(&gen_path).to_path_buf();
-        let pp = antweft_build::preprocess_with(cc, root, &rel, &[])?;
+        let pp = antweft_build::preprocess_with(cc, root, &rel, includes, sys_compile)?;
         let own = antweft_scan_c::own_lines(&pp, |marker| antweft_build::same_file(root, marker, &rel));
         let api = antweft_scan_c::CFile {
             own: &own,
@@ -414,7 +487,7 @@ fn scan_cpp(root: &Path, path: &Path, module: &str, cc: &CCompiler) -> Result<Op
             m.skipped.push(sk);
         }
     }
-    Ok(Some(m))
+    Ok(m)
 }
 
 /// Preprocess a C file (and its `.h`, if there's one next to it) and scan it.
@@ -480,7 +553,9 @@ fn parse_error_report(e: &ParseError) -> Report {
         Lang::C => Report {
             what: e.message.clone(),
             location: file,
-            next: "fix the error shown above (often a missing #include), then run this again".into(),
+            next: e.next.clone().unwrap_or_else(|| {
+                "fix the error shown above (often a missing #include), then run this again".into()
+            }),
         },
         Lang::Go => Report {
             what: format!("`{file}` isn't valid Go: {}", e.message),
@@ -516,7 +591,16 @@ fn print_human(out: &Output) {
         .min(70);
 
     for m in &out.modules {
-        println!("{} → import {}", project::display(&m.path), m.name);
+        match &m.c_lib {
+            Some(l) => println!(
+                "{}/ (library: {} sources, {} headers) → import {}",
+                project::display(&l.dir),
+                l.sources.len(),
+                l.api.len(),
+                m.name
+            ),
+            None => println!("{} → import {}", project::display(&m.path), m.name),
+        }
         if m.functions.is_empty() && m.skipped.is_empty() && m.classes.is_empty() {
             match m.lang {
                 Lang::Rust => println!("  (no `pub fn` found; only top-level `pub fn` items are exported)"),
@@ -728,6 +812,7 @@ fn scan_go_package(
         column,
         message,
         details: None,
+        next: None,
     };
     let mut combined = String::new();
     // (first line in `combined`, file)

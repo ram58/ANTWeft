@@ -833,6 +833,10 @@ pub struct Module {
     /// files, and each function, class and skip names its own file.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub go_mod: Option<GoModInfo>,
+    /// C and C++ only: a library folder (`include/` plus several sources) built as one module;
+    /// `path` is then one of its sources, and each function, class and skip names its header.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub c_lib: Option<CLibInfo>,
 }
 
 impl Module {
@@ -840,6 +844,28 @@ impl Module {
     /// folder), else the module's.
     pub fn where_is(&self, file: Option<&PathBuf>) -> String {
         file.unwrap_or(&self.path).to_string_lossy().replace('\\', "/")
+    }
+}
+
+/// A C or C++ library folder built as one module: several sources, an API in headers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CLibInfo {
+    /// The folder, relative to the project.
+    pub dir: PathBuf,
+    /// Every source file, relative to the project.
+    pub sources: Vec<PathBuf>,
+    /// The headers Python's API comes from, relative to the project.
+    pub api: Vec<PathBuf>,
+    /// Folders on the include path (`include/`), relative to the project.
+    pub include_dirs: Vec<PathBuf>,
+}
+
+impl CLibInfo {
+    /// Whether any source is C++ (then the library links with the C++ compiler).
+    pub fn is_cpp(&self) -> bool {
+        self.sources
+            .iter()
+            .any(|s| matches!(s.extension().and_then(|e| e.to_str()), Some("cpp" | "cc" | "cxx")))
     }
 }
 
@@ -1276,6 +1302,7 @@ mod tests {
             skipped: vec![],
             cargo: None,
             go_mod: None,
+            c_lib: None,
         };
         let names: Vec<&str> = m
             .definitions()

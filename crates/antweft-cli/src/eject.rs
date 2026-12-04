@@ -19,7 +19,9 @@
 //! for the C and C++ libraries. Not yet: Wasm builds.
 
 use crate::report::Report;
+use antweft_core::config::NativeLibs;
 use antweft_core::{Lang, project};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -245,6 +247,33 @@ fn eject(root: &Path, dest: &Path, want_cmake: bool, want_bazel: bool) -> Result
                 let text = std::fs::read_to_string(&from).map_err(|e| io(e, &from))?;
                 write(&dest.join("ext").join("antweft_exports.c"), &text)?;
             }
+            Some("cpp") if l["classes"].as_bool() == Some(true) && l["api"].is_array() => {
+                // A library folder: one wrapper file per API header with classes.
+                let module = l["module"].as_str().unwrap_or_default();
+                let api: Vec<&str> = l["api"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|h| h.as_str())
+                    .collect();
+                for i in l["class_api"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(serde_json::Value::as_u64)
+                {
+                    let Some(header) = api.get(i as usize) else {
+                        continue;
+                    };
+                    let text =
+                        std::fs::read_to_string(root.join(header)).map_err(|e| io(e, &root.join(header)))?;
+                    let classes = antweft_build::cpp::classes(&text);
+                    write(
+                        &dest.join("ext").join(format!("{module}.{i}.classes.cpp")),
+                        &antweft_build::cpp::cpp_wrappers(&format!("../src/{header}"), &classes),
+                    )?;
+                }
+            }
             Some("cpp") if l["classes"].as_bool() == Some(true) => {
                 let header = l["header"].as_str().unwrap_or_default();
                 let text =
@@ -264,6 +293,19 @@ fn eject(root: &Path, dest: &Path, want_cmake: bool, want_bazel: bool) -> Result
         copy_tree(&shims, &dest.join("cshims"), &dest_resolved)?;
     }
     let c_modules: Vec<&project::SourceFile> = found.files.iter().filter(|f| f.lang == Lang::C).collect();
+    // System libraries each C and C++ module asks for, with the project's folders now under src/.
+    let syslibs: BTreeMap<String, NativeLibs> = c_modules
+        .iter()
+        .filter_map(|f| {
+            let mut l = antweft_build::syslibs::wanted(root, &f.path);
+            for d in l.include_dirs.iter_mut().chain(l.library_dirs.iter_mut()) {
+                if Path::new(d.as_str()).is_relative() {
+                    *d = format!("src/{}", d.replace('\\', "/"));
+                }
+            }
+            (!l.is_empty()).then(|| (f.module.clone(), l))
+        })
+        .collect();
     let name = root
         .file_name()
         .map_or_else(|| "project".to_string(), |n| n.to_string_lossy().into_owned());
@@ -276,11 +318,12 @@ fn eject(root: &Path, dest: &Path, want_cmake: bool, want_bazel: bool) -> Result
                 &core_libs,
                 native["rust"].as_array().map_or(&[][..], Vec::as_slice),
                 &c_modules,
+                &syslibs,
             ),
         )?;
     }
     if want_bazel {
-        let (module, build) = bazel_files(&name, &core_libs, &c_modules);
+        let (module, build) = bazel_files(&name, &core_libs, &c_modules, &syslibs);
         write(&dest.join("MODULE.bazel"), &module)?;
         write(&dest.join("BUILD.bazel"), &build)?;
         // The Bazel version these files were checked with (bazelisk reads it).
@@ -302,7 +345,7 @@ fn eject(root: &Path, dest: &Path, want_cmake: bool, want_bazel: bool) -> Result
     write(&dest.join("pyproject.toml"), &pyproject(&name, uses_cmake))?;
     write(
         &dest.join("setup.py"),
-        &setup_py(&found.files, go_stem.as_deref(), &native),
+        &setup_py(&found.files, go_stem.as_deref(), &native, &syslibs),
     )?;
     write(&dest.join("README.md"), &readme(&name, &modules))?;
     // When it's inside the project, Antweft mustn't scan its copies as more modules.
@@ -350,7 +393,12 @@ fn py_str(s: &str) -> String {
     serde_json::to_string(s).expect("a string")
 }
 
-fn setup_py(files: &[project::SourceFile], go_stem: Option<&str>, native: &serde_json::Value) -> String {
+fn setup_py(
+    files: &[project::SourceFile],
+    go_stem: Option<&str>,
+    native: &serde_json::Value,
+    syslibs: &BTreeMap<String, NativeLibs>,
+) -> String {
     let libs = native["libs"].as_array().cloned().unwrap_or_default();
     let rust_libs = native["rust"].as_array().cloned().unwrap_or_default();
     let lib_of = |m: &str, list: &[serde_json::Value]| {
@@ -394,16 +442,35 @@ fn setup_py(files: &[project::SourceFile], go_stem: Option<&str>, native: &serde
                     py_str(&lib)
                 ),
                 None => {
-                    let dir = Path::new(&src)
-                        .parent()
-                        .map(|p| p.to_string_lossy().replace('\\', "/"))
-                        .unwrap_or_default();
+                    let (sources, dirs): (Vec<String>, Vec<String>) = match &f.c_lib {
+                        // A library folder: every source, with its include/ folder.
+                        Some(l) => (
+                            l.sources
+                                .iter()
+                                .map(|s| format!("src/{}", project::display(s)))
+                                .collect(),
+                            l.include_dirs
+                                .iter()
+                                .map(|d| format!("src/{}", project::display(d)))
+                                .collect(),
+                        ),
+                        None => (
+                            vec![src.clone()],
+                            vec![
+                                Path::new(&src)
+                                    .parent()
+                                    .map(|p| p.to_string_lossy().replace('\\', "/"))
+                                    .unwrap_or_default(),
+                            ],
+                        ),
+                    };
+                    let list = |v: &[String]| v.iter().map(|x| py_str(x)).collect::<Vec<_>>().join(", ");
                     format!(
                         "    Extension({}, sources=[{}, {}], include_dirs=[{}]),\n",
                         py_str(m),
                         py_str(&format!("ext/{m}.c")),
-                        py_str(&src),
-                        py_str(&dir)
+                        list(&sources),
+                        list(&dirs)
                     )
                 }
             },
@@ -427,6 +494,7 @@ fn setup_py(files: &[project::SourceFile], go_stem: Option<&str>, native: &serde
     );
     let native_json =
         serde_json::to_string(&serde_json::json!({"libs": libs, "rust": rust_libs})).expect("json");
+    let syslibs_json = serde_json::to_string(syslibs).expect("json");
     format!(
         r#"# Ejected from Antweft {version}. Yours now: edit freely.
 #
@@ -458,6 +526,32 @@ RUST_MODULES = {rust_modules}
 # The shared native core: C and C++ libraries in link order, and Rust C-ABI libraries.
 NATIVE = json.loads({native_json})
 RPATH = "-Wl,-rpath,@loader_path" if MACOS else "-Wl,-rpath,$ORIGIN"
+# System libraries C and C++ modules ask for (antweft.toml's [c], or a file's own `// antweft:`
+# lines); pkg-config runs here, on the machine that builds.
+SYSLIBS = json.loads({syslibs_json})
+
+
+def sys_flags(module):
+    """Compile and link flags for a module's system libraries."""
+    s = SYSLIBS.get(module)
+    if not s:
+        return [], []
+    compile_args = ["-I" + os.path.join(HERE, d) for d in s["include-dirs"]]
+    compile_args += ["-D" + d for d in s["defines"]] + s["cflags"]
+    lib_dirs, rest = [os.path.join(HERE, d) for d in s["library-dirs"]], []
+    if s["pkg-config"]:
+        pc = os.environ.get("PKG_CONFIG", "pkg-config")
+        compile_args += subprocess.check_output([pc, "--cflags"] + s["pkg-config"], text=True).split()
+        for flag in subprocess.check_output([pc, "--libs"] + s["pkg-config"], text=True).split():
+            if flag.startswith("-L") and len(flag) > 2:
+                lib_dirs.append(flag[2:])
+            else:
+                rest.append(flag)
+    link_args = []
+    for d in lib_dirs:
+        link_args += ["-L" + d] + ([] if WINDOWS else ["-Wl,-rpath," + d])
+    link_args += ["-l" + l for l in s["libraries"]] + rest + s["ldflags"]
+    return compile_args, link_args
 
 
 def staticlib(module):
@@ -522,6 +616,9 @@ class Build(build_ext):
             self.cmake(out, None)
         # Each module finds the libraries it links next to itself.
         for ext in self.extensions:
+            compile_args, link_args = sys_flags(ext.name)
+            ext.extra_compile_args = list(ext.extra_compile_args or []) + compile_args
+            ext.extra_link_args = list(ext.extra_link_args or []) + link_args
             libs = getattr(ext, "antweft_libs", [])
             if libs:
                 ext.library_dirs = list(ext.library_dirs or []) + [out]
@@ -636,6 +733,7 @@ setup(
         version = crate::VERSION,
         rust_modules = rust_modules,
         native_json = py_str(&native_json),
+        syslibs_json = py_str(&syslibs_json),
     )
 }
 
@@ -668,6 +766,63 @@ fn cxx_standard(std: &str) -> (String, bool) {
     (n.to_string(), gnu)
 }
 
+/// A core library's sources and extra include folders (project-relative): a library folder's
+/// every source and `include/`, or the one file.
+fn lib_sources(l: &serde_json::Value) -> (Vec<String>, Vec<String>) {
+    let strings = |v: &serde_json::Value| -> Vec<String> {
+        v.as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|x| x.as_str().map(String::from))
+            .collect()
+    };
+    match l["sources"].as_array() {
+        Some(_) => (strings(&l["sources"]), strings(&l["include_dirs"])),
+        None => (
+            vec![l["source"].as_str().unwrap_or_default().to_string()],
+            Vec::new(),
+        ),
+    }
+}
+
+/// The generated C++ class wrappers a core library compiles in (paths in the ejected project).
+fn class_wrappers(l: &serde_json::Value) -> Vec<String> {
+    if l["classes"].as_bool() != Some(true) {
+        return Vec::new();
+    }
+    let module = l["module"].as_str().unwrap_or_default();
+    match l["class_api"].as_array() {
+        Some(ix) => ix
+            .iter()
+            .filter_map(serde_json::Value::as_u64)
+            .map(|i| format!("ext/{module}.{i}.classes.cpp"))
+            .collect(),
+        None => vec![format!("ext/{module}.classes.cpp")],
+    }
+}
+
+/// The CMake function a target's system libraries go through (antweft.toml's [c], or a file's own
+/// `// antweft:` lines): pkg-config packages through `pkg_check_modules`, library folders also as rpaths.
+const CMAKE_SYSLIBS: &str = "\n# System libraries a C or C++ file asks for (antweft.toml's [c], or its own `// antweft:` lines).\n\
+function(antweft_syslibs t)\n\
+\x20 cmake_parse_arguments(A \"\" \"\" \"PKG;INCLUDE;LIBDIRS;LIBS;DEFINES;CFLAGS;LDFLAGS\" ${ARGN})\n\
+\x20 if(A_PKG)\n\
+\x20   find_package(PkgConfig REQUIRED)\n\
+\x20   pkg_check_modules(${t}_pkg REQUIRED IMPORTED_TARGET ${A_PKG})\n\
+\x20   target_link_libraries(${t} PRIVATE PkgConfig::${t}_pkg)\n\
+\x20 endif()\n\
+\x20 if(A_INCLUDE)\n    target_include_directories(${t} PRIVATE ${A_INCLUDE})\n  endif()\n\
+\x20 if(A_DEFINES)\n    target_compile_definitions(${t} PRIVATE ${A_DEFINES})\n  endif()\n\
+\x20 if(A_CFLAGS)\n    target_compile_options(${t} PRIVATE ${A_CFLAGS})\n  endif()\n\
+\x20 foreach(d ${A_LIBDIRS})\n\
+\x20   get_filename_component(d \"${d}\" ABSOLUTE BASE_DIR \"${CMAKE_CURRENT_SOURCE_DIR}\")\n\
+\x20   target_link_directories(${t} PRIVATE \"${d}\")\n\
+\x20   if(UNIX)\n      target_link_options(${t} PRIVATE \"LINKER:-rpath,${d}\")\n    endif()\n\
+\x20 endforeach()\n\
+\x20 if(A_LIBS)\n    target_link_libraries(${t} PRIVATE ${A_LIBS})\n  endif()\n\
+\x20 if(A_LDFLAGS)\n    target_link_options(${t} PRIVATE ${A_LDFLAGS})\n  endif()\n\
+endfunction()\n";
+
 /// `CMakeLists.txt`: the shared native core's libraries (named `lib<name>` everywhere, beside
 /// each other, finding each other by rpath), and with `ANTWEFT_EXTENSIONS` (on by default) the C
 /// and C++ modules' Python extensions. `setup.py` builds only the libraries with it.
@@ -676,8 +831,26 @@ fn cmake_lists(
     libs: &[serde_json::Value],
     rust: &[serde_json::Value],
     c_modules: &[&project::SourceFile],
+    syslibs: &BTreeMap<String, NativeLibs>,
 ) -> String {
     use std::fmt::Write as _;
+    // A target's system libraries: a call to antweft_syslibs (defined below when any are used).
+    let sys = |t: &str, module: Option<&str>| -> String {
+        let Some(l) = module.and_then(|m| syslibs.get(m)) else {
+            return String::new();
+        };
+        let q = |v: &[String]| v.iter().map(|x| format!(" \"{x}\"")).collect::<String>();
+        format!(
+            "antweft_syslibs({t} PKG{} INCLUDE{} LIBDIRS{} LIBS{} DEFINES{} CFLAGS{} LDFLAGS{})\n",
+            q(&l.pkg_config),
+            q(&l.include_dirs),
+            q(&l.library_dirs),
+            q(&l.libraries),
+            q(&l.defines),
+            q(&l.cflags),
+            q(&l.ldflags)
+        )
+    };
     let target = |s: &str| format!("aw_{}", s.replace(['-', '.'], "_"));
     let mut s = format!(
         "# Ejected from Antweft {version}. Yours now: edit freely.\n\
@@ -697,8 +870,9 @@ fn cmake_lists(
          foreach(kind LIBRARY RUNTIME ARCHIVE)\n  set(CMAKE_${{kind}}_OUTPUT_DIRECTORY \"${{ANTWEFT_OUT}}\")\n\
          \x20 foreach(cfg DEBUG RELEASE RELWITHDEBINFO MINSIZEREL)\n    set(CMAKE_${{kind}}_OUTPUT_DIRECTORY_${{cfg}} \"${{ANTWEFT_OUT}}\")\n\
          \x20 endforeach()\nendforeach()\n\
-         find_package(Python 3.11 COMPONENTS Interpreter Development.Module REQUIRED)\n",
+         find_package(Python 3.11 COMPONENTS Interpreter Development.Module REQUIRED)\n{syslibs_fn}",
         version = crate::VERSION,
+        syslibs_fn = if syslibs.is_empty() { "" } else { CMAKE_SYSLIBS },
         proj = name
             .chars()
             .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
@@ -749,19 +923,19 @@ fn cmake_lists(
                     .parent()
                     .map(project::display)
                     .unwrap_or_default();
-                let mut srcs = vec![format!("src/{source}")];
-                if l["classes"].as_bool() == Some(true) {
-                    srcs.push(format!(
-                        "ext/{}.classes.cpp",
-                        l["module"].as_str().unwrap_or_default()
-                    ));
-                }
+                let (srcs, includes) = lib_sources(l);
+                let mut srcs: Vec<String> = srcs.iter().map(|x| format!("src/{x}")).collect();
+                srcs.extend(class_wrappers(l));
+                let mut includes: Vec<String> = includes.iter().map(|d| format!("\"src/{d}\"")).collect();
+                includes.push(format!("\"src/{dir}\""));
                 let _ = write!(
                     s,
                     "\nadd_library({t} SHARED {})\nset_target_properties({t} PROPERTIES OUTPUT_NAME {lib})\n\
-                     target_include_directories({t} PRIVATE \"src/{dir}\")\n",
-                    srcs.join(" ")
+                     target_include_directories({t} PRIVATE {})\n",
+                    srcs.join(" "),
+                    includes.join(" ")
                 );
+                s.push_str(&sys(&t, l["module"].as_str()));
                 if kind == "cpp" {
                     let (n, gnu) = cxx_standard(l["std"].as_str().unwrap_or("c++20"));
                     let _ = writeln!(
@@ -805,15 +979,30 @@ fn cmake_lists(
             let t = format!("aw_module_{m}");
             let src = project::display(&f.path);
             let dir = f.path.parent().map(project::display).unwrap_or_default();
-            let sources = match lib {
-                Some(_) => format!("ext/{m}.c"),
-                None => format!("ext/{m}.c src/{src}"),
+            let mut includes = vec![format!("\"src/{dir}\"")];
+            let sources = match (lib, &f.c_lib) {
+                (Some(_), _) => format!("ext/{m}.c"),
+                (None, Some(cl)) => {
+                    includes.extend(
+                        cl.include_dirs
+                            .iter()
+                            .map(|d| format!("\"src/{}\"", project::display(d))),
+                    );
+                    let all: Vec<String> = cl
+                        .sources
+                        .iter()
+                        .map(|x| format!("src/{}", project::display(x)))
+                        .collect();
+                    format!("ext/{m}.c {}", all.join(" "))
+                }
+                (None, None) => format!("ext/{m}.c src/{src}"),
             };
             let _ = write!(
                 s,
                 "  Python_add_library({t} MODULE WITH_SOABI {sources})\n\
                  \x20 set_target_properties({t} PROPERTIES OUTPUT_NAME {m} PREFIX \"\" C_STANDARD 11)\n\
-                 \x20 target_include_directories({t} PRIVATE \"src/{dir}\")\n"
+                 \x20 target_include_directories({t} PRIVATE {})\n",
+                includes.join(" ")
             );
             if let Some(l) = lib {
                 let _ = writeln!(
@@ -821,6 +1010,9 @@ fn cmake_lists(
                     "  target_link_libraries({t} PRIVATE {})",
                     target(l["lib"].as_str().unwrap_or_default())
                 );
+            } else if syslibs.contains_key(m) {
+                s.push_str("  ");
+                s.push_str(&sys(&t, Some(m)));
             }
         }
         s.push_str("endif()\n");
@@ -831,6 +1023,7 @@ fn cmake_lists(
 /// One C or C++ file as Bazel builds it.
 struct BazelLib {
     lib: String,
+    module: String,
     source: String,
     cpp: bool,
     std: Option<String>,
@@ -838,7 +1031,10 @@ struct BazelLib {
     /// It calls `@antweft.export` functions, so it needs Python's headers: left to setup.py.
     calls_python: bool,
     /// Its C++ classes' generated `extern "C"` functions.
-    wrappers: Option<String>,
+    wrappers: Vec<String>,
+    /// A library folder's other sources and its include folders (project-relative).
+    more_sources: Vec<String>,
+    include_dirs: Vec<String>,
 }
 
 /// `MODULE.bazel` and `BUILD.bazel` for the C and C++ libraries: a `cc_library` per file and a
@@ -849,6 +1045,7 @@ fn bazel_files(
     name: &str,
     libs: &[serde_json::Value],
     c_modules: &[&project::SourceFile],
+    syslibs: &BTreeMap<String, NativeLibs>,
 ) -> (String, String) {
     use std::fmt::Write as _;
     let module = format!(
@@ -887,38 +1084,57 @@ fn bazel_files(
             .unwrap_or_default();
         entries.push(BazelLib {
             lib: l["lib"].as_str().unwrap_or_default().to_string(),
-            source: l["source"].as_str().unwrap_or_default().to_string(),
+            module: l["module"].as_str().unwrap_or_default().to_string(),
+            source: lib_sources(l).0.first().cloned().unwrap_or_default(),
             cpp: kind == "cpp",
             std: l["std"].as_str().map(String::from),
             uses,
             calls_python: l["uses"]
                 .as_array()
                 .is_some_and(|u| u.iter().any(|x| x == "antweft_exports")),
-            wrappers: (l["classes"].as_bool() == Some(true))
-                .then(|| format!("ext/{}.classes.cpp", l["module"].as_str().unwrap_or_default())),
+            wrappers: class_wrappers(l),
+            more_sources: lib_sources(l).0.into_iter().skip(1).collect(),
+            include_dirs: lib_sources(l).1,
         });
     }
     for f in c_modules {
-        if !entries.iter().any(|e| e.source == project::display(&f.path)) {
+        if !entries.iter().any(|e| e.module == f.module) {
             entries.push(BazelLib {
                 lib: f.module.clone(),
-                source: project::display(&f.path),
+                module: f.module.clone(),
+                source: f
+                    .c_lib
+                    .as_ref()
+                    .map_or_else(|| project::display(&f.path), |l| project::display(&l.sources[0])),
                 cpp: antweft_build::is_cpp(&f.path),
                 std: None,
                 uses: Vec::new(),
                 calls_python: false,
-                wrappers: None,
+                wrappers: Vec::new(),
+                more_sources: f
+                    .c_lib
+                    .iter()
+                    .flat_map(|l| l.sources.iter().skip(1).map(|x| project::display(x)))
+                    .collect(),
+                include_dirs: f
+                    .c_lib
+                    .iter()
+                    .flat_map(|l| l.include_dirs.iter().map(|x| project::display(x)))
+                    .collect(),
             });
         }
     }
     for BazelLib {
         lib,
+        module,
         source,
         cpp,
         std,
         uses,
         calls_python,
         wrappers,
+        more_sources,
+        include_dirs,
     } in entries
     {
         if calls_python {
@@ -932,24 +1148,61 @@ fn bazel_files(
             .parent()
             .map(project::display)
             .unwrap_or_default();
-        let include = if dir.is_empty() {
-            "src".to_string()
+        let mut includes = vec![if dir.is_empty() {
+            "\"src\"".to_string()
         } else {
-            format!("src/{dir}")
-        };
+            format!("\"src/{dir}\"")
+        }];
+        includes.extend(include_dirs.iter().map(|d| format!("\"src/{d}\"")));
+        let include = includes.join(", ");
         let mut srcs = vec![format!("\"src/{source}\"")];
-        if let Some(w) = wrappers {
-            srcs.push(format!("\"{w}\""));
+        srcs.extend(more_sources.iter().map(|x| format!("\"src/{x}\"")));
+        srcs.extend(wrappers.iter().map(|w| format!("\"{w}\"")));
+        let mut copts: Vec<String> = match (cpp, std) {
+            (true, Some(s)) => vec![format!("-std={s}")],
+            (true, None) => vec!["-std=c++20".to_string()],
+            _ => Vec::new(),
+        };
+        // System libraries: Bazel has no pkg-config, so its flags are this machine's, from eject time.
+        let mut linkopts: Vec<String> = Vec::new();
+        let mut sys_note = String::new();
+        if let Some(l) = syslibs.get(&module) {
+            match antweft_build::syslibs::flags(Path::new(""), l) {
+                Ok(f) => {
+                    copts.extend(f.compile);
+                    linkopts.extend(f.link);
+                    if !l.pkg_config.is_empty() {
+                        sys_note = format!(
+                            "\n# pkg-config's flags for {} on the machine that ejected this; check them on others.",
+                            l.pkg_config.join(", ")
+                        );
+                    }
+                }
+                Err(e) => {
+                    sys_note = format!("\n# Needs system libraries Antweft couldn't resolve: {}", e.what);
+                }
+            }
         }
-        let copts = match (cpp, std) {
-            (true, Some(s)) => format!("\n    copts = [\"-std={s}\"],"),
-            (true, None) => "\n    copts = [\"-std=c++20\"],".to_string(),
-            _ => String::new(),
+        let list = |v: &[String]| {
+            v.iter()
+                .map(|x| format!("\"{x}\""))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let copts = if copts.is_empty() {
+            String::new()
+        } else {
+            format!("\n    copts = [{}],", list(&copts))
+        };
+        let linkopts = if linkopts.is_empty() {
+            String::new()
+        } else {
+            format!("\n    linkopts = [{}],", list(&linkopts))
         };
         let deps: Vec<String> = uses.iter().map(|u| format!("\":{u}\"")).collect();
         let _ = write!(
             b,
-            "\ncc_library(\n    name = \"{lib}\",\n    srcs = [{}],\n    hdrs = {headers},\n    includes = [\"{include}\"],{copts}\n    deps = [{}],\n    # Only the cc_shared_library below makes lib{lib}.so; without this, both would.\n    linkstatic = True,\n)\n\n\
+            "{sys_note}\ncc_library(\n    name = \"{lib}\",\n    srcs = [{}],\n    hdrs = {headers},\n    includes = [{include}],{copts}{linkopts}\n    deps = [{}],\n    # Only the cc_shared_library below makes lib{lib}.so; without this, both would.\n    linkstatic = True,\n)\n\n\
              cc_shared_library(\n    name = \"lib{lib}\",\n    deps = [\":{lib}\"],\n    dynamic_deps = [{}],\n\
              \x20   shared_lib_name = select({{\n        \"@platforms//os:windows\": \"lib{lib}.dll\",\n\
              \x20       \"@platforms//os:macos\": \"lib{lib}.dylib\",\n        \"//conditions:default\": \"lib{lib}.so\",\n    }}),\n)\n",

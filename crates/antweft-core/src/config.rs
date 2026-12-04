@@ -9,6 +9,15 @@
 //! cpp-std = "c++17"               # the C++ standard for every C++ file
 //! exclude = ["vendor", "tools/gen.rs"]   # files and folders to leave out
 //!
+//! [c]                             # system libraries for every C and C++ file
+//! pkg-config = ["zlib", "openssl"]
+//! include-dirs = ["third_party/include"]
+//! library-dirs = ["/opt/foo/lib"]
+//! libraries = ["foo"]
+//! defines = ["USE_FOO", "LEVEL=2"]
+//! cflags = ["-Wno-deprecated"]
+//! ldflags = []
+//!
 //! [functions]
 //! "mathx.checksum" = { gil = "release" }
 //! "fast.debug_dump" = { skip = true }
@@ -42,9 +51,38 @@ pub struct Config {
     /// `"module.function"` → its settings.
     #[serde(default)]
     pub functions: BTreeMap<String, FunctionConfig>,
+    /// System libraries and flags for C and C++.
+    #[serde(default)]
+    pub c: NativeLibs,
     /// The folder the file was read from; relative paths in it are relative to that.
     #[serde(skip)]
     pub root: PathBuf,
+}
+
+/// The `[c]` table: what C and C++ files need from the system. Folders are relative to the project.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+pub struct NativeLibs {
+    #[serde(default)]
+    pub pkg_config: Vec<String>,
+    #[serde(default)]
+    pub include_dirs: Vec<String>,
+    #[serde(default)]
+    pub library_dirs: Vec<String>,
+    #[serde(default)]
+    pub libraries: Vec<String>,
+    #[serde(default)]
+    pub defines: Vec<String>,
+    #[serde(default)]
+    pub cflags: Vec<String>,
+    #[serde(default)]
+    pub ldflags: Vec<String>,
+}
+
+impl NativeLibs {
+    pub fn is_empty(&self) -> bool {
+        *self == NativeLibs::default()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -132,6 +170,19 @@ fn parse(text: &str, root: &Path) -> Result<Config, (usize, String)> {
             line,
             format!("`cpp-std = \"{s}\"` isn't a C++ standard; use e.g. \"c++20\""),
         ));
+    }
+    for (key, names) in [("pkg-config", &c.c.pkg_config), ("libraries", &c.c.libraries)] {
+        if let Some(bad) = names
+            .iter()
+            .find(|n| n.is_empty() || n.starts_with('-') || n.contains(char::is_whitespace))
+        {
+            return Err((
+                line_of(text, key),
+                format!(
+                    "`{bad}` in [c] {key} isn't a name; write e.g. \"zlib\" (flags go in cflags/ldflags)"
+                ),
+            ));
+        }
     }
     for key in c.functions.keys() {
         if key.split('.').count() != 2 || key.split('.').any(str::is_empty) {

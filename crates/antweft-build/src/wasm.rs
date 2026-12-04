@@ -257,6 +257,15 @@ pub fn build_wasm(
     let mut c_rust: Vec<Module> = Vec::new();
     for m in &c_modules {
         let names = Names::new(&m.name).expect("checked by the caller");
+        refuse_system_libraries(root, &m.path)?;
+        if let Some(l) = &m.c_lib {
+            let dir = antweft_core::project::display(&l.dir);
+            return Err(BuildError::new(
+                format!("`{dir}/` is a C or C++ library folder, which Antweft can't build for Wasm yet"),
+                dir,
+                "run it without --wasm, or exclude the folder for the Wasm run (antweft.toml's `exclude`)",
+            ));
+        }
         let Some(zig) = zig else {
             return Err(BuildError::new(
                 "C files need zig to build for Wasm",
@@ -449,6 +458,29 @@ pub fn build_wasm(
     Ok(built)
 }
 
+/// System libraries are this machine's native code, which Wasm can't link: a file that links one
+/// is refused. Its include folders, defines and compile flags still apply (returned).
+fn refuse_system_libraries(root: &Path, file: &Path) -> Result<antweft_core::config::NativeLibs, BuildError> {
+    let sys = crate::syslibs::wanted(root, file);
+    let linked: Vec<&String> = sys.pkg_config.iter().chain(&sys.libraries).collect();
+    if !linked.is_empty() || !sys.library_dirs.is_empty() || !sys.ldflags.is_empty() {
+        let f = file.display().to_string();
+        return Err(BuildError::new(
+            format!(
+                "`{f}` links system libraries ({}), which can't be built for Wasm",
+                if linked.is_empty() {
+                    "library-dirs/ldflags".to_string()
+                } else {
+                    linked.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ")
+                }
+            ),
+            f,
+            "run it without --wasm, or remove the libraries from antweft.toml's [c] and the file's `// antweft:` lines",
+        ));
+    }
+    Ok(sys)
+}
+
 /// A C file as a static library of Wasm code (`dir/lib<lib>.a`), compiled by zig for WASI.
 /// Each of `symbols` is renamed `antweft_c_<name>`.
 fn compile_c_for_wasm(
@@ -461,6 +493,8 @@ fn compile_c_for_wasm(
     extra: &[PathBuf],
 ) -> Result<(), BuildError> {
     std::fs::create_dir_all(dir).map_err(|e| BuildError::io(e, dir))?;
+    let sys = refuse_system_libraries(root, file)?;
+    let sys_compile = crate::syslibs::flags(root, &sys)?.compile;
     let source = root.join(file);
     let obj = dir.join(format!("{lib}.o"));
     let archive = dir.join(format!("lib{lib}.a"));
@@ -478,7 +512,13 @@ fn compile_c_for_wasm(
     };
     // The flags are part of what's built: a function added or removed rebuilds it.
     let stamp = dir.join("flags");
-    let flags = renames.iter().chain(&std).cloned().collect::<Vec<_>>().join("\n");
+    let flags = renames
+        .iter()
+        .chain(&std)
+        .chain(&sys_compile)
+        .cloned()
+        .collect::<Vec<_>>()
+        .join("\n");
     let mut inputs: Vec<&Path> = vec![&source];
     inputs.extend(extra.iter().map(PathBuf::as_path));
     if crate::newer_than(&archive, &inputs) && std::fs::read_to_string(&stamp).is_ok_and(|t| t == flags) {
@@ -533,6 +573,7 @@ fn compile_c_for_wasm(
             ]
             .into_iter()
             .chain(std.iter().cloned())
+            .chain(sys_compile.iter().cloned())
             .chain(renames.iter().cloned())
             .chain([s(src), "-o".into(), s(&o)])
             .collect::<Vec<_>>(),

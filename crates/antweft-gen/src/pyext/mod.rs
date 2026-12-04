@@ -331,6 +331,7 @@ mod tests {
             skipped: vec![],
             cargo: None,
             go_mod: None,
+            c_lib: None,
         }
     }
 

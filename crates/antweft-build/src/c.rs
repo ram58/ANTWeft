@@ -20,7 +20,8 @@ pub fn long_bits() -> u8 {
 /// Preprocess `file` (relative to `root`) and keep only its own lines (`antweft_scan_c::own_lines`
 /// does the keeping; this runs the compiler). Returns the compiler's full `-E` output.
 pub fn preprocess(cc: &CCompiler, root: &Path, file: &Path) -> Result<String, BuildError> {
-    preprocess_with(cc, root, file, &[])
+    let sys = crate::syslibs::for_file(root, file)?;
+    preprocess_with(cc, root, file, &[], &sys.compile)
 }
 
 /// [`preprocess`], with extra folders for `#include "..."` (a cgo preamble's headers sit next
@@ -30,12 +31,15 @@ pub fn preprocess_with(
     root: &Path,
     file: &Path,
     include: &[&Path],
+    flags: &[String],
 ) -> Result<String, BuildError> {
     let mut cmd = cc.command();
     cmd.push("-E".into());
     for dir in include {
         cmd.push(format!("-I{}", dir.display()));
     }
+    // System libraries' include folders and defines (`syslibs`), as the compile will have them.
+    cmd.extend(flags.iter().cloned());
     if file
         .extension()
         .is_some_and(|e| e == "h" || e == "hpp" || e == "hh")
@@ -68,6 +72,20 @@ pub fn preprocess_with(
 }
 
 /// Is this a C++ file?
+/// A C module's source text: its file, or every source of a library folder together (for
+/// finding which functions it calls).
+pub(crate) fn module_text(root: &Path, m: &antweft_core::Module) -> String {
+    match &m.c_lib {
+        Some(l) => l
+            .sources
+            .iter()
+            .map(|s| std::fs::read_to_string(root.join(s)).unwrap_or_default())
+            .collect::<Vec<_>>()
+            .join("\n"),
+        None => std::fs::read_to_string(root.join(&m.path)).unwrap_or_default(),
+    }
+}
+
 pub fn is_cpp(path: &Path) -> bool {
     path.extension()
         .is_some_and(|e| matches!(e.to_str(), Some("cpp" | "cc" | "cxx")))
@@ -222,79 +240,46 @@ pub(crate) fn build_c(
             &crate::break_for_tests("c", antweft_gen::python_extension(&names, m)),
         )?;
 
-        // 1. The user's file, as they wrote it.
-        let obj = build_dir.join(format!("{}.user.o", m.name));
+        // 1. The user's file (or a library folder's every source), as they wrote it.
         let cpp = is_cpp(&m.path);
-        let mut cmd = if cpp { tc.cc.cxx_command() } else { tc.cc.command() };
-        let deps = build_dir.join(format!("{}.user.d", m.name));
-        cmd.extend(["-c", "-O2", "-fPIC"].map(String::from));
-        if cpp {
-            let text = std::fs::read_to_string(root.join(&m.path)).unwrap_or_default();
-            cmd.push(format!("-std={}", cpp_std(&text)));
-        }
-        cmd.extend(["-MMD", "-MF"].map(String::from));
-        cmd.push(deps.to_string_lossy().into_owned());
-        if color {
-            cmd.push("-fdiagnostics-color=always".into());
-        }
-        cmd.push(m.path.to_string_lossy().into_owned());
-        cmd.push("-o".into());
-        cmd.push(obj.to_string_lossy().into_owned());
         let source = root.join(&m.path);
         let header: PathBuf = if cpp {
             cpp_header(root, &m.path).map_or_else(|| source.with_extension("hpp"), |h| root.join(h))
         } else {
             source.with_extension("h")
         };
-        // Every header the last compile read (from -MMD), so editing an included header
-        // recompiles too, not just the .c and its same-named .h.
-        let included: Vec<PathBuf> = crate::state::dep_file(&deps)
-            .into_iter()
-            .map(|d| if d.is_absolute() { d } else { root.join(d) })
-            .collect();
-        let mut inputs: Vec<&Path> = vec![&source];
-        if header.is_file() {
-            inputs.push(&header);
+        let (sources, sys, mut flags) = match &m.c_lib {
+            Some(l) => (
+                l.sources.clone(),
+                crate::syslibs::for_files(root, &l.sources)?,
+                l.include_dirs
+                    .iter()
+                    .map(|d| format!("-I{}", root.join(d).display()))
+                    .collect::<Vec<_>>(),
+            ),
+            None => (
+                vec![m.path.clone()],
+                crate::syslibs::for_file(root, &m.path)?,
+                Vec::new(),
+            ),
+        };
+        flags.extend(sys.compile.iter().cloned());
+        let mut objs_owned: Vec<PathBuf> = Vec::new();
+        for (i, src) in sources.iter().enumerate() {
+            let (tag, own_header) = match &m.c_lib {
+                Some(_) => (format!("{}.{i}", m.name), None),
+                None => (m.name.clone(), header.is_file().then_some(header.as_path())),
+            };
+            let (obj, deps) =
+                compile_source(tc, root, &build_dir, src, &tag, &flags, own_header, color, log)?;
+            // The headers it includes (from -MMD), for the fast path.
+            built.inputs.extend(
+                crate::state::dep_file(&deps)
+                    .into_iter()
+                    .map(|d| if d.is_absolute() { d } else { root.join(d) }),
+            );
+            objs_owned.push(obj);
         }
-        inputs.extend(included.iter().map(PathBuf::as_path));
-        let cmd_file = build_dir.join(format!("{}.compile", m.name));
-        let cmd_text = cmd.join("\n");
-        let same_cmd = std::fs::read_to_string(&cmd_file).is_ok_and(|t| t == cmd_text);
-        if !(same_cmd && newer_than(&obj, &inputs)) {
-            let out = Command::new(&cmd[0])
-                .args(&cmd[1..])
-                .current_dir(root)
-                .output()
-                .map_err(|e| {
-                    BuildError::new(
-                        format!("couldn't start the C compiler `{}`: {e}", cmd[0]),
-                        "compiling C",
-                        "run `antweft doctor` to check the toolchains",
-                    )
-                })?;
-            let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
-            if !out.status.success() {
-                let f = m.path.display().to_string();
-                let mut err = BuildError::new(
-                    format!("`{f}` doesn't compile"),
-                    f,
-                    "fix the errors shown above, then run this again",
-                );
-                err.details = Some(stderr);
-                return Err(err);
-            }
-            if !stderr.trim().is_empty() {
-                log(stderr.trim_end()); // warnings about the user's code
-            }
-            write_if_changed(&cmd_file, &cmd_text)?;
-        }
-
-        // The headers it includes (from -MMD), for the fast path.
-        built.inputs.extend(
-            crate::state::dep_file(&deps)
-                .into_iter()
-                .map(|d| if d.is_absolute() { d } else { root.join(d) }),
-        );
 
         // 2. The extension, linked with it.
         warm.wait()?;
@@ -305,6 +290,8 @@ pub(crate) fn build_c(
         } else {
             Vec::new()
         };
+        // System libraries it asked for (pkg-config, [c] in antweft.toml, `// antweft: link`).
+        extra.extend(sys.link.iter().cloned());
         // The shared native core: the file is its own shared library,
         // which Rust, Go and this module all link to, so its globals exist once.
         let lib = native.and_then(|n| n.lib_of(&m.name).map(|l| (n, l.to_string())));
@@ -324,20 +311,36 @@ pub(crate) fn build_c(
                     lib_extra.extend(n.link_flags([crate::core::EXPORTS_LIB]));
                 }
                 // A C++ file's classes: their `extern "C"` functions, in the same library.
-                let mut objs: Vec<&Path> = vec![&obj];
-                let class_obj = if cpp {
-                    cpp_class_wrappers(tc, root, &build_dir, m, &header)?
-                } else {
-                    None
-                };
-                if let Some(o) = &class_obj {
-                    objs.push(o);
+                let mut objs: Vec<&Path> = objs_owned.iter().map(PathBuf::as_path).collect();
+                let mut class_objs: Vec<PathBuf> = Vec::new();
+                match &m.c_lib {
+                    Some(l) => {
+                        for (i, h) in l.api.iter().enumerate() {
+                            let tag = format!("{}.{i}", m.name);
+                            class_objs.extend(cpp_class_wrappers(
+                                tc,
+                                root,
+                                &build_dir,
+                                &tag,
+                                m,
+                                &root.join(h),
+                                &flags,
+                            )?);
+                        }
+                    }
+                    None if cpp => {
+                        class_objs.extend(cpp_class_wrappers(
+                            tc, root, &build_dir, &m.name, m, &header, &flags,
+                        )?);
+                    }
+                    None => {}
                 }
+                objs.extend(class_objs.iter().map(PathBuf::as_path));
                 shared_library(tc, &objs, &n.path(name), name, &lib_extra, &build_dir, m)?;
                 extra.extend(n.link_flags([name.as_str()]));
                 Vec::new()
             }
-            None => vec![obj.as_path()],
+            None => objs_owned.iter().map(PathBuf::as_path).collect(),
         };
         let fresh = build_dir.join(format!("{}.new{}", m.name, py.ext_suffix));
         let cmd = link_command(tc, py, &ext_c, &objects, &fresh, &extra, &build_dir)?;
@@ -345,7 +348,8 @@ pub(crate) fn build_c(
         let link_text = cmd.join("\n");
         let same_link = std::fs::read_to_string(&link_file).is_ok_and(|t| t == link_text);
         let lib_path = lib.as_ref().map(|(n, name)| n.path(name));
-        let mut link_inputs: Vec<&Path> = vec![&ext_c, &obj];
+        let mut link_inputs: Vec<&Path> = vec![&ext_c];
+        link_inputs.extend(objs_owned.iter().map(PathBuf::as_path));
         if let Some(p) = &lib_path {
             link_inputs.push(p);
         }
@@ -503,14 +507,93 @@ fn shared_library(
     Ok(())
 }
 
+/// Compile one C or C++ source to `<tag>.user.o` (skipped when nothing it read has changed);
+/// returns the object and its `-MMD` dependency file. `own_header` (a file's same-named header)
+/// counts as an input even before the first compile has recorded what it includes.
+#[allow(clippy::too_many_arguments)]
+fn compile_source(
+    tc: &Toolchain,
+    root: &Path,
+    build_dir: &Path,
+    src: &Path,
+    tag: &str,
+    flags: &[String],
+    own_header: Option<&Path>,
+    color: bool,
+    log: Log,
+) -> Result<(PathBuf, PathBuf), BuildError> {
+    let obj = build_dir.join(format!("{tag}.user.o"));
+    let cpp = is_cpp(src);
+    let mut cmd = if cpp { tc.cc.cxx_command() } else { tc.cc.command() };
+    let deps = build_dir.join(format!("{tag}.user.d"));
+    cmd.extend(["-c", "-O2", "-fPIC"].map(String::from));
+    if cpp {
+        let text = std::fs::read_to_string(root.join(src)).unwrap_or_default();
+        cmd.push(format!("-std={}", cpp_std(&text)));
+    }
+    cmd.extend(flags.iter().cloned());
+    cmd.extend(["-MMD", "-MF"].map(String::from));
+    cmd.push(deps.to_string_lossy().into_owned());
+    if color {
+        cmd.push("-fdiagnostics-color=always".into());
+    }
+    cmd.push(src.to_string_lossy().into_owned());
+    cmd.push("-o".into());
+    cmd.push(obj.to_string_lossy().into_owned());
+    let source = root.join(src);
+    // Every header the last compile read (from -MMD), so editing an included header
+    // recompiles too, not just the .c and its same-named .h.
+    let included: Vec<PathBuf> = crate::state::dep_file(&deps)
+        .into_iter()
+        .map(|d| if d.is_absolute() { d } else { root.join(d) })
+        .collect();
+    let mut inputs: Vec<&Path> = vec![&source];
+    inputs.extend(own_header);
+    inputs.extend(included.iter().map(PathBuf::as_path));
+    let cmd_file = build_dir.join(format!("{tag}.compile"));
+    let cmd_text = cmd.join("\n");
+    let same_cmd = std::fs::read_to_string(&cmd_file).is_ok_and(|t| t == cmd_text);
+    if !(same_cmd && newer_than(&obj, &inputs)) {
+        let out = Command::new(&cmd[0])
+            .args(&cmd[1..])
+            .current_dir(root)
+            .output()
+            .map_err(|e| {
+                BuildError::new(
+                    format!("couldn't start the C compiler `{}`: {e}", cmd[0]),
+                    "compiling C",
+                    "run `antweft doctor` to check the toolchains",
+                )
+            })?;
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        if !out.status.success() {
+            let f = src.display().to_string();
+            let mut err = BuildError::new(
+                format!("`{f}` doesn't compile"),
+                f,
+                "fix the errors shown above, then run this again",
+            );
+            err.details = Some(stderr);
+            return Err(err);
+        }
+        if !stderr.trim().is_empty() {
+            log(stderr.trim_end()); // warnings about the user's code
+        }
+        write_if_changed(&cmd_file, &cmd_text)?;
+    }
+    Ok((obj, deps))
+}
+
 /// A C++ file's classes as `extern "C"` functions (see `cpp`), compiled beside it with the same
 /// standard; `None` when its header has no class Python can make.
 fn cpp_class_wrappers(
     tc: &Toolchain,
     root: &Path,
     build_dir: &Path,
+    tag: &str,
     m: &antweft_core::Module,
     header: &Path,
+    flags: &[String],
 ) -> Result<Option<PathBuf>, BuildError> {
     let Ok(text) = std::fs::read_to_string(header) else {
         return Ok(None);
@@ -519,17 +602,18 @@ fn cpp_class_wrappers(
     if !classes.iter().any(|k| k.constructor.is_some()) {
         return Ok(None);
     }
-    let src = build_dir.join(format!("{}.classes.cpp", m.name));
+    let src = build_dir.join(format!("{tag}.classes.cpp"));
     let include = header.to_string_lossy().replace('\\', "/");
     write_if_changed(&src, &crate::cpp::cpp_wrappers(&include, &classes))?;
-    let obj = build_dir.join(format!("{}.classes.o", m.name));
+    let obj = build_dir.join(format!("{tag}.classes.o"));
     let user = std::fs::read_to_string(root.join(&m.path)).unwrap_or_default();
     let mut cmd = tc.cc.cxx_command();
     cmd.extend(["-c", "-O2", "-fPIC"].map(String::from));
     cmd.push(format!("-std={}", cpp_std(&user)));
+    cmd.extend(flags.iter().cloned());
     cmd.push(src.to_string_lossy().into_owned());
     cmd.extend(["-o".into(), obj.to_string_lossy().into_owned()]);
-    let cmd_file = build_dir.join(format!("{}.classes.compile", m.name));
+    let cmd_file = build_dir.join(format!("{tag}.classes.compile"));
     let cmd_text = cmd.join("\n");
     if std::fs::read_to_string(&cmd_file).is_ok_and(|t| t == cmd_text) && newer_than(&obj, &[&src, header]) {
         return Ok(Some(obj));

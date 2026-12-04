@@ -1215,3 +1215,18 @@ fn antweft_in_a_venv_uses_that_venvs_python() {
     let text = doctor(&dir);
     assert!(!text.contains(&want), "a pipx environment was used:\n{text}");
 }
+
+#[test]
+fn c_table_names_are_checked() {
+    let dir = temp_project(
+        "c-table-bad",
+        &[
+            ("main.py", "print(1)\n"),
+            ("antweft.toml", "[c]\nlibraries = [\"-lz\"]\n"),
+        ],
+    );
+    let (code, out) = run_in(&dir, &["run", "main.py"], &[]);
+    assert_ne!(code, Some(0), "{out}");
+    assert!(out.contains("`-lz` in [c] libraries isn't a name"), "{out}");
+    assert!(out.contains("antweft.toml"), "{out}");
+}
