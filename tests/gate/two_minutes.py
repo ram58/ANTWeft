@@ -85,7 +85,9 @@ def gate(wheel: Path, lang: str) -> dict:
             env["PATH"] = os.pathsep.join(p for p in env["PATH"].split(os.pathsep) if p != hidden)
 
     result = {"lang": lang, "os": sys.platform, "cc": env.get("ANTWEFT_CC", "auto")}
-    t_pip, p = run([str(python), "-m", "pip", "install", "--quiet", str(wheel)], work, env)
+    # The wheel needs antweft-runtime at the same version; before a release it is only beside the wheel.
+    cmd = [str(python), "-m", "pip", "install", "--quiet", "--find-links", str(wheel.parent), str(wheel)]
+    t_pip, p = run(cmd, work, env)
     result["pip_install_s"] = round(t_pip, 1)
     if p.returncode:
         return {**result, "ok": False, "stage": "pip install", "error": p.stderr[-2000:]}

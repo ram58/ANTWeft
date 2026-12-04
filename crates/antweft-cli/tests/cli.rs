@@ -15,6 +15,24 @@ fn version_names_the_build() {
     assert!(text.trim_end().ends_with(')'), "got: {text}");
 }
 
+/// Cargo.toml, the runtime's `__version__` and the tool wheel's pin on antweft-runtime move together:
+/// a release with them apart would install a runtime the binary wasn't built with.
+#[test]
+fn version_numbers_agree() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let v = env!("CARGO_PKG_VERSION");
+    let init = std::fs::read_to_string(root.join("python/antweft/__init__.py")).unwrap();
+    assert!(
+        init.contains(&format!("__version__ = \"{v}\"")),
+        "python/antweft/__init__.py isn't at {v}"
+    );
+    let pyproject = std::fs::read_to_string(root.join("pyproject.toml")).unwrap();
+    assert!(
+        pyproject.contains(&format!("\"antweft-runtime=={v}\"")),
+        "pyproject.toml must require antweft-runtime=={v}"
+    );
+}
+
 #[test]
 fn help_lists_the_m1_commands() {
     let out = antweft(&["--help"]);
@@ -1159,4 +1177,41 @@ fn check_shows_gil_annotations() {
     let (code, text) = run_in(&dir, &["check", "--json"], &[]);
     assert_eq!(code, Some(0), "{text}");
     assert!(text.contains("\"gil_mark\": \"release-gil\""), "{text}");
+}
+
+/// `venv/bin/antweft run main.py` without activating the venv uses that venv's Python, where the
+/// user's packages are (found with a real PyTorch venv: the system Python had no torch).
+#[test]
+fn antweft_in_a_venv_uses_that_venvs_python() {
+    let dir = temp_project("own-venv", &[("main.py", "print('hi')\n")]);
+    let venv = dir.join("env");
+    let made = Command::new(python_path())
+        .args(["-m", "venv", "--without-pip"])
+        .arg(&venv)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let bin = venv.join(if cfg!(windows) { "Scripts" } else { "bin" });
+    let exe = bin.join(if cfg!(windows) { "antweft.exe" } else { "antweft" });
+    std::fs::copy(env!("CARGO_BIN_EXE_antweft"), &exe).unwrap();
+    let doctor = |dir: &Path| {
+        let out = Command::new(&exe)
+            .arg("doctor")
+            .current_dir(dir)
+            .env_remove("VIRTUAL_ENV")
+            .env_remove("ANTWEFT_PYTHON")
+            .output()
+            .unwrap();
+        stdout(&out) + &stderr(&out)
+    };
+    let text = doctor(&dir);
+    let want = bin.to_string_lossy().into_owned();
+    assert!(
+        text.contains(&want),
+        "expected the venv's Python ({want}):\n{text}"
+    );
+    // A pipx (or `uv tool`) environment holds Antweft alone: not the user's Python.
+    std::fs::write(venv.join("pipx_metadata.json"), "{}").unwrap();
+    let text = doctor(&dir);
+    assert!(!text.contains(&want), "a pipx environment was used:\n{text}");
 }

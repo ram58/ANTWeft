@@ -25,7 +25,7 @@ Example:
 
 Settings: antweft.toml next to your program (python, cc, zig, go, windows-toolchain, cpp-std,
 exclude, [functions]), or these environment variables, which win over the file:
-  ANTWEFT_PYTHON              the Python to use (default: active venv, ./.venv, then python3)
+  ANTWEFT_PYTHON              the Python to use (default: active venv, ./.venv, antweft's own venv, python3)
   ANTWEFT_CC                  `zig` or `system`: which C compiler on macOS and Linux
   ANTWEFT_ZIG                 path to a zig to use
   ANTWEFT_WINDOWS_TOOLCHAIN   `msvc` or `gnullvm` (default: msvc if Visual Studio is found)

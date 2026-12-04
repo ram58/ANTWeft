@@ -115,7 +115,8 @@ impl Python {
 }
 
 /// Where to look, in order: `ANTWEFT_PYTHON`, the active virtual environment, a `.venv` in the
-/// project folder, then `python3`/`python` on `PATH` (`python`/`py -3` on Windows).
+/// project folder, the virtual environment Antweft itself is installed in (`venv/bin/antweft` run
+/// without activating it), then `python3`/`python` on `PATH` (`python`/`py -3` on Windows).
 fn candidates(root: &Path) -> Vec<Vec<String>> {
     let mut out = Vec::new();
     // The project's own environment, made from the Python chosen below, once it holds the
@@ -142,6 +143,11 @@ fn candidates(root: &Path) -> Vec<Vec<String>> {
     if local.is_file() {
         out.push(vec![local.to_string_lossy().into_owned()]);
     }
+    if let Some(own) = own_venv().map(|v| venv_python(&v))
+        && own.is_file()
+    {
+        out.push(vec![own.to_string_lossy().into_owned()]);
+    }
     if cfg!(windows) {
         out.push(vec!["python".into()]);
         out.push(vec!["py".into(), "-3".into()]);
@@ -150,6 +156,17 @@ fn candidates(root: &Path) -> Vec<Vec<String>> {
         out.push(vec!["python".into()]);
     }
     out
+}
+
+/// The virtual environment whose `bin/` (`Scripts\` on Windows) holds the running `antweft`, if
+/// any: where the user ran `pip install antweft`, so where their other packages are. Not a pipx
+/// or `uv tool` environment, which holds Antweft alone.
+fn own_venv() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let venv = exe.parent()?.parent()?;
+    let is_venv = venv.join("pyvenv.cfg").is_file();
+    let tool_only = venv.join("pipx_metadata.json").is_file() || venv.join("uv-receipt.toml").is_file();
+    (is_venv && !tool_only).then(|| venv.to_path_buf())
 }
 
 /// The Python `find` would try first, located without starting it: the first candidate that

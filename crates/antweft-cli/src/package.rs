@@ -143,9 +143,14 @@ pub fn run(path: &Path, out: Option<&Path>, yes: bool, abi3: bool) -> ExitCode {
                 serde_json::to_string_pretty(&bom).expect("serializes") + "\n",
             );
             eprintln!("Packaged: {wheel}");
-            eprintln!("     and: {runtime} (Antweft's runtime, which it depends on)");
+            eprintln!(
+                "     and: {runtime} (Antweft's runtime, which it depends on; also on PyPI as antweft-runtime)"
+            );
             eprintln!("    SBOM: {} (CycloneDX 1.5)", show(&sbom.to_string_lossy()));
-            eprintln!("Install both with `pip install --find-links {dist} {wheel}`; it needs no compilers.");
+            eprintln!(
+                "Install with `pip install {wheel}` (pip fetches antweft-runtime from PyPI), or offline with \
+                 `pip install --find-links {dist} {wheel}`; it needs no compilers."
+            );
             ExitCode::SUCCESS
         }
         Ok(o) => {

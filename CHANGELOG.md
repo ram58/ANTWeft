@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+### Installing and sharing
+- **`antweft-runtime` is on PyPI.** The small `import antweft` package is its own project; the `antweft` wheel
+  depends on it instead of carrying a copy, so Antweft and wheels made by `antweft package` install side by side
+  and uninstalling one leaves the others working. A wheel you publish to PyPI now installs with plain
+  `pip install` (no `--find-links`).
+- **Antweft uses the virtual environment it's installed in** when none is active: `venv/bin/antweft run main.py`
+  finds `venv`'s packages (not for pipx or `uv tool` environments).
+- **Links on PyPI work:** the release points the README's relative links at GitHub.
+
 ## 0.1.1 (3 December 2026)
 
 ### NumPy arrays and wheels for every platform

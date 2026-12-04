@@ -1,7 +1,8 @@
-# A release: push a tag `v<version>` (matching Cargo.toml). Builds every wheel and the sdist,
-# checks them, attests them with Sigstore, and publishes to PyPI with trusted publishing (no token).
-# One-time setup on PyPI: add a trusted publisher for this repository, workflow `release.yml`,
-# environment `pypi`.
+# A release: push a tag `v<version>` (matching Cargo.toml). Builds every wheel and the sdist of
+# `antweft`, plus `antweft-runtime` (python/), checks them, attests them with Sigstore, and publishes
+# both projects to PyPI with trusted publishing (no token).
+# One-time setup on PyPI, for each of the two projects: a trusted publisher for this repository,
+# workflow `release.yml`, environment `pypi`.
 name: Release
 
 on:
@@ -47,6 +48,13 @@ jobs:
     runs-on: ${{ matrix.platform.runner }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.13"
+      # PyPI's project page has no repository files: README links become absolute GitHub URLs.
+      - name: README links for PyPI
+        shell: bash
+        run: python .github/pypi_readme.py "${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'main' }}"
       # Linux builds in PyPA's manylinux container, so the wheel runs on older glibc too.
       - uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1
         with:
@@ -65,6 +73,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: README links for PyPI
+        run: python3 .github/pypi_readme.py "${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'main' }}"
       - uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1
         with:
           command: sdist
@@ -74,9 +84,28 @@ jobs:
           name: sdist
           path: dist/*.tar.gz
 
+  runtime:
+    name: antweft-runtime (wheel and sdist)
+    needs: version
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.13"
+      - name: Build
+        run: |
+          cp LICENSE.md python/   # picked up as the wheel's licence file
+          python -m pip install --quiet build
+          python -m build python --outdir dist
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: runtime
+          path: dist/*
+
   check:
     name: Check the distributions
-    needs: [wheels, sdist]
+    needs: [wheels, sdist, runtime]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
@@ -91,12 +120,23 @@ jobs:
           python -m pip install --quiet twine
           ls -l dist
           python -m twine check --strict dist/*
-      - name: The Linux wheel installs and runs
+      - name: No relative links in the PyPI description
+        run: |
+          python - <<'PY'
+          import glob, re, sys, zipfile
+          whl = glob.glob("dist/antweft-*manylinux*x86_64*.whl")[0]
+          meta = next(n for n in zipfile.ZipFile(whl).namelist() if n.endswith(".dist-info/METADATA"))
+          text = zipfile.ZipFile(whl).read(meta).decode()
+          bad = [t for t in re.findall(r"\]\(([^)\s]+)", text) if not re.match(r"[a-z][a-z0-9+.-]*:", t)]
+          sys.exit(f"relative links: {bad}" if bad else 0)
+          PY
+      - name: The Linux wheel installs (with antweft-runtime) and runs
         run: |
           python -m venv /tmp/v
-          /tmp/v/bin/pip install --quiet dist/*manylinux*x86_64*.whl
+          /tmp/v/bin/pip install --quiet --find-links dist dist/antweft-*manylinux*x86_64*.whl
           /tmp/v/bin/antweft --version
           /tmp/v/bin/python -c "import antweft; print(antweft.__version__)"
+          /tmp/v/bin/pip show antweft-runtime | grep -q "^Version: $(/tmp/v/bin/python -c 'import antweft; print(antweft.__version__)')"
 
   publish:
     name: Publish to PyPI

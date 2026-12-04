@@ -94,6 +94,7 @@ pip install antweft-0.1.1-py3-none-<your-platform>.whl
 ```sh
 git clone https://github.com/ram58/ANTWeft.git      # if the repository is private, ask for access
 cd ANTWeft
+pip install ./python                                # antweft-runtime, the small `import antweft` package
 pip install maturin
 maturin build --release                             # builds the wheel into target/wheels/
 pip install --no-index --find-links target/wheels antweft   # works in every shell
@@ -489,14 +490,16 @@ Go adds a few seconds the first time (its runtime is built once per project).
 
 ```sh
 antweft package
-pip install --find-links dist dist/demo_app-1.2.0-cp313-cp313-macosx_11_0_arm64.whl   # on any machine like it
+pip install dist/demo_app-1.2.0-cp313-cp313-macosx_11_0_arm64.whl   # on any machine like it
 python -m main
 ```
 
 - **Inside:** every built module and shared library, the `.pyi` stubs, and your folder's `.py` files.
 - **Beside it:**
-  - Antweft's small runtime is a second wheel, `antweft_runtime-<version>-py3-none-any.whl`, which the first depends
-    on (`--find-links dist` lets pip find it). Several Antweft-made wheels share it and install side by side.
+  - Antweft's small runtime, `antweft-runtime`, which the wheel depends on. It's on PyPI, so pip fetches it; a copy
+    (`antweft_runtime-<version>-py3-none-any.whl`) is written beside your wheel for offline installs
+    (`pip install --find-links dist ...`). Several Antweft-made wheels, and Antweft itself, share it and install
+    side by side; publishing your wheel to PyPI needs nothing else.
   - `<wheel>.cdx.json` is the wheel's CycloneDX bill of materials, with its SHA-256.
 - **Name and version** come from `pyproject.toml` (`[project]` `name` and `version`). Without them the wheel is named
   after the folder, version `0.0.0`.
@@ -619,7 +622,7 @@ The same settings as environment variables win over the file:
 
 | Variable | Meaning |
 | --- | --- |
-| `ANTWEFT_PYTHON` | The Python to run your program with. Default: the active virtual environment, then `./.venv`, then `python3` (`python` on Windows). |
+| `ANTWEFT_PYTHON` | The Python to run your program with. Default: the active virtual environment, then `./.venv`, then the virtual environment Antweft is installed in (so `venv/bin/antweft run main.py` works without activating it; not a pipx or `uv tool` one), then `python3` (`python` on Windows). |
 | `ANTWEFT_CC` | `zig` or `system`: which C compiler to use on macOS and Linux. Default: Apple's clang on macOS, zig (if installed) on Linux. |
 | `CC`, `CXX` | The system C and C++ compilers, when `system` is used. |
 | `ANTWEFT_ZIG` | Path to a zig to use. |

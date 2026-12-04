@@ -5,3 +5,6 @@ target/
 .antweft/
 .idea/
 .DS_Store
+python/LICENSE.md
+python/COMMERCIAL-LICENSE.md
+python/dist/

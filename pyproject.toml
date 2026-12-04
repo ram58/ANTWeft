@@ -1,5 +1,6 @@
-# The antweft wheel: the Rust binary plus the small Python runtime package, built with maturin
-# the way ruff and uv ship.
+# The antweft wheel: the Rust binary, built with maturin the way ruff and uv ship. The small Python
+# runtime package (`import antweft`) is its own wheel, antweft-runtime (python/pyproject.toml), which
+# this one requires at exactly the same version.
 [build-system]
 requires = ["maturin>=1.9,<2"]
 build-backend = "maturin"
@@ -9,6 +10,8 @@ name = "antweft"
 description = "Put Python, Rust, C, C++ and Go files in one folder and run them as one program"
 readme = "README.md"
 requires-python = ">=3.11"
+# Kept equal to Cargo.toml's version by a test (version_numbers_agree).
+dependencies = ["antweft-runtime==0.1.1"]
 license = "PolyForm-Noncommercial-1.0.0"
 license-files = ["LICENSE.md", "COMMERCIAL-LICENSE.md"]
 keywords = ["rust", "c", "c++", "go", "ffi", "extension", "build", "polyglot", "wasm"]
@@ -41,12 +44,11 @@ Changelog = "https://github.com/ram58/ANTWeft/blob/main/CHANGELOG.md"
 Documentation = "https://github.com/ram58/ANTWeft#readme"
 
 [tool.maturin]
-# The `antweft` command is the binary; `import antweft` is the runtime package.
+# The `antweft` command is the binary. It embeds python/antweft (include_str!), so the sdist needs it.
 bindings = "bin"
 manifest-path = "crates/antweft-cli/Cargo.toml"
-python-source = "python"
-python-packages = ["antweft"]
 include = [
+    { path = "python/antweft/*.py", format = "sdist" },
     { path = "LICENSE.md", format = "sdist" },
     { path = "COMMERCIAL-LICENSE.md", format = "sdist" },
 ]

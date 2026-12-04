@@ -1,0 +1,26 @@
+# The antweft-runtime wheel: the small `antweft` package that every Antweft-built module imports
+# (exceptions, library lookup, exports). Published beside the `antweft` tool, which depends on it.
+[build-system]
+requires = ["flit_core>=3.9,<4"]
+build-backend = "flit_core.buildapi"
+
+[project]
+name = "antweft-runtime"
+dynamic = ["version"]
+description = "The small runtime package (`import antweft`) of programs built by Antweft"
+readme = "RUNTIME.md"
+requires-python = ">=3.11"
+license = "PolyForm-Noncommercial-1.0.0"
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+]
+
+[project.urls]
+Repository = "https://github.com/ram58/ANTWeft"
+
+[tool.flit.module]
+name = "antweft"
+
+[tool.flit.sdist]
+exclude = ["antweft/__pycache__"]
