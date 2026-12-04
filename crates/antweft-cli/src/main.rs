@@ -2,6 +2,10 @@
 //!
 //! `run`, `check`, `doctor`, `clean` and `bug-report` ; `build`.
 
+// `check::ParseError` is bigger than clippy likes on Windows (longer paths); it's only made on
+// the error path, where its size doesn't matter.
+#![allow(clippy::result_large_err)]
+
 mod bug;
 mod check;
 mod doctor;

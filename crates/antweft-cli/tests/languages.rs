@@ -2289,8 +2289,11 @@ fn c_files_use_system_libraries() {
         ),
     )
     .unwrap();
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
     let pkg = script.to_string_lossy().into_owned();
     let (code, out) = run_in(&dir, &["run", "main.py"], &[("PKG_CONFIG", &pkg)]);
     assert_eq!(code, Some(0), "{out}");
