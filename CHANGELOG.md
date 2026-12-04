@@ -11,13 +11,18 @@
 
 ### Async
 - **Rust async methods and static functions are awaitable**, like async functions.
-- **Go functions taking a `context.Context` first are awaitable and cancellable:** Python doesn't pass the context,
-  and cancelling the asyncio task cancels it.
+- **Go functions and methods taking a `context.Context` first are awaitable and cancellable:** Python doesn't pass
+  the context, and cancelling the asyncio task cancels it.
 
 ### Arrays
 - **Go methods take arrays** named in `antweft: array`, as functions do (Rust, C and C++ methods already did).
 - **A GPU tensor is refused with its device named**, instead of a NumPy error.
-- **A Rust callback taking or returning an array** is refused by `check` with why, instead of failing the build.
+- **Arrays in records:** a fixed-size array field of two or more dimensions (`float m[4][4]`, `[[f32; 4]; 4]`,
+  `[4][4]float32`) is a NumPy array of that shape, and such a record compares by value. One-dimensional ones are
+  lists of that length, now in Rust and Go too (C's already were).
+- **Arrays in callbacks:** a Rust callback taking an `ndarray` view gets a NumPy copy; a C callback's
+  `const T *p, size_t n` pair is a list. A callback returning or writing into an array is refused by `check` with
+  why, instead of failing the build.
 
 ### C++ reach
 - **A C++ header's ordinary functions cross**, global or in namespaces (`geo::mean` is `geo.mean`), through
@@ -35,7 +40,9 @@
 - **A folder with `include/` and C or C++ sources is one module** named after the folder: its API is every header
   under `include/` (functions and C++ classes), and every source (not tests, examples, benchmarks) compiles with
   `include/` on the path into one library. `antweft check` shows it as a library; eject builds it with setup.py,
-  CMake and Bazel. Not yet in Wasm.
+  CMake and Bazel, and `--wasm` builds it with zig.
+- **`[c.modules.<name>]` in antweft.toml** makes a library in any layout one module: `sources` and `api` globs, and
+  `include-dirs`.
 
 ### System libraries for C and C++
 - **`[c]` in `antweft.toml`** names what C and C++ files need from the machine: `pkg-config` packages, `include-dirs`,

@@ -29,7 +29,7 @@ def _operators(cls, names):
         cls.__hash__ = None  # equal objects must hash alike; value equality isn't identity
 
 
-def _make_async(owner, names):
+def _make_async(owner, names, module=None):
     """Make a module's (or a class's) Rust ``async fn``s awaitable. Called by generated modules.
 
     Each becomes an ``async def`` that runs the native call (which drives the future to
@@ -52,25 +52,29 @@ def _make_async(owner, names):
         setattr(owner, name, staticmethod(call) if static else call)
 
 
-def _make_cancellable(module, names):
-    """Make a module's Go functions taking a ``context.Context`` awaitable. Called by
-    generated modules.
+def _make_cancellable(owner, names, module=None):
+    """Make a module's Go functions (or a class's methods) taking a ``context.Context``
+    awaitable. Called by generated modules.
 
-    Each runs on a worker thread with a fresh token in place of the context; cancelling the
-    awaiting task cancels that call's context, so the Go code sees ``ctx.Done()``.
+    Each runs on a worker thread with a fresh token in place of the context (after ``self`` for
+    a method); cancelling the awaiting task cancels that call's context, so the Go code sees
+    ``ctx.Done()``. ``module`` is the extension module, which cancels.
     """
     import asyncio
     import functools
     import itertools
+    import types
 
-    tokens = itertools.count(1)
+    module = owner if module is None else module
+    method = not isinstance(owner, types.ModuleType)
+    tokens = _go_tokens.setdefault(id(module), itertools.count(1))
     for name in names.split():
-        blocking = getattr(module, name)
+        blocking = getattr(owner, name)
 
-        @functools.wraps(blocking)
-        async def call(*args, _blocking=blocking, **kwargs):
+        async def run(args, kwargs, _blocking):
             token = next(tokens)
-            work = asyncio.ensure_future(asyncio.to_thread(_blocking, token, *args, **kwargs))
+            args = (args[0], token, *args[1:]) if method else (token, *args)
+            work = asyncio.ensure_future(asyncio.to_thread(_blocking, *args, **kwargs))
             try:
                 return await asyncio.shield(work)
             except asyncio.CancelledError:
@@ -79,7 +83,15 @@ def _make_cancellable(module, names):
                 work.add_done_callback(lambda w: w.cancelled() or w.exception())
                 raise
 
-        setattr(module, name, call)
+        @functools.wraps(blocking)
+        async def call(*args, _blocking=blocking, **kwargs):
+            return await run(args, kwargs, _blocking)
+
+        setattr(owner, name, call)
+
+
+# One token counter per Go module: tokens name its calls in flight.
+_go_tokens = {}
 
 
 def _codec_encode(kind, value, where):

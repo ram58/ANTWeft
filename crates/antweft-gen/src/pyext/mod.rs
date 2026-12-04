@@ -301,7 +301,7 @@ fn async_init(module: &Module) -> String {
         }
         let _ = write!(
             s,
-            "    {{\n        PyObject *rt = PyImport_ImportModule(\"antweft\");\n        PyObject *r = rt ? PyObject_CallMethod(rt, \"{helper}\", \"Os\", m, {}) : NULL;\n        Py_XDECREF(rt);\n        if (!r) {{\n            Py_DECREF(m);\n            return NULL;\n        }}\n        Py_DECREF(r);\n    }}\n",
+            "    {{\n        PyObject *rt = PyImport_ImportModule(\"antweft\");\n        PyObject *r = rt ? PyObject_CallMethod(rt, \"{helper}\", \"OsO\", m, {}, m) : NULL;\n        Py_XDECREF(rt);\n        if (!r) {{\n            Py_DECREF(m);\n            return NULL;\n        }}\n        Py_DECREF(r);\n    }}\n",
             c_str(&names.join(" "))
         );
     }
@@ -491,12 +491,14 @@ mod tests {
                     ty: f64t.clone(),
                     native: "f64".into(),
                     len: None,
+                    shape: Vec::new(),
                 },
                 antweft_core::Field {
                     name: "label".into(),
                     ty: Type::String,
                     native: "String".into(),
                     len: None,
+                    shape: Vec::new(),
                 },
             ],
             line: 1,

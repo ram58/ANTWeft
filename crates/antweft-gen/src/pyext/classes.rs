@@ -220,19 +220,25 @@ pub(super) fn class_inits(module: &Module) -> String {
         for (name, f) in members {
             s.push_str(&codec_init(&format!("aw_cls_{n}"), name, f));
         }
-        // `async` methods and static functions: awaitable (`antweft._make_async`).
-        let awaitable: Vec<&str> = c
-            .methods
-            .iter()
-            .map(|m| &m.function)
-            .chain(c.statics.iter())
-            .filter(|f| f.is_async && crate::not_built_yet(f).is_none())
-            .map(|f| f.name.as_str())
-            .collect();
-        if !awaitable.is_empty() {
+        // `async` methods and static functions: awaitable (`antweft._make_async`); Go methods
+        // taking a `context.Context` are cancellable with their task (`antweft._make_cancellable`,
+        // which cancels through the module).
+        for (helper, cancellable) in [("_make_async", false), ("_make_cancellable", true)] {
+            let awaitable: Vec<&str> = c
+                .methods
+                .iter()
+                .map(|m| &m.function)
+                .chain(c.statics.iter())
+                .filter(|f| f.is_async && crate::not_built_yet(f).is_none())
+                .filter(|f| f.params.first().is_some_and(|p| p.is_go_context()) == cancellable)
+                .map(|f| f.name.as_str())
+                .collect();
+            if awaitable.is_empty() {
+                continue;
+            }
             let _ = writeln!(
                 s,
-                "    {{\n        PyObject *rt = PyImport_ImportModule(\"antweft\");\n        PyObject *r = rt ? PyObject_CallMethod(rt, \"_make_async\", \"Os\", aw_cls_{n}, {}) : NULL;\n        Py_XDECREF(rt);\n        if (!r) {{\n            Py_DECREF(m);\n            return NULL;\n        }}\n        Py_DECREF(r);\n    }}",
+                "    {{\n        PyObject *rt = PyImport_ImportModule(\"antweft\");\n        PyObject *r = rt ? PyObject_CallMethod(rt, \"{helper}\", \"OsO\", aw_cls_{n}, {}, m) : NULL;\n        Py_XDECREF(rt);\n        if (!r) {{\n            Py_DECREF(m);\n            return NULL;\n        }}\n        Py_DECREF(r);\n    }}",
                 c_str(&awaitable.join(" "))
             );
         }

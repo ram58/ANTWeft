@@ -385,6 +385,21 @@ pub fn discover(root: &Path) -> std::io::Result<Discovery> {
     let mut notes = Vec::new();
     walk(root, root, &mut found, &mut notes)?;
     found.retain(|f| !crate::config::current().excludes(&f.path)); // `exclude` in antweft.toml
+    // `[c.modules.<name>]` libraries: their files are theirs, not modules of their own.
+    let configured = configured_c_libraries();
+    if !configured.is_empty() {
+        let taken = |p: &PathBuf| {
+            configured.iter().any(|c| {
+                let l = c.c_lib.as_ref().expect("a library");
+                l.sources.contains(p) || l.api.contains(p)
+            })
+        };
+        found.retain(|f| match &f.c_lib {
+            Some(l) => !l.sources.iter().chain(&l.api).any(taken),
+            None => !(f.lang == Lang::C && taken(&f.path)),
+        });
+        found.extend(configured);
+    }
     found.sort_by(|a: &SourceFile, b: &SourceFile| a.path.cmp(&b.path));
 
     // Two files that would both be `import x` can't both be imported: report and drop both.
@@ -496,6 +511,91 @@ fn c_library(root: &Path, dir: &Path, rel_dir: &Path) -> std::io::Result<Option<
         api: api.into_iter().map(rel).collect(),
         include_dirs: vec![rel_dir.join("include")],
     }))
+}
+
+/// Every file under `root` (not in hidden or tool folders), relative to it, in a stable order.
+pub(crate) fn all_files(root: &Path) -> std::io::Result<Vec<PathBuf>> {
+    fn go(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
+        let mut entries: Vec<_> = std::fs::read_dir(dir)?.filter_map(Result::ok).collect();
+        entries.sort_by_key(|e| e.file_name());
+        for e in entries {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let path = e.path();
+            if e.file_type()?.is_dir() {
+                if !name.starts_with('.') && !SKIP_DIRS.contains(&name.as_str()) {
+                    go(root, &path, out)?;
+                }
+            } else {
+                out.push(path.strip_prefix(root).unwrap_or(&path).to_path_buf());
+            }
+        }
+        Ok(())
+    }
+    let mut out = Vec::new();
+    go(root, root, &mut out)?;
+    Ok(out)
+}
+
+/// Whether `path` (with `/` separators) matches `pattern`: `*` and `?` within one folder name,
+/// `**` for any number of folders.
+pub(crate) fn glob_match(pattern: &str, path: &str) -> bool {
+    fn name(p: &[u8], s: &[u8]) -> bool {
+        match (p.first(), s.first()) {
+            (None, None) => true,
+            (Some(b'*'), _) => name(&p[1..], s) || (!s.is_empty() && name(p, &s[1..])),
+            (Some(b'?'), Some(_)) => name(&p[1..], &s[1..]),
+            (Some(a), Some(b)) if a == b => name(&p[1..], &s[1..]),
+            _ => false,
+        }
+    }
+    fn parts(p: &[&str], s: &[&str]) -> bool {
+        match (p.first(), s.first()) {
+            (None, None) => true,
+            (Some(&"**"), _) => parts(&p[1..], s) || (!s.is_empty() && parts(p, &s[1..])),
+            (Some(a), Some(b)) => name(a.as_bytes(), b.as_bytes()) && parts(&p[1..], &s[1..]),
+            _ => false,
+        }
+    }
+    let pattern = pattern.trim_start_matches("./");
+    let p: Vec<&str> = pattern.split('/').filter(|x| !x.is_empty()).collect();
+    let s: Vec<&str> = path.split('/').filter(|x| !x.is_empty()).collect();
+    parts(&p, &s)
+}
+
+/// The `[c.modules.<name>]` libraries of antweft.toml, as modules.
+fn configured_c_libraries() -> Vec<SourceFile> {
+    let cfg = crate::config::current();
+    cfg.c
+        .modules
+        .iter()
+        .filter(|(_, m)| !m.files.sources.is_empty())
+        .map(|(name, m)| {
+            let f = &m.files;
+            // The folder all its sources share.
+            let mut dir = f.sources[0].parent().map(Path::to_path_buf).unwrap_or_default();
+            while !f.sources.iter().all(|s| s.starts_with(&dir)) {
+                dir = dir.parent().map(Path::to_path_buf).unwrap_or_default();
+            }
+            SourceFile {
+                path: f
+                    .sources
+                    .iter()
+                    .find(|p| is_cpp_source(p))
+                    .unwrap_or(&f.sources[0])
+                    .clone(),
+                lang: Lang::C,
+                module: name.clone(),
+                cargo: None,
+                go_mod: None,
+                c_lib: Some(crate::CLibInfo {
+                    dir,
+                    sources: f.sources.clone(),
+                    api: f.api.clone(),
+                    include_dirs: f.include_dirs.clone(),
+                }),
+            }
+        })
+        .collect()
 }
 
 /// A folder holding this file isn't scanned: vendored code, generated code, an `antweft eject`
@@ -749,7 +849,7 @@ fn cargo_crate(dir: &Path) -> Result<(PathBuf, String, String), String> {
 }
 
 /// Why `stem` can't be a Python module name, if it can't.
-fn module_name_problem(stem: &str, lang: &str) -> Option<String> {
+pub(crate) fn module_name_problem(stem: &str, lang: &str) -> Option<String> {
     let mut chars = stem.chars();
     let valid_start = chars.next().is_some_and(|c| c.is_alphabetic() || c == '_');
     let valid_rest = chars.all(|c| c.is_alphanumeric() || c == '_');
@@ -809,6 +909,18 @@ mod tests {
         let p = root.join(rel);
         fs::create_dir_all(p.parent().unwrap()).unwrap();
         fs::write(p, "").unwrap();
+    }
+
+    #[test]
+    fn globs_match_names_and_folders() {
+        assert!(glob_match("src/*.cpp", "src/a.cpp"));
+        assert!(!glob_match("src/*.cpp", "src/x/a.cpp"));
+        assert!(glob_match("src/**/*.cpp", "src/a.cpp"));
+        assert!(glob_match("src/**/*.cpp", "src/x/y/a.cpp"));
+        assert!(glob_match("./lib/?.h", "lib/a.h"));
+        assert!(!glob_match("lib/?.h", "lib/ab.h"));
+        assert!(glob_match("**", "a/b/c"));
+        assert!(!glob_match("src/*.c", "src/a.cpp"));
     }
 
     #[test]

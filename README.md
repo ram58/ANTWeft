@@ -215,7 +215,7 @@ Two flags work with any command:
   - **Memory:** strings and bytes are copied into Go memory, so Go code may keep them.
   - **Cancelling:** a function whose first parameter is a `ctx context.Context` is awaitable, and Python doesn't
     pass the context: `await waiter.Wait(500)`. Cancelling the asyncio task (`task.cancel()`, a timeout) cancels
-    that context, so the Go code sees `ctx.Done()`. Methods taking a context don't cross yet.
+    that context, so the Go code sees `ctx.Done()`. Methods work the same way: `await timer.Sleep(500)`.
 
 ### Types
 
@@ -229,7 +229,7 @@ Two flags work with any command:
 | `list[T]` (any sequence in; a `list` out) | `Vec<T>`, `&[T]`, nested to any depth (`Vec<Vec<String>>`) | `const T *xs, size_t n` for a number type `T`; a returned `T *` with a last `size_t *out_len` parameter | slices |
 | `T \| None` | `Option<T>` (also `Option<&str>`, `Option<&[T]>`), both directions | a returned `char *` that may be `NULL` | pointers |
 | an `enum.IntEnum` (`fast.Color`) | a `pub enum` without data (`enum Color { Red, Green = 5 }`) | `enum` / `typedef enum` | `type X int` with constants |
-| a frozen dataclass (`fast.Point`) | a `pub struct` with named `pub` fields (by value, `&Point`, in lists and options) | `struct` / `typedef struct` of numbers, `bool`, enums, other structs, unions and fixed-size arrays (by value, `const Point *`, a returned `Point *` as `Point \| None`) | structs with exported fields |
+| a frozen dataclass (`fast.Point`) | a `pub struct` with named `pub` fields, fixed-size arrays of numbers among them (by value, `&Point`, in lists and options) | `struct` / `typedef struct` of numbers, `bool`, enums, other structs, unions and fixed-size arrays (by value, `const Point *`, a returned `Point *` as `Point \| None`) | structs with exported fields (fixed-size arrays of numbers too) |
 | `dict[K, V]` / `set[T]` | `HashMap`, `BTreeMap` / `HashSet`, `BTreeSet` | | `map[K]V` / `map[T]struct{}` |
 | a class (`fast.Counter`) | a `pub struct` with a private field and an `impl` with `pub fn`s; or a `*mut T` with an `extern "C"` free function | a type with `x_new(...)` and `x_free(T *)`, and `x_*` functions taking `T *` / `const T *` first | types with methods |
 | raises `antweft.NativeError` | `Result<T, E>` (the error's `Display` text becomes the message) | `int` return marked `/* antweft: status */` (nonzero raises) | `(T, error)` / `error` |
@@ -254,8 +254,11 @@ Two flags work with any command:
 - **Structs** become frozen dataclasses (`from fast import Point`): `Point(3.0, 4.0)`, `==`, `repr`, `hash`,
   `dataclasses.replace`, pattern matching, `copy` and `pickle` all work.
   - Errors name the exact field, e.g. `area() argument 'shape.points[2].x' must be float, not str`.
-  - **Fixed-size array fields** (`PriceLevel bids[8]`, `uint8_t tag[4]`) are lists of exactly that many items;
-    another length raises `TypeError`.
+  - **Fixed-size array fields** (`PriceLevel bids[8]`, `uint8_t tag[4]` in C, `[f32; 3]` in Rust, `[3]float32` in
+    Go) are lists of exactly that many items; another length raises `TypeError`.
+  - **Arrays of two or more dimensions** (`float m[4][4]`, `[[f32; 4]; 4]`, `[4][4]float32`) are NumPy arrays of that
+    shape, copied both ways; going in, the item type and shape are checked like any array argument. A record holding
+    one compares by value (`numpy.array_equal`) and isn't hashable, since arrays aren't.
   - **Unions** (`union { ... } payload`) are classes whose members are all `T | None`. From C, every member is read
     from the same bytes, and the union goes back to C byte for byte. From Python, set exactly one member. A struct or
     union defined inside a field is named after its place (`OrderPayload_limit`).
@@ -306,7 +309,11 @@ installed). [examples/08-ml-pipeline](examples/08-ml-pipeline) uses all three ki
 - **Methods:** class methods take and return arrays as functions do, in every language.
 - **GPUs:** a tensor on a GPU (CUDA, ROCm, Metal) is refused with a message naming its device: pass a CPU copy
   (`t.cpu()`).
-- **Not yet:** arrays in records, in callbacks (Rust says so in `check`; use a `Vec`), and in Wasm.
+- **Records:** a fixed-size array field of two or more dimensions is a NumPy array (see "Data in more detail").
+- **Callbacks:** a Rust callback taking a view (`impl Fn(ArrayView2<f32>)`) gets a NumPy array, a copy it may keep.
+  A C callback's `const float *p, size_t n` pair is a list, as for a C function, and a Go callback's slice is a list.
+- **Not yet:** callbacks returning arrays (return a `Vec` or list), callbacks writing into an array, and arrays in
+  Wasm.
 
 ### C outputs
 
@@ -342,6 +349,8 @@ A type with methods stays on the native side, and Python holds it as a class.
 A function can take a Python callable, `fast.apply(xs, lambda x: x * 2)`, and call it, also from threads it starts.
 - **For the call only:** Rust `impl Fn`, C function pointers with `void *ctx` (Python passes only the function) and
   Go `func` parameters.
+- **What a callback receives:** numbers, `bool`, strings, enums and records, and lists (in C, a `const T *p, size_t
+  n` pair). A Rust callback taking an `ndarray` view gets a NumPy array.
 - **Plain C callbacks** (no context, e.g. `typedef void (*hook)(int)`, or Rust's `extern "C" fn`) take a callable or
   `None`. Up to 64 calls can use one at once.
   - **Kept callbacks:** when C stores the callback in a global (`g_hook = h;`), Antweft keeps it alive until it's
@@ -468,8 +477,19 @@ vision/
 
 `import vision` then has the functions every header under `include/` declares (inside `extern "C"` for C++) and its
 classes. All the sources compile with `include/` on the include path and link into one library, so they can call each
-other freely. `antweft check` shows it as `vision/ (library: 2 sources, 2 headers) → import vision`, and eject builds it
-the same way (setup.py, CMake, Bazel). Not yet: Wasm.
+other freely. `antweft check` shows it as `vision/ (library: 2 sources, 2 headers) → import vision`, eject builds it
+the same way (setup.py, CMake, Bazel), and `--wasm` builds it with zig.
+
+**Another layout:** name the library's files in `antweft.toml`, and it's one module the same way:
+
+```toml
+[c.modules.engine]                                   # import engine
+sources = ["third_party/engine/src/**/*.cpp"]        # globs: `*` in a name, `**` for any folders
+api = ["third_party/engine/include/engine/*.hpp"]    # the headers Python sees
+include-dirs = ["third_party/engine/include"]        # default: the api headers' folders
+```
+
+Its files are then no longer modules of their own. A glob that matches nothing stops the run and names the line.
 
 ### System libraries for C and C++
 
@@ -641,7 +661,9 @@ with the same name, functions, records and enums, so the same `main.py` runs eit
 - **Go:** a Go file (Go 1.24 or newer) is built by Go itself as a WASI module; its functions taking and returning
   numbers, `bool` and strings cross, and a panic raises `antweft.GoPanic`. Go module folders, cgo and dependencies
   stay native-only for now.
-- **Not yet:** Rust `async fn`s, dicts and sets.
+- **Library folders** and `[c.modules]` libraries build too: zig compiles every source.
+- **Not yet:** Rust `async fn`s and Go functions taking a context, dicts and sets, NumPy arrays, and records with
+  fixed-size array fields.
 - **Speed:** a call into Wasm costs about 15 µs, against tens of nanoseconds natively, so batch the work.
 
 ## 9. Using Antweft in CI and production
@@ -696,6 +718,10 @@ exclude = ["vendor/", "tools/gen.rs"]   # files and folders to leave out
 pkg-config = ["zlib"]
 libraries = ["m"]
 
+[c.modules.engine]              # a C or C++ library in its own layout; see "C and C++ libraries of many files"
+sources = ["third_party/engine/src/**/*.cpp"]
+api = ["third_party/engine/include/engine/*.hpp"]
+
 [functions]
 "mathx.checksum" = { gil = "release" }  # or "keep": overrides the GIL policy
 "fast.debug_dump" = { skip = true }     # not exposed to Python
@@ -724,9 +750,13 @@ The same settings as environment variables win over the file:
 - **File names:** a file whose name isn't a valid Python module name, is a Python keyword, or matches a standard
   library module (`json.rs`, `math.c`) is skipped with a note and a suggested new name. So is a file hidden by a
   `.py` file of the same name.
-- **C++:** a C++ file needs a header (a library folder needs its `include/`). Library folders aren't built for Wasm
-  yet. Not yet crossing: returned pointers or references to classes, `std::` types other than strings, vectors,
-  and maps, and overloads after the first. In Wasm, C++ outputs and class parameters don't cross yet.
+- **C++:** a C++ file needs a header (a library folder needs its `include/`, or a `[c.modules]` table). Not yet
+  crossing: returned pointers or references to classes, `std::` types other than strings, vectors, and maps, and
+  overloads after the first. In Wasm, C++ outputs and class parameters don't cross yet.
+- **Arrays:** CPU memory only: a GPU tensor is refused, so pass `t.cpu()`. Callbacks can't return arrays or write into
+  them, and arrays don't cross into Wasm yet.
+- **Wasm:** a narrower set of types than native code (see "Running as Wasm"); system libraries, Go module folders,
+  cgo and Go dependencies stay native-only.
 - **Crate folders:** their own `[profile]` and `[patch]` sections don't apply.
 - **Dependencies:** the exact versions live in `antweft.lock`. Without a lock, `antweft clean` forgets which versions
   were picked (versions you wrote down are kept).
@@ -735,6 +765,8 @@ The same settings as environment variables win over the file:
 - **Packages:** wheels only, no single-file executable; a wheel is built on the platform it's for (`--ci` does that
   for you on GitHub).
 - **Windows:** `--sanitize` isn't available. Callbacks cost more there (within 2.5x of PyO3, against 2x elsewhere).
+  The first run without Visual Studio takes 1–4 minutes (zig builds its Windows C runtime once; see
+  [First run](#7-first-run-by-platform)).
 - **Memory on Linux with many threads:** glibc gives each thread its own memory pool and keeps memory freed there,
   so a program whose native code keeps starting threads can grow without leaking. If yours does, start it with
   `MALLOC_ARENA_MAX=2`; it's a standard glibc setting and costs little.

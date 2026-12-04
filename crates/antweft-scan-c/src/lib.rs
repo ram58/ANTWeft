@@ -639,6 +639,7 @@ impl CTypes {
                         },
                     };
                     let mut len = None;
+                    let mut shape = Vec::new();
                     let ty = if fty.pointers > 0 {
                         Err(format!(
                             "field `{fname}` is a pointer (`{shown}`); pointer fields aren't carried, since who frees them is unclear"
@@ -658,9 +659,39 @@ impl CTypes {
                                     "field `{fname}` is an array whose size `[{size}]` isn't a number Antweft can read"
                                 )),
                             },
-                            _ => Err(format!(
-                                "field `{fname}` is a multi-dimensional array; only one dimension is carried"
-                            )),
+                            // Two or more dimensions of numbers: a NumPy array of that shape.
+                            sizes => {
+                                // The declarator holds the last size outermost, so they're read last first.
+                                let dims: Option<Vec<usize>> = sizes
+                                    .iter()
+                                    .rev()
+                                    .map(|s| array_size(s).filter(|n| *n > 0))
+                                    .collect();
+                                match (dims, element()) {
+                                    (_, Err(why)) => Err(why),
+                                    (None, _) => Err(format!(
+                                        "field `{fname}` is an array whose sizes `{shown}` aren't numbers Antweft can read"
+                                    )),
+                                    (Some(d), Ok(item))
+                                        if matches!(
+                                            item,
+                                            Type::Int { .. } | Type::Float { .. } | Type::Bool
+                                        ) && d.len() <= antweft_core::MAX_DIMS =>
+                                    {
+                                        let ndim = d.len() as u8;
+                                        shape = d;
+                                        Ok(Type::Array {
+                                            item: Box::new(item),
+                                            ndim: Some(ndim),
+                                            mutable: false,
+                                        })
+                                    }
+                                    (Some(_), Ok(_)) => Err(format!(
+                                        "field `{fname}` is a multi-dimensional array of `{}`; only arrays of numbers have more than one dimension",
+                                        fty.base
+                                    )),
+                                }
+                            }
                         }
                     } else {
                         element()
@@ -671,6 +702,7 @@ impl CTypes {
                             ty,
                             native: shown,
                             len,
+                            shape,
                         }),
                         Err(why) => {
                             seen.pop();
@@ -968,7 +1000,7 @@ fn c_callback(func: &CFn, types: &CTypes, long_bits: u8, context: bool) -> Resul
         }
         if t.pointers > 0 || t.array {
             return Err(format!(
-                "it {what} `{}`; a callback takes numbers, `bool`, enums, records by value and `const char *`",
+                "it {what} `{}`; a callback takes numbers, `bool`, enums, records by value, `const char *`, and `const T *p, size_t n` pairs",
                 t.spelling()
             ));
         }
@@ -986,11 +1018,38 @@ fn c_callback(func: &CFn, types: &CTypes, long_bits: u8, context: bool) -> Resul
     };
     let mut params = Vec::new();
     let own = func.params.len() - usize::from(context);
-    for p in &func.params[..own] {
+    let mut k = 0;
+    while k < own {
+        let p = &func.params[k];
         if p.func.is_some() {
             return Err("it takes a function pointer".into());
         }
+        // `const T *p, size_t n`: a list of the n items, as for a C function. Its native spelling
+        // is both C types, `const float *, size_t`.
+        let next = func.params[..own].get(k + 1);
+        if p.ty.pointers == 1
+            && p.ty.is_const
+            && !p.ty.array
+            && let Some(n) = next
+            && n.ty.pointers == 0
+            && !n.ty.array
+            && n.name.as_deref().is_some_and(is_length_name)
+            && let Some(Ok(item @ (Type::Int { .. } | Type::Float { .. } | Type::Bool))) =
+                scalar(&p.ty.base, long_bits, &mut Vec::new())
+            && let Some(Ok(Type::Int { .. })) = scalar(&n.ty.base, long_bits, &mut Vec::new())
+        {
+            params.push((
+                Type::List {
+                    item: Box::new(item),
+                    borrowed: true,
+                },
+                format!("{}, {}", p.ty.spelling(), n.ty.spelling()),
+            ));
+            k += 2;
+            continue;
+        }
         params.push((one(&p.ty, "takes")?, p.ty.spelling()));
+        k += 1;
     }
     let result = if func.ret.base == "void" && func.ret.pointers == 0 {
         None
@@ -2469,7 +2528,8 @@ const Point *find(const Box *b) { return 0; }
         let m = scan_src(
             "#include <stdint.h>
 struct named { const char *name; };
-struct grid { double cells[2][2]; };
+struct pt { int x; };
+struct grid { struct pt cells[2][2]; };
 struct vt { int (*run)(int); int (*stop)(void); };
 struct node { struct node *next; };
 enum weird { A = 1 << 2 };
@@ -2491,7 +2551,13 @@ struct vt j(void) { struct vt v = {0}; return v; }
             "{}",
             skip(&m, "a")
         );
-        assert!(skip(&m, "b").contains("field `cells` is a multi-dimensional array"));
+        assert!(
+            skip(&m, "b").contains(
+                "field `cells` is a multi-dimensional array of `struct pt`; only arrays of numbers"
+            ),
+            "{}",
+            skip(&m, "b")
+        );
         assert!(
             skip(&m, "j").contains("holds function pointers (`run`, `stop`) Python can't call"),
             "{}",

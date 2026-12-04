@@ -180,9 +180,14 @@ pub(crate) fn needs_free(t: &Type) -> bool {
     match t {
         Type::String | Type::Bytes | Type::List { .. } | Type::Map { .. } | Type::Set { .. } => true,
         Type::Option { some } => needs_free(some),
-        Type::Record(r) => r.fields.iter().any(|f| needs_free(&f.ty)),
+        Type::Record(r) => r.fields.iter().any(field_needs_free),
         _ => false,
     }
+}
+
+/// Does a returned record's field hold memory to free? A fixed-size array is inline in the record.
+pub(crate) fn field_needs_free(f: &antweft_core::Field) -> bool {
+    f.len.is_none() && f.shape.is_empty() && needs_free(&f.ty)
 }
 
 /// Names Cargo refuses for a package (Rust keywords) or that would shadow a standard crate.

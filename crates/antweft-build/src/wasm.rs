@@ -257,15 +257,8 @@ pub fn build_wasm(
     let mut c_rust: Vec<Module> = Vec::new();
     for m in &c_modules {
         let names = Names::new(&m.name).expect("checked by the caller");
-        refuse_system_libraries(root, &m.path)?;
-        if let Some(l) = &m.c_lib {
-            let dir = antweft_core::project::display(&l.dir);
-            return Err(BuildError::new(
-                format!("`{dir}/` is a C or C++ library folder, which Antweft can't build for Wasm yet"),
-                dir,
-                "run it without --wasm, or exclude the folder for the Wasm run (antweft.toml's `exclude`)",
-            ));
-        }
+        let sources = crate::c::module_sources(m);
+        refuse_system_libraries(root, &m.path, &sources)?;
         let Some(zig) = zig else {
             return Err(BuildError::new(
                 "C files need zig to build for Wasm",
@@ -288,24 +281,32 @@ pub fn build_wasm(
         let mut symbols: Vec<String> = m.functions.iter().map(sym).collect();
         // A C++ file's classes: their generated extern "C" functions, built without exceptions.
         let mut extra = Vec::new();
-        if crate::c::is_cpp(&m.path)
-            && let Some(header) = crate::c::cpp_header(root, &m.path)
-            && let Ok(text) = std::fs::read_to_string(root.join(&header))
-            && crate::cpp::needs_wrappers(&crate::cpp::classes(&text))
-        {
-            // A single C++ file (library folders don't build for Wasm): its free functions cross.
-            let header = root.join(header);
-            let classes = crate::cpp::classes(&text);
-            let wrappers = dir.join("classes.cpp");
+        // The headers whose classes and free functions cross: a library's API, or the file's own.
+        let headers: Vec<PathBuf> = match &m.c_lib {
+            Some(l) => l.api.clone(),
+            None if crate::c::is_cpp(&m.path) => crate::c::cpp_header(root, &m.path).into_iter().collect(),
+            None => Vec::new(),
+        };
+        for (k, header) in headers.iter().enumerate() {
+            let Ok(text) = std::fs::read_to_string(root.join(header)) else {
+                continue;
+            };
+            let classes = crate::cpp::classes_of(&text, crate::c::free_functions_cross(root, m, header));
+            if !crate::cpp::needs_wrappers(&classes) {
+                continue;
+            }
+            let wrappers = dir.join(format!("classes{k}.cpp"));
             std::fs::create_dir_all(&dir).map_err(|e| BuildError::io(e, &dir))?;
             write_if_changed(
                 &wrappers,
                 &crate::cpp::cpp_wrappers_no_exceptions(
-                    &header.to_string_lossy().replace('\\', "/"),
+                    &root.join(header).to_string_lossy().replace('\\', "/"),
                     &classes,
                 ),
             )?;
             extra.push(wrappers);
+        }
+        if !extra.is_empty() {
             for c in &m.classes {
                 symbols.extend(c.constructor.iter().map(sym));
                 symbols.extend(c.drop.iter().cloned());
@@ -313,7 +314,12 @@ pub fn build_wasm(
                 symbols.extend(c.statics.iter().map(sym));
             }
         }
-        compile_c_for_wasm(root, &m.path, zig, &dir, &lib, &symbols, &extra)?;
+        let include_dirs: Vec<PathBuf> = m
+            .c_lib
+            .as_ref()
+            .map(|l| l.include_dirs.iter().map(|d| root.join(d)).collect())
+            .unwrap_or_default();
+        compile_c_for_wasm(root, &sources, &include_dirs, zig, &dir, &lib, &symbols, &extra)?;
         search.push("-L".into());
         search.push(format!("native={}", dir.display()));
         let user_dir = format!("user-{}", m.name);
@@ -465,8 +471,12 @@ pub fn build_wasm(
 
 /// System libraries are this machine's native code, which Wasm can't link: a file that links one
 /// is refused. Its include folders, defines and compile flags still apply (returned).
-fn refuse_system_libraries(root: &Path, file: &Path) -> Result<antweft_core::config::NativeLibs, BuildError> {
-    let sys = crate::syslibs::wanted(root, file);
+fn refuse_system_libraries(
+    root: &Path,
+    file: &Path,
+    sources: &[PathBuf],
+) -> Result<antweft_core::config::NativeLibs, BuildError> {
+    let sys = crate::syslibs::wanted_by(root, sources);
     let linked: Vec<&String> = sys.pkg_config.iter().chain(&sys.libraries).collect();
     if !linked.is_empty() || !sys.library_dirs.is_empty() || !sys.ldflags.is_empty() {
         let f = file.display().to_string();
@@ -486,11 +496,13 @@ fn refuse_system_libraries(root: &Path, file: &Path) -> Result<antweft_core::con
     Ok(sys)
 }
 
-/// A C file as a static library of Wasm code (`dir/lib<lib>.a`), compiled by zig for WASI.
-/// Each of `symbols` is renamed `antweft_c_<name>`.
+/// A C file (or a library's sources) as a static library of Wasm code (`dir/lib<lib>.a`),
+/// compiled by zig for WASI. Each of `symbols` is renamed `antweft_c_<name>`.
+#[allow(clippy::too_many_arguments)]
 fn compile_c_for_wasm(
     root: &Path,
-    file: &Path,
+    sources: &[PathBuf],
+    include_dirs: &[PathBuf],
     zig: &[String],
     dir: &Path,
     lib: &str,
@@ -498,42 +510,69 @@ fn compile_c_for_wasm(
     extra: &[PathBuf],
 ) -> Result<(), BuildError> {
     std::fs::create_dir_all(dir).map_err(|e| BuildError::io(e, dir))?;
-    let sys = refuse_system_libraries(root, file)?;
+    let sys = crate::syslibs::wanted_by(root, sources);
     let sys_compile = crate::syslibs::flags(root, &sys)?.compile;
-    let source = root.join(file);
-    let obj = dir.join(format!("{lib}.o"));
+    let first = sources[0].clone();
     let archive = dir.join(format!("lib{lib}.a"));
     let renames: Vec<String> = symbols.iter().map(|n| format!("-D{n}=antweft_c_{n}")).collect();
-    let cpp = crate::c::is_cpp(file);
-    // libc++ for WASI is built without exceptions, so C++ is too.
-    let std = if cpp {
-        let text = std::fs::read_to_string(&source).unwrap_or_default();
-        vec![
-            format!("-std={}", crate::c::cpp_std(&text)),
-            "-fno-exceptions".into(),
-        ]
-    } else {
-        Vec::new()
-    };
+    // libc++ for WASI is built without exceptions, so C++ is too. The standard is the first C++
+    // source's choice.
+    let cpp_std = sources
+        .iter()
+        .find(|s| crate::c::is_cpp(s))
+        .map(|s| crate::c::cpp_std(&std::fs::read_to_string(root.join(s)).unwrap_or_default()))
+        .unwrap_or_else(|| "c++20".into());
+    let cpp_flags = vec![format!("-std={cpp_std}"), "-fno-exceptions".to_string()];
+    // Each file's own folder, then the library's include folders.
+    let mut includes: Vec<String> = Vec::new();
+    for d in sources
+        .iter()
+        .map(|s| {
+            root.join(s)
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| root.to_path_buf())
+        })
+        .chain(include_dirs.iter().cloned())
+    {
+        let flag = format!("-I{}", d.to_string_lossy());
+        if !includes.contains(&flag) {
+            includes.push(flag);
+        }
+    }
     // The flags are part of what's built: a function added or removed rebuilds it.
     let stamp = dir.join("flags");
     let flags = renames
         .iter()
-        .chain(&std)
+        .chain(&cpp_flags)
         .chain(&sys_compile)
+        .chain(&includes)
         .cloned()
         .collect::<Vec<_>>()
         .join("\n");
-    let mut inputs: Vec<&Path> = vec![&source];
-    inputs.extend(extra.iter().map(PathBuf::as_path));
+    let all: Vec<PathBuf> = sources
+        .iter()
+        .map(|s| root.join(s))
+        .chain(extra.iter().cloned())
+        .collect();
+    let mut inputs: Vec<&Path> = all.iter().map(PathBuf::as_path).collect();
+    // A library's headers too.
+    let headers: Vec<PathBuf> = include_dirs
+        .iter()
+        .flat_map(|d| {
+            std::fs::read_dir(d)
+                .into_iter()
+                .flatten()
+                .filter_map(Result::ok)
+                .map(|e| e.path())
+        })
+        .filter(|p| p.is_file())
+        .collect();
+    inputs.extend(headers.iter().map(PathBuf::as_path));
     if crate::newer_than(&archive, &inputs) && std::fs::read_to_string(&stamp).is_ok_and(|t| t == flags) {
         return Ok(());
     }
-    let include = source
-        .parent()
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| root.to_path_buf());
-    let run = |args: &[String], what: &str| -> Result<(), BuildError> {
+    let run = |args: &[String], what: &str, file: &Path| -> Result<(), BuildError> {
         let out = Command::new(&zig[0])
             .args(&zig[1..])
             .args(args)
@@ -549,7 +588,7 @@ fn compile_c_for_wasm(
         if out.status.success() {
             return Ok(());
         }
-        let f = file.display().to_string();
+        let f = file.strip_prefix(root).unwrap_or(file).display().to_string();
         let mut e = BuildError::new(
             format!("`{f}` doesn't compile for Wasm"),
             f,
@@ -559,14 +598,11 @@ fn compile_c_for_wasm(
         Err(e)
     };
     let s = |p: &Path| p.to_string_lossy().into_owned();
-    // The file, and any generated C++ beside it (a C++ file's class wrappers), into one archive.
+    // The sources, and any generated C++ beside them (class wrappers), into one archive.
     let mut objs = Vec::new();
-    for (k, src) in std::iter::once(&source).chain(extra).enumerate() {
-        let o = if k == 0 {
-            obj.clone()
-        } else {
-            dir.join(format!("{lib}_{k}.o"))
-        };
+    for (k, src) in all.iter().enumerate() {
+        let o = dir.join(format!("{lib}_{k}.o"));
+        let cpp = crate::c::is_cpp(src);
         run(
             &[
                 if cpp { "c++".into() } else { "cc".into() },
@@ -574,15 +610,16 @@ fn compile_c_for_wasm(
                 "wasm32-wasi".into(),
                 "-O2".into(),
                 "-c".into(),
-                format!("-I{}", s(&include)),
             ]
             .into_iter()
-            .chain(std.iter().cloned())
+            .chain(includes.iter().cloned())
+            .chain(if cpp { cpp_flags.clone() } else { Vec::new() })
             .chain(sys_compile.iter().cloned())
             .chain(renames.iter().cloned())
             .chain([s(src), "-o".into(), s(&o)])
             .collect::<Vec<_>>(),
             "compiling C for Wasm",
+            src,
         )?;
         objs.push(s(&o));
     }
@@ -593,6 +630,7 @@ fn compile_c_for_wasm(
             .chain(objs)
             .collect::<Vec<_>>(),
         "archiving C for Wasm",
+        &root.join(&first),
     )?;
     write_if_changed(&stamp, &flags)
 }

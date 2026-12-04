@@ -433,7 +433,17 @@ impl<'a> Gen<'a> {
                     let fields: String = r
                         .fields
                         .iter()
-                        .map(|f| format!(" {} f_{};", self.ct(&f.ty), f.name))
+                        .map(|f| match (&f.ty, f.len) {
+                            // A fixed-size array, inline as in the C extension's struct.
+                            (Type::List { item, .. }, Some(n)) => {
+                                format!(" {} f_{}[{n}];", self.ct(item), f.name)
+                            }
+                            (Type::Array { item, .. }, None) if !f.shape.is_empty() => {
+                                let dims: String = f.shape.iter().map(|d| format!("[{d}]")).collect();
+                                format!(" {} f_{}{dims};", self.ct(item), f.name)
+                            }
+                            _ => format!(" {} f_{};", self.ct(&f.ty), f.name),
+                        })
                         .collect();
                     let _ = writeln!(self.typedefs, "typedef struct {{{fields} }} {};", self.ct(t));
                 }
@@ -811,7 +821,12 @@ impl<'a> Gen<'a> {
             Type::Record(r) => {
                 let mut fields = String::new();
                 for f in &r.fields {
-                    let conv = self.go_in(&f.ty, &f.native, &format!("r.f_{}", f.name));
+                    // A fixed-size array: the same bytes, read as the Go array.
+                    let conv = if f.len.is_some() || !f.shape.is_empty() {
+                        format!("*(*{})(unsafe.Pointer(&r.f_{}))", f.native, f.name)
+                    } else {
+                        self.go_in(&f.ty, &f.native, &format!("r.f_{}", f.name))
+                    };
                     let _ = writeln!(fields, "\t\t{}: {conv},", f.name);
                 }
                 format!("func {name}(r C.{ct}) {go} {{\n\treturn {go}{{\n{fields}\t}}\n}}\n")
@@ -885,11 +900,23 @@ impl<'a> Gen<'a> {
             }
             Type::Record(r) => {
                 let mut fields = String::new();
+                let mut arrays = String::new();
                 for f in &r.fields {
+                    // A fixed-size array: the Go array's bytes, written into the struct's.
+                    if f.len.is_some() || !f.shape.is_empty() {
+                        let _ = writeln!(
+                            arrays,
+                            "\t*(*{})(unsafe.Pointer(&out.f_{})) = v.{}",
+                            f.native, f.name, f.name
+                        );
+                        continue;
+                    }
                     let conv = self.go_out(&f.ty, &f.native, &format!("v.{}", f.name));
                     let _ = writeln!(fields, "\t\tf_{}: {conv},", f.name);
                 }
-                format!("func {name}(v {go}) C.{ct} {{\n\treturn C.{ct}{{\n{fields}\t}}\n}}\n")
+                format!(
+                    "func {name}(v {go}) C.{ct} {{\n\tout := C.{ct}{{\n{fields}\t}}\n{arrays}\treturn out\n}}\n"
+                )
             }
             Type::Map { key, value } => {
                 let (kn, vn) = map_parts(native);
@@ -950,7 +977,7 @@ impl<'a> Gen<'a> {
             Type::Record(r) => r
                 .fields
                 .iter()
-                .filter(|f| needs_free(&f.ty))
+                .filter(|f| crate::field_needs_free(f))
                 .map(|f| self.free_at(&f.ty, &format!("{v}.f_{}", f.name), depth + 1))
                 .collect::<Vec<_>>()
                 .join("\n\t"),

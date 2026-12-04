@@ -1506,7 +1506,11 @@ fn go_contexts_cancel_with_their_task() {
                  func Wait(ctx context.Context, ms int64) (int64, error) {\n\
                  \tselect {\n\tcase <-time.After(time.Duration(ms) * time.Millisecond):\n\t\treturn ms, nil\n\
                  \tcase <-ctx.Done():\n\t\tstopped.Add(1)\n\t\treturn 0, ctx.Err()\n\t}\n}\n\n\
-                 // Stopped is how many waits were cancelled.\nfunc Stopped() int64 { return stopped.Load() }\n",
+                 // Stopped is how many waits were cancelled.\nfunc Stopped() int64 { return stopped.Load() }\n\n\
+                 // Timer counts its waits.\ntype Timer struct{ waits int64 }\n\nfunc NewTimer() *Timer { return &Timer{} }\n\n\
+                 // Sleep waits ms milliseconds, or until the context is cancelled.\n\
+                 func (t *Timer) Sleep(ctx context.Context, ms int64) (int64, error) {\n\tt.waits++\n\treturn Wait(ctx, ms)\n}\n\n\
+                 // Waits is how many times it slept.\nfunc (t *Timer) Waits() int64 { return t.waits }\n",
             ),
             (
                 "main.py",
@@ -1514,16 +1518,25 @@ fn go_contexts_cancel_with_their_task() {
                  \x20   t = time.perf_counter()\n    task = asyncio.create_task(waiter.Wait(10000))\n    await asyncio.sleep(0.1)\n    task.cancel()\n\
                  \x20   try:\n        await task\n    except asyncio.CancelledError:\n        print('cancelled')\n\
                  \x20   for _ in range(200):\n        if waiter.Stopped() == 1:\n            break\n        await asyncio.sleep(0.01)\n\
-                 \x20   print(waiter.Stopped(), time.perf_counter() - t < 5)\n\n\
+                 \x20   print(waiter.Stopped(), time.perf_counter() - t < 5)\n\
+                 \x20   tm = waiter.Timer()\n    print(await tm.Sleep(10))\n\
+                 \x20   task = asyncio.create_task(tm.Sleep(10000))\n    await asyncio.sleep(0.1)\n    task.cancel()\n\
+                 \x20   try:\n        await task\n    except asyncio.CancelledError:\n        print('method cancelled')\n\
+                 \x20   for _ in range(200):\n        if waiter.Stopped() == 2:\n            break\n        await asyncio.sleep(0.01)\n\
+                 \x20   print(waiter.Stopped(), tm.Waits(), inspect.iscoroutinefunction(waiter.Timer.Sleep))\n\n\
                  print(inspect.iscoroutinefunction(waiter.Wait))\nasyncio.run(main())\n",
             ),
         ],
     );
     let (code, text) = run_in(&dir, &["run", "main.py"], &[]);
     assert_eq!(code, Some(0), "{text}");
-    assert!(text.contains("True\n10\ncancelled\n1 True"), "{text}");
+    assert!(
+        text.contains("True\n10\ncancelled\n1 True\n10\nmethod cancelled\n2 2 True"),
+        "{text}"
+    );
     let stub = std::fs::read_to_string(dir.join("typings/waiter.pyi")).unwrap();
     assert!(stub.contains("async def Wait(ms: int) -> int:"), "{stub}");
+    assert!(stub.contains("async def Sleep(self, ms: int) -> int:"), "{stub}");
     let (_, check) = run_in(&dir, &["check"], &[]);
     assert!(check.contains("Wait(ms: int) -> int"), "{check}");
 }
@@ -1897,7 +1910,7 @@ fn arrays_in_methods_in_every_language() {
         &[
             (
                 "img.rs",
-                "//! ```cargo\n//! [dependencies]\n//! ndarray = \"0.16\"\n//! ```\nuse ndarray::*;\n\npub struct Scaler { k: f32 }\n\nimpl Scaler {\n    pub fn new(k: f32) -> Scaler { Scaler { k } }\n    pub fn apply(&self, x: ArrayView2<f32>) -> Array2<f32> { x.mapv(|v| v * self.k) }\n    pub fn fill(&self, mut out: ArrayViewMut1<f32>) { out.fill(self.k); }\n}\n\npub fn each_row(x: ArrayView2<f32>, f: impl Fn(Vec<f32>) -> f32) -> Vec<f32> {\n    x.rows().into_iter().map(|r| f(r.to_vec())).collect()\n}\n\n\npub fn with_cb(f: impl Fn(ArrayView1<f32>) -> f32) -> f32 {\n    f(ArrayView1::from(&[1.0f32, 2.0][..]))\n}\n",
+                "//! ```cargo\n//! [dependencies]\n//! ndarray = \"0.16\"\n//! ```\nuse ndarray::*;\n\npub struct Scaler { k: f32 }\n\nimpl Scaler {\n    pub fn new(k: f32) -> Scaler { Scaler { k } }\n    pub fn apply(&self, x: ArrayView2<f32>) -> Array2<f32> { x.mapv(|v| v * self.k) }\n    pub fn fill(&self, mut out: ArrayViewMut1<f32>) { out.fill(self.k); }\n}\n\npub fn each_row(x: ArrayView2<f32>, f: impl Fn(Vec<f32>) -> f32) -> Vec<f32> {\n    x.rows().into_iter().map(|r| f(r.to_vec())).collect()\n}\n\n\npub fn with_cb(f: impl Fn(ArrayView1<f32>) -> f32) -> f32 {\n    f(ArrayView1::from(&[1.0f32, 2.0][..]))\n}\n\npub fn with_mut(f: impl Fn(ArrayViewMut1<f32>)) {\n    let mut v = [1.0f32];\n    f(ArrayViewMut1::from(&mut v[..]));\n}\n",
             ),
             (
                 "cls.hpp",
@@ -1914,7 +1927,7 @@ fn arrays_in_methods_in_every_language() {
             ),
             (
                 "main.py",
-                "# /// script\n# dependencies = [\"numpy\"]\n# ///\nimport numpy as np\nfor name, fn in [\n    (\"rust method\", lambda: __import__(\"img\").Scaler(2.0).apply(np.ones((2, 2), np.float32)).tolist()),\n    (\"rust rows\", lambda: __import__(\"img\").each_row(np.ones((2, 3), np.float32), lambda r: sum(r))),\n    (\"cpp method\", lambda: __import__(\"cls\").Norm(2.0).sum(np.arange(3.0))),\n    (\"go method\", lambda: __import__(\"gp\").Acc().Add(np.arange(3.0))),\n    (\"go fn+cb\", lambda: __import__(\"gp\").Each(np.arange(3.0), lambda x: x * 2)),\n    (\"c method\", lambda: __import__(\"cobj\").Counter().add(np.arange(3.0))),\n]:\n    try:\n        print(name, fn())\n    except Exception as e:\n        print(name, \"ERR\", type(e).__name__, e)\n",
+                "# /// script\n# dependencies = [\"numpy\"]\n# ///\nimport numpy as np\nfor name, fn in [\n    (\"rust method\", lambda: __import__(\"img\").Scaler(2.0).apply(np.ones((2, 2), np.float32)).tolist()),\n    (\"rust rows\", lambda: __import__(\"img\").each_row(np.ones((2, 3), np.float32), lambda r: sum(r))),\n    (\"rust cb array\", lambda: __import__(\"img\").with_cb(lambda a: float(a.sum()) * 10)),\n    (\"cpp method\", lambda: __import__(\"cls\").Norm(2.0).sum(np.arange(3.0))),\n    (\"go method\", lambda: __import__(\"gp\").Acc().Add(np.arange(3.0))),\n    (\"go fn+cb\", lambda: __import__(\"gp\").Each(np.arange(3.0), lambda x: x * 2)),\n    (\"c method\", lambda: __import__(\"cobj\").Counter().add(np.arange(3.0))),\n]:\n    try:\n        print(name, fn())\n    except Exception as e:\n        print(name, \"ERR\", type(e).__name__, e)\n",
             ),
         ],
     );
@@ -1923,6 +1936,7 @@ fn arrays_in_methods_in_every_language() {
     for want in [
         "rust method [[2.0, 2.0], [2.0, 2.0]]",
         "rust rows [3.0, 3.0]",
+        "rust cb array 30.0",
         "cpp method 3.0",
         "go method 3.0",
         "go fn+cb 6.0",
@@ -1936,8 +1950,94 @@ fn arrays_in_methods_in_every_language() {
         "{check}"
     );
     assert!(
-        check.contains("an array, which a callback can't receive yet"),
+        check.contains("an array to write into; a callback gets a copy"),
         "{check}"
+    );
+}
+
+/// Fixed-size array fields in records (C, Rust, Go): two or more dimensions are a NumPy array of
+/// that shape, one is a list of that length, both ways; such a record compares by value and
+/// isn't hashable. Callbacks: a Rust one gets a NumPy copy of a view (even a non-contiguous
+/// one), a C one a list for a `const T *p, size_t n` pair.
+#[test]
+fn arrays_in_records_and_callbacks() {
+    let dir = temp_project(
+        "array-records",
+        &[
+            (
+                "crec.c",
+                "#include <stddef.h>\n#include <stdint.h>\ntypedef struct { float m[4][3]; int32_t id; double v[3]; } Mat;\n\
+                 Mat ident(void) { Mat x = {0}; for (int i = 0; i < 3; i++) x.m[i][i] = 1; x.m[3][0] = 7; x.id = 5; x.v[2] = 9; return x; }\n\
+                 double trace(Mat x) { return x.m[0][0] + x.m[1][1] + x.m[2][2] + x.m[3][0] * 100 + x.v[2]; }\n\
+                 typedef double (*row_fn)(const float *row, size_t n, void *ctx);\n\
+                 double rows(row_fn cb, void *ctx) { float r[3] = {1, 2, 3}; return cb(r, 3, ctx) + cb(r + 1, 2, ctx) + cb(NULL, 0, ctx); }\n",
+            ),
+            (
+                "rrec.rs",
+                "//! ```cargo\n//! [dependencies]\n//! ndarray = \"0.16\"\n//! ```\nuse ndarray::{s, Array2, ArrayView1};\n\n\
+                 pub struct Mat { pub m: [[f32; 3]; 4], pub id: i32, pub v: [f64; 3] }\n\n\
+                 pub fn ident() -> Mat { let mut m = [[0.0; 3]; 4]; for i in 0..3 { m[i][i] = 1.0; } m[3][0] = 7.0; Mat { m, id: 5, v: [0.0, 0.0, 9.0] } }\n\
+                 pub fn trace(x: Mat) -> f64 { (x.m[0][0] + x.m[1][1] + x.m[2][2] + x.m[3][0] * 100.0) as f64 + x.v[2] }\n\
+                 pub fn columns(f: impl Fn(ArrayView1<f32>) -> f64) -> f64 {\n    let m = Array2::from_shape_vec((3, 2), vec![1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0]).unwrap();\n    \
+                 f(m.slice(s![.., 0])) + f(m.slice(s![.., 1]))\n}\n",
+            ),
+            (
+                "grec.go",
+                "package grec\n\ntype Mat struct {\n\tM  [4][3]float32\n\tID int32\n\tV  [3]float64\n}\n\n\
+                 func Ident() Mat {\n\tvar m Mat\n\tfor i := 0; i < 3; i++ {\n\t\tm.M[i][i] = 1\n\t}\n\tm.M[3][0] = 7\n\tm.ID = 5\n\tm.V[2] = 9\n\treturn m\n}\n\n\
+                 func Trace(x Mat) float64 {\n\treturn float64(x.M[0][0]+x.M[1][1]+x.M[2][2]+x.M[3][0]*100) + x.V[2]\n}\n",
+            ),
+            (
+                "main.py",
+                "# /// script\n# dependencies = [\"numpy\"]\n# ///\nimport numpy as np, pickle\nimport crec, rrec, grec\n\
+                 for mod, ident, trace, Mat, keys in [\n    (crec, crec.ident, crec.trace, crec.Mat, ('m', 'id', 'v')),\n    \
+                 (rrec, rrec.ident, rrec.trace, rrec.Mat, ('m', 'id', 'v')),\n    (grec, grec.Ident, grec.Trace, grec.Mat, ('M', 'ID', 'V')),\n]:\n    \
+                 m = ident()\n    a, i, v = (getattr(m, k) for k in keys)\n    print(mod.__name__, a.shape, a.dtype, a[3][0], i, v, trace(m))\n    \
+                 m2 = Mat(**{keys[0]: np.full((4, 3), 2, np.float32), keys[1]: 1, keys[2]: [1.0, 2.0, 3.0]})\n    \
+                 print(mod.__name__, trace(m2), m == ident(), m2 == m, pickle.loads(pickle.dumps(m)) == m)\n    \
+                 try:\n        hash(m)\n    except TypeError:\n        print(mod.__name__, 'unhashable')\n    \
+                 for bad in ({keys[0]: np.zeros((3, 3), np.float32), keys[1]: 1, keys[2]: [1.0, 2.0, 3.0]}, {keys[0]: a, keys[1]: 1, keys[2]: [1.0]}):\n        \
+                 try:\n            trace(Mat(**bad))\n        except (TypeError, ValueError) as e:\n            print(mod.__name__, type(e).__name__, e)\n\
+                 print('c rows', crec.rows(lambda r: (print(r), sum(r))[1]))\n\
+                 kept = []\nprint('rust columns', rrec.columns(lambda c: (kept.append(c), float(c.sum()))[1]), kept[0].tolist(), kept[0].dtype)\n",
+            ),
+        ],
+    );
+    let (code, text) = run_in(&dir, &["run", "--yes", "main.py"], &[]);
+    assert_eq!(code, Some(0), "{text}");
+    for (m, x, y) in [("crec", "x", "v"), ("rrec", "x", "v"), ("grec", "x", "V")] {
+        for want in [
+            format!("{m} (4, 3) float32 7.0 5 [0.0, 0.0, 9.0] 712.0"),
+            format!("{m} 209.0 True False True"),
+            format!("{m} unhashable"),
+            format!(
+                "{m} ValueError trace() argument '{x}.{}' has 3 along axis 0; it needs 4",
+                if m == "grec" { "M" } else { "m" }
+            ),
+            format!("{m} TypeError trace() argument '{x}.{y}' must have 3 items, not 1"),
+        ] {
+            let want = want.replace("trace()", if m == "grec" { "Trace()" } else { "trace()" });
+            assert!(text.contains(&want), "missing {want:?} in:\n{text}");
+        }
+    }
+    for want in [
+        "[1.0, 2.0, 3.0]\n[2.0, 3.0]\n[]\nc rows 11.0",
+        "rust columns 21.0 [1.0, 3.0, 5.0] float32",
+    ] {
+        assert!(text.contains(want), "missing {want:?} in:\n{text}");
+    }
+    let (_, check) = run_in(&dir, &["check"], &[]);
+    for want in [
+        "record Mat(m: NDArray[float32], id: int, v: list[float])",
+        "rows(cb: Callable[[list[float]], float]) -> float",
+    ] {
+        assert!(check.contains(want), "missing {want:?} in:\n{check}");
+    }
+    let stub = std::fs::read_to_string(dir.join("typings/rrec.pyi")).unwrap();
+    assert!(stub.contains("    m: npt.NDArray[numpy.float32]"), "{stub}");
+    assert!(
+        stub.contains("def columns(f: Callable[[npt.NDArray[numpy.float32]], float]) -> float:"),
+        "{stub}"
     );
 }
 
@@ -2211,7 +2311,8 @@ fn c_files_use_system_libraries() {
 
 /// A library folder (`include/` with the API, sources beside it) is one module named after the
 /// folder: a C++ class and free functions split across two .cpp files, a C library of three .c
-/// files; their tests/ and examples/ (each with a `main`) are left out. `check` shows the API.
+/// files; their tests/ and examples/ (each with a `main`) are left out. `check` shows the API,
+/// and both build for Wasm too.
 #[test]
 fn library_folders_are_one_module() {
     let dir = temp_project(
@@ -2279,12 +2380,10 @@ fn library_folders_are_one_module() {
         out.contains("vision/ (library: 2 sources, 2 headers) → import vision"),
         "{out}"
     );
+    // The same libraries built for Wasm (zig compiles every source).
     let (code, out) = run_in(&dir, &["run", "--wasm", "--yes", "main.py"], &[]);
-    assert_ne!(code, Some(0), "{out}");
-    assert!(
-        out.contains("library folder, which Antweft can't build for Wasm yet"),
-        "{out}"
-    );
+    assert_eq!(code, Some(0), "{out}");
+    assert!(out.lines().any(|l| l == "6.0 24.0 21 6 20"), "{out}");
     // An edit to one source rebuilds the module.
     std::fs::write(
         dir.join("clib/src/mul.c"),
@@ -2294,4 +2393,67 @@ fn library_folders_are_one_module() {
     let (code, out) = run_in(&dir, &["run", "main.py"], &[]);
     assert_eq!(code, Some(0), "{out}");
     assert!(out.lines().any(|l| l == "6.0 24.0 21 6 200"), "{out}");
+}
+
+/// `[c.modules.<name>]` in antweft.toml: a C++ library in its own layout (headers in
+/// `headers/`, sources in nested folders) is one module, natively and for Wasm; its files
+/// aren't modules of their own. A glob matching nothing names its line.
+#[test]
+fn configured_c_libraries_are_one_module() {
+    let dir = temp_project(
+        "c-modules-table",
+        &[
+            (
+                "third_party/eng/headers/eng/eng.hpp",
+                "#pragma once\n#include <cstdint>\nnamespace eng {\nclass Acc {\npublic:\n    explicit Acc(int64_t start);\n    \
+                 void add(int64_t x);\n    int64_t total() const;\nprivate:\n    int64_t t_;\n};\nint64_t twice(int64_t x);\n}\n",
+            ),
+            (
+                "third_party/eng/src/core/acc.cpp",
+                "#include \"eng/eng.hpp\"\nnamespace eng {\nAcc::Acc(int64_t s) : t_(s) {}\nvoid Acc::add(int64_t x) { t_ += x; }\n\
+                 int64_t Acc::total() const { return t_; }\n}\n",
+            ),
+            (
+                "third_party/eng/src/twice.cpp",
+                "#include \"eng/eng.hpp\"\nnamespace eng { int64_t twice(int64_t x) { return 2 * x; } }\n",
+            ),
+            (
+                "antweft.toml",
+                "[c.modules.engine]\nsources = [\"third_party/eng/src/**/*.cpp\"]\n\
+                 api = [\"third_party/eng/headers/eng/*.hpp\"]\ninclude-dirs = [\"third_party/eng/headers\"]\n",
+            ),
+            (
+                "main.py",
+                "import engine\na = engine.Acc(5)\na.add(7)\nprint(a.total(), engine.twice(21))\n",
+            ),
+        ],
+    );
+    let (code, out) = run_in(&dir, &["check"], &[]);
+    assert_eq!(code, Some(0), "{out}");
+    assert!(
+        out.contains("(library: 2 sources, 1 headers) → import engine"),
+        "{out}"
+    );
+    assert!(
+        !out.contains("import acc") && !out.contains("import twice"),
+        "{out}"
+    );
+    let (code, out) = run_in(&dir, &["run", "main.py"], &[]);
+    assert_eq!(code, Some(0), "{out}");
+    assert!(out.lines().any(|l| l == "12 42"), "{out}");
+    let (code, out) = run_in(&dir, &["run", "--wasm", "--yes", "main.py"], &[]);
+    assert_eq!(code, Some(0), "{out}");
+    assert!(out.lines().any(|l| l == "12 42"), "{out}");
+    std::fs::write(
+        dir.join("antweft.toml"),
+        "\n[c.modules.engine]\nsources = [\"third_party/eng/src/*.c\"]\napi = [\"third_party/eng/headers/eng/*.hpp\"]\n",
+    )
+    .unwrap();
+    let (code, out) = run_in(&dir, &["check"], &[]);
+    assert_eq!(code, Some(1), "{out}");
+    assert!(
+        out.contains("sources `third_party/eng/src/*.c` matches no .c/.cc/.cpp/.cxx file"),
+        "{out}"
+    );
+    assert!(out.contains("antweft.toml:2"), "{out}");
 }

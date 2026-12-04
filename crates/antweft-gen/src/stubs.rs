@@ -58,9 +58,14 @@ pub fn stub(module: &Module) -> String {
         s.push_str("from typing_extensions import Buffer\n");
     }
     let arrays = all.iter().any(|f| {
-        f.params.iter().any(|p| matches!(p.ty, Type::Array { .. }))
-            || matches!(f.result, Some(Type::Array { .. }))
-    });
+        f.params.iter().any(|p| match &p.ty {
+            Type::Array { .. } => true,
+            Type::Callback { params, .. } => params.iter().any(|(t, _)| matches!(t, Type::Array { .. })),
+            _ => false,
+        }) || matches!(f.result, Some(Type::Array { .. }))
+    }) || types
+        .iter()
+        .any(|t| matches!(t, Type::Record(r) if r.fields.iter().any(|f| matches!(f.ty, Type::Array { .. }))));
     if arrays {
         s.push_str("import numpy\nimport numpy.typing as npt\n");
     }
@@ -81,10 +86,14 @@ pub fn stub(module: &Module) -> String {
                     );
                 }
                 for f in &r.fields {
+                    let ty = match &f.ty {
+                        Type::Array { item, .. } => ndarray(item),
+                        t => t.python(),
+                    };
                     if r.union {
-                        let _ = writeln!(s, "    {}: {} | None = None", f.name, f.ty.python());
+                        let _ = writeln!(s, "    {}: {ty} | None = None", f.name);
                     } else {
-                        let _ = writeln!(s, "    {}: {}", f.name, f.ty.python());
+                        let _ = writeln!(s, "    {}: {ty}", f.name);
                     }
                 }
             }
@@ -248,6 +257,16 @@ fn param_type(t: &Type) -> String {
         Type::Option { some } => format!("{} | None", param_type(some)),
         // A set parameter takes a frozenset too.
         Type::Set { item } => format!("set[{0}] | frozenset[{0}]", item.python()),
+        // What the Python function receives: concrete types (a NumPy array for an array).
+        Type::Callback { params, result } => format!(
+            "Callable[[{}], {}]",
+            params
+                .iter()
+                .map(|(t, _)| result_type(t))
+                .collect::<Vec<_>>()
+                .join(", "),
+            result.as_deref().map_or("None".into(), Type::python)
+        ),
         t => t.python(),
     }
 }
@@ -325,18 +344,21 @@ mod tests {
                     ty: f64t.clone(),
                     native: "f64".into(),
                     len: None,
+                    shape: Vec::new(),
                 },
                 Field {
                     name: "tags".into(),
                     ty: list(Type::String),
                     native: "Vec<String>".into(),
                     len: None,
+                    shape: Vec::new(),
                 },
                 Field {
                     name: "color".into(),
                     ty: opt(color.clone()),
                     native: "Option<Color>".into(),
                     len: None,
+                    shape: Vec::new(),
                 },
             ],
             line: 2,

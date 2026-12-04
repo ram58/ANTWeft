@@ -67,7 +67,11 @@ pub fn not_in_wasm(f: &Function) -> Option<String> {
             Type::List { item, .. } => carried(item),
             Type::Option { some } => carried(some),
             Type::Result { ok, err } => ok.as_deref().is_none_or(carried) && carried(err),
-            Type::Record(r) => r.fields.iter().all(|f| carried(&f.ty)),
+            // A fixed-size array field doesn't cross into Wasm yet.
+            Type::Record(r) => r
+                .fields
+                .iter()
+                .all(|f| f.len.is_none() && f.shape.is_empty() && carried(&f.ty)),
             Type::Enum(_) => true,
             // A callback crosses as a slot number; the component calls the host back.
             Type::Callback { params, result } => {

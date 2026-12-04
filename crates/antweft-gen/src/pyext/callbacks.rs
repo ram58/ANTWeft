@@ -40,6 +40,38 @@ pub(super) fn callback_wins(s: &mut String, f: &Function, shown: &str) {
     }
 }
 
+/// A C callback's parameter `k` as the native code passes it: each C parameter's type and name,
+/// and how they fill field `f<k>` of the argument struct. Text is `const char *`; a list is the
+/// `const T *p, size_t n` pair it came from (`native` spells both types).
+fn c_cb_param(k: usize, t: &Type, native: &str) -> (Vec<(String, String)>, String) {
+    match t {
+        Type::String => (
+            vec![("const char *".into(), format!("a{k}"))],
+            format!(".f{k} = {{(uint8_t *)a{k}, a{k} ? strlen(a{k}) : 0, 0}}"),
+        ),
+        Type::List { .. } => {
+            let (ptr, len) = native.rsplit_once(", ").unwrap_or((native, "size_t"));
+            (
+                vec![
+                    (ptr.to_string(), format!("a{k}")),
+                    (len.to_string(), format!("a{k}_n")),
+                ],
+                format!(".f{k} = {{(void *)a{k}, (size_t)a{k}_n}}"),
+            )
+        }
+        t => (vec![(c_type(t), format!("a{k}"))], format!(".f{k} = a{k}")),
+    }
+}
+
+/// The C types of a C callback's parameters, as the native code passes them.
+fn c_cb_types(params: &[(Type, String)]) -> Vec<String> {
+    params
+        .iter()
+        .enumerate()
+        .flat_map(|(k, (t, n))| c_cb_param(k, t, n).0.into_iter().map(|(ty, _)| ty))
+        .collect()
+}
+
 /// A callback parameter passed as a plain C function pointer?
 pub(super) fn is_bare(p: &antweft_core::Param) -> bool {
     matches!(p.ty, Type::Callback { .. }) && !p.callback.is_context()
@@ -47,16 +79,7 @@ pub(super) fn is_bare(p: &antweft_core::Param) -> bool {
 
 /// The C type of a plain callback: `R (*)(A..)`, `const char *` for text.
 pub(super) fn bare_fn_type(params: &[(Type, String)], result: Option<&Type>) -> String {
-    let ps: Vec<String> = params
-        .iter()
-        .map(|(t, _)| {
-            if *t == Type::String {
-                "const char *".to_string()
-            } else {
-                c_type(t)
-            }
-        })
-        .collect();
+    let ps = c_cb_types(params);
     let ps = if ps.is_empty() {
         "void".to_string()
     } else {
@@ -83,15 +106,13 @@ pub(super) fn bare_pools(f: &Function, shown: &str) -> String {
         let mut decl = Vec::new();
         let mut names = Vec::new();
         let mut init = Vec::new();
-        for (k, (t, _)) in params.iter().enumerate() {
-            if *t == Type::String {
-                decl.push(format!("const char *a{k}"));
-                init.push(format!(".f{k} = {{(uint8_t *)a{k}, a{k} ? strlen(a{k}) : 0, 0}}"));
-            } else {
-                decl.push(format!("{} a{k}", c_type(t)));
-                init.push(format!(".f{k} = a{k}"));
+        for (k, (t, native)) in params.iter().enumerate() {
+            let (each, i) = c_cb_param(k, t, native);
+            for (ty, name) in each {
+                decl.push(format!("{ty} {name}"));
+                names.push(name);
             }
-            names.push(format!("a{k}"));
+            init.push(i);
         }
         let ret = result.as_deref().map_or("void".into(), c_type);
         let decl_s = if decl.is_empty() {
@@ -193,11 +214,18 @@ pub(super) fn trampolines(f: &Function, shown: &str) -> String {
         let n = params.len();
         let mut body = String::new();
         for (k, (t, _)) in params.iter().enumerate() {
-            let _ = writeln!(
-                body,
-                "        if (!(pa[{k}] = {})) goto fail;",
-                value_to_python(t, &format!("a->f{k}"))
-            );
+            // An array: a NumPy copy, since the native memory is only lent for the call.
+            let value = match t {
+                Type::Array { item, .. } => {
+                    let (kd, size) = super::arrays::kind(item);
+                    format!(
+                        "aw_array_out(&a->f{k}, '{kd}', {size}, NULL, {})",
+                        c_str(&format!("{}() argument {}", p.name, k + 1))
+                    )
+                }
+                t => value_to_python(t, &format!("a->f{k}")),
+            };
+            let _ = writeln!(body, "        if (!(pa[{k}] = {value})) goto fail;");
         }
         let fname = c_str(shown);
         let path = c_str(&format!("{}()", p.name));
@@ -283,16 +311,7 @@ pub(super) fn pass_arg(t: &Type, i: usize) -> String {
 
 /// A C callback's type, `R (*)(A.., void *)`, in the extension's own spelling of each type.
 pub(super) fn c_fn_pointer(params: &[(Type, String)], result: Option<&Type>) -> String {
-    let mut ps: Vec<String> = params
-        .iter()
-        .map(|(t, _)| {
-            if *t == Type::String {
-                "const char *".to_string()
-            } else {
-                c_type(t)
-            }
-        })
-        .collect();
+    let mut ps = c_cb_types(params);
     ps.push("void *".into());
     format!("{} (*)({})", result.map_or("void".into(), c_type), ps.join(", "))
 }
@@ -312,14 +331,10 @@ pub(super) fn c_adapters(f: &Function, shown: &str) -> String {
         let id = format!("{}_{i}", c_ident(shown));
         let mut decl = Vec::new();
         let mut init = Vec::new();
-        for (k, (t, _)) in params.iter().enumerate() {
-            if *t == Type::String {
-                decl.push(format!("const char *a{k}"));
-                init.push(format!(".f{k} = {{(uint8_t *)a{k}, a{k} ? strlen(a{k}) : 0, 0}}"));
-            } else {
-                decl.push(format!("{} a{k}", c_type(t)));
-                init.push(format!(".f{k} = a{k}"));
-            }
+        for (k, (t, native)) in params.iter().enumerate() {
+            let (each, i) = c_cb_param(k, t, native);
+            decl.extend(each.into_iter().map(|(ty, name)| format!("{ty} {name}")));
+            init.push(i);
         }
         decl.push("void *ctx".into());
         let ret = result.as_deref().map_or("void".into(), c_type);

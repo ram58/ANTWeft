@@ -24,6 +24,11 @@ pub(super) fn record_type(r: &antweft_core::Record, module: &str) -> String {
             (Some(n), Type::List { item, .. }) => {
                 let _ = writeln!(s, "    {} f_{}[{n}];", item_c_type(item), f.name);
             }
+            // A fixed-size array of two or more dimensions, inline as in the user's struct.
+            (None, Type::Array { item, .. }) if !f.shape.is_empty() => {
+                let dims: String = f.shape.iter().map(|d| format!("[{d}]")).collect();
+                let _ = writeln!(s, "    {} f_{}{dims};", item_c_type(item), f.name);
+            }
             _ => {
                 let _ = writeln!(s, "    {} f_{};", c_type(&f.ty), f.name);
             }
@@ -174,6 +179,49 @@ pub(super) fn record_type(r: &antweft_core::Record, module: &str) -> String {
     s
 }
 
+/// C statements copying array field `f` from the Python object `src` into `out->f_<name>`:
+/// exactly its item type and shape (`p` names it in messages; `a` is the arena).
+fn array_field_in(f: &antweft_core::Field, src: &str) -> String {
+    let Type::Array { item, .. } = &f.ty else {
+        unreachable!("an array field")
+    };
+    let (k, size) = super::arrays::kind(item);
+    let fl = &f.name;
+    let mut checks = String::new();
+    for (axis, d) in f.shape.iter().enumerate() {
+        let _ = writeln!(
+            checks,
+            "        if (aw_dim_fixed(&x, {axis}, {d}, fn, p) < 0) return -1;"
+        );
+    }
+    format!(
+        "    {{\n        aw_array x;\n        if (aw_array_in({src}, fn, p, '{k}', {size}, {}, 0, a, &x) < 0) return -1;\n{checks}        \
+         memcpy(out->f_{fl}, x.ptr, sizeof out->f_{fl});\n    }}\n",
+        f.shape.len()
+    )
+}
+
+/// A C expression making a NumPy array (a copy) of array field `f` of the boundary struct `v`.
+fn array_field_out(f: &antweft_core::Field, v: &str, record: &str) -> String {
+    let Type::Array { item, .. } = &f.ty else {
+        unreachable!("an array field")
+    };
+    let (k, size) = super::arrays::kind(item);
+    let shape: Vec<String> = f.shape.iter().map(|d| format!("{d}")).collect();
+    format!(
+        "aw_array_out(&(aw_array){{.ptr = (void *){v}.f_{fl}, .ndim = {}, .shape = {{{}}}}}, '{k}', {size}, NULL, {})",
+        f.shape.len(),
+        shape.join(", "),
+        c_str(&format!("{record}.{}", f.name)),
+        fl = f.name,
+    )
+}
+
+/// Whether `f` is a fixed-size array of two or more dimensions (a NumPy array in Python).
+pub(super) fn is_array_field(f: &antweft_core::Field) -> bool {
+    !f.shape.is_empty() && matches!(f.ty, Type::Array { .. })
+}
+
 /// `static int aw_in_rec_<R>(...)`: copies a record's fields into its boundary struct. Inline
 /// numbers copy directly; other fields convert like any value, with `path.field` in messages.
 pub(super) fn rec_in_converter(t: &Type, r: &antweft_core::Record) -> String {
@@ -184,6 +232,16 @@ pub(super) fn rec_in_converter(t: &Type, r: &antweft_core::Record) -> String {
     let mut body = String::new();
     for f in &r.fields {
         let fl = &f.name;
+        if is_array_field(f) {
+            let _ = write!(
+                body,
+                "    snprintf(p, sizeof p, \"%s.%s\", path, {q});\n    \
+                 if (!r->f_{fl}) {{\n        PyErr_Format(PyExc_TypeError, \"%s() argument '%s' isn't set\", fn, p);\n        return -1;\n    }}\n{}",
+                array_field_in(f, &format!("r->f_{fl}")),
+                q = c_str(fl),
+            );
+            continue;
+        }
         if inline(&f.ty) {
             let _ = writeln!(body, "    out->f_{fl} = r->f_{fl};");
             continue;
@@ -244,7 +302,9 @@ pub(super) fn union_in_converter(t: &Type, r: &antweft_core::Record) -> String {
             "    if {set} {{\n    snprintf(p, sizeof p, \"%s.%s\", path, {q});\n",
             q = c_str(fl)
         );
-        if let Some(len) = f.len {
+        if is_array_field(f) {
+            body.push_str(&array_field_in(f, &format!("r->f_{fl}")));
+        } else if let Some(len) = f.len {
             let _ = write!(
                 body,
                 "    {{\n        aw_list l;\n        if (aw_in_{m}(r->f_{fl}, fn, p, a, &l) < 0) return -1;\n        \
@@ -292,6 +352,7 @@ pub(super) fn union_out_converter(t: &Type, r: &antweft_core::Record) -> String 
     for f in &r.fields {
         let fl = &f.name;
         let value = match f.len {
+            None if is_array_field(f) => array_field_out(f, "v", n),
             Some(len) => value_to_python(&f.ty, &format!("((aw_list){{(void *)v.f_{fl}, {len}}})")),
             None if inline(&f.ty) => scalar_to_python(&f.ty, &format!("v.f_{fl}")),
             None => value_to_python(&f.ty, &format!("v.f_{fl}")),
@@ -316,7 +377,14 @@ pub(super) fn rec_out_converter(t: &Type, r: &antweft_core::Record) -> String {
     let mut objects = false;
     for f in &r.fields {
         let fl = &f.name;
-        if let Some(n) = f.len {
+        if is_array_field(f) {
+            objects = true;
+            let _ = writeln!(
+                body,
+                "    if (!(o->f_{fl} = {})) goto fail;",
+                array_field_out(f, "v", n)
+            );
+        } else if let Some(n) = f.len {
             objects = true;
             let _ = writeln!(
                 body,
@@ -354,8 +422,11 @@ pub(super) fn record_inits(types: &[Type], module: &str) -> String {
     for t in types {
         let Type::Record(r) = t else { continue };
         let n = &r.name;
+        // A record holding NumPy arrays compares by value and isn't hashable (arrays aren't).
+        let arrays = r.fields.iter().any(is_array_field);
         let mut src = format!(
-            "import dataclasses as _dc\n@_dc.dataclass(frozen=True)\nclass {n}(_base):\n    __slots__ = ()\n"
+            "import dataclasses as _dc\n@_dc.dataclass(frozen=True{})\nclass {n}(_base):\n    __slots__ = ()\n",
+            if arrays { ", eq=False" } else { "" }
         );
         for f in &r.fields {
             if r.union {
@@ -370,7 +441,25 @@ pub(super) fn record_inits(types: &[Type], module: &str) -> String {
             }
             // `= field()` says "no default": otherwise dataclasses finds the base's descriptor
             // with getattr and takes it as the default, so a missing argument goes unnoticed.
-            let _ = writeln!(src, "    {}: {} = _dc.field()", f.name, f.ty.python());
+            // An array's annotation is `object`: `NDArray` isn't a name in the module (and a
+            // string annotation makes dataclasses look for the module, which isn't imported yet).
+            // The stubs give its real type.
+            let ann = if is_array_field(f) {
+                "object".to_string()
+            } else {
+                f.ty.python()
+            };
+            let _ = writeln!(src, "    {}: {ann} = _dc.field()", f.name);
+        }
+        if arrays {
+            src.push_str(
+                "    __hash__ = None\n    def __eq__(self, other):\n        if type(other) is not type(self):\n            return NotImplemented\n        \
+                 for f in _dc.fields(self):\n            a, b = getattr(self, f.name), getattr(other, f.name)\n            \
+                 if isinstance(a, memoryview) or hasattr(a, '__array__'):\n                \
+                 same = (a.tolist() == b.tolist()) if isinstance(a, memoryview) and isinstance(b, memoryview) \
+                 else __import__('numpy').array_equal(a, b)\n            else:\n                same = a == b\n            \
+                 if not same:\n                return False\n        return True\n",
+            );
         }
         src.push_str(
             "    def __reduce__(self):\n        return (type(self), tuple([getattr(self, f.name) for f in _dc.fields(self)]))\n",

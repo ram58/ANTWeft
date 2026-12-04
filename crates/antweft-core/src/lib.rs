@@ -207,10 +207,14 @@ pub struct Field {
     pub ty: Type,
     /// As written in the source language, e.g. `Vec<f64>` or `double`.
     pub native: String,
-    /// A C fixed-size array field `T x[N]`: `ty` is the list of `T`,
-    /// always exactly `N` items, stored inline in the struct.
+    /// A fixed-size array field `T x[N]` (C, Rust `[T; N]`, Go `[N]T`): `ty` is the list of
+    /// `T`, always exactly `N` items, stored inline in the struct.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub len: Option<usize>,
+    /// A fixed-size array of two or more dimensions, `T x[4][4]`: `ty` is the array of `T`
+    /// (a NumPy array of exactly this shape), stored inline in the struct.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub shape: Vec<usize>,
 }
 
 /// A fieldless enum definition.
@@ -1171,12 +1175,14 @@ mod tests {
                     ty: Type::Float { bits: 64 },
                     native: "f64".into(),
                     len: None,
+                    shape: Vec::new(),
                 },
                 Field {
                     name: "y".into(),
                     ty: Type::Float { bits: 64 },
                     native: "f64".into(),
                     len: None,
+                    shape: Vec::new(),
                 },
             ],
             line: 1,
@@ -1261,6 +1267,7 @@ mod tests {
                 ty: Type::String,
                 native: "String".into(),
                 len: None,
+                shape: Vec::new(),
             }],
             line: 1,
             union: false,
@@ -1280,18 +1287,21 @@ mod tests {
                     ty: point(),
                     native: "Point".into(),
                     len: None,
+                    shape: Vec::new(),
                 },
                 Field {
                     name: "b".into(),
                     ty: point(),
                     native: "Point".into(),
                     len: None,
+                    shape: Vec::new(),
                 },
                 Field {
                     name: "c".into(),
                     ty: color(),
                     native: "HTTPColor".into(),
                     len: None,
+                    shape: Vec::new(),
                 },
             ],
             line: 2,

@@ -136,16 +136,6 @@ pub fn scan_with(module: &str, path: &Path, source: &str, c_type: CTypeLookup) -
                 match function(&decls, node, name, line)
                     .and_then(|f| with_arrays(f, &array_comment(&lines, node)))
                 {
-                    Ok(f) if f.is_async => m.skipped.push(Skipped {
-                        name: shown,
-                        line,
-                        reason:
-                            "a method taking a `context.Context`; functions taking one cross (awaitable, \
-                                 cancelled with their asyncio task), methods don't yet"
-                                .into(),
-                        hint: Some("wrap it in a function taking the context and the object".into()),
-                        file: None,
-                    }),
                     Ok(f) => {
                         let receiver = if pointer { Receiver::Mut } else { Receiver::Shared };
                         class_of(&mut m, &decls, &owner).methods.push(Method {
@@ -705,6 +695,66 @@ impl<'a> Decls<'a> {
         }
     }
 
+    /// A struct's fixed-size array field (`[3]float32`, `[4][4]float64`) of numbers or `bool`:
+    /// its type, and its length (one dimension: a list) or shape (more: an array).
+    fn fixed_array(
+        &self,
+        node: Node,
+        seen: &mut Vec<String>,
+    ) -> Result<(Type, Option<usize>, Vec<usize>), String> {
+        let src = self.src;
+        let shown = text(src, node);
+        let mut dims = Vec::new();
+        let mut cur = node;
+        while cur.kind() == "array_type" {
+            let n = cur
+                .child_by_field_name("length")
+                .and_then(|l| text(src, l).trim().parse::<usize>().ok())
+                .filter(|n| *n > 0);
+            let Some(n) = n else {
+                return Err(format!("`{shown}`: its length isn't a number written out"));
+            };
+            dims.push(n);
+            let Some(e) = cur.child_by_field_name("element") else {
+                return Err(format!("`{shown}`, which can't cross yet"));
+            };
+            cur = e;
+        }
+        let item = self.go_type(cur, seen)?;
+        if !matches!(item, Type::Int { .. } | Type::Float { .. } | Type::Bool) {
+            return Err(format!(
+                "`{shown}`, a fixed-size array of `{}`; only arrays of numbers or `bool` cross (use a slice)",
+                text(src, cur)
+            ));
+        }
+        if dims.len() > antweft_core::MAX_DIMS {
+            return Err(format!(
+                "`{shown}`: at most {} dimensions cross",
+                antweft_core::MAX_DIMS
+            ));
+        }
+        Ok(if dims.len() == 1 {
+            (
+                Type::List {
+                    item: Box::new(item),
+                    borrowed: false,
+                },
+                Some(dims[0]),
+                Vec::new(),
+            )
+        } else {
+            (
+                Type::Array {
+                    item: Box::new(item),
+                    ndim: Some(dims.len() as u8),
+                    mutable: false,
+                },
+                None,
+                dims,
+            )
+        })
+    }
+
     /// A type declared in this file: an enum (an integer type with constants), a record (a
     /// struct with exported fields), or a named number such as `type Celsius float64`.
     /// A `func(A..) R` parameter's type: what the Python function receives and returns.
@@ -824,6 +874,28 @@ impl<'a> Decls<'a> {
                         "`{name}`: field `{hidden}` isn't exported, and records cross field by field"
                     ));
                 }
+                // A fixed-size array of numbers: a list of exactly N items, or with two or more
+                // dimensions a NumPy array of that shape.
+                if ty_node.kind() == "array_type" {
+                    match self.fixed_array(ty_node, seen) {
+                        Ok((ty, len, shape)) => {
+                            for n in names {
+                                fields.push(Field {
+                                    name: n,
+                                    ty: ty.clone(),
+                                    native: text(src, ty_node).to_string(),
+                                    len,
+                                    shape: shape.clone(),
+                                });
+                            }
+                            continue;
+                        }
+                        Err(w) => {
+                            seen.pop();
+                            return Err(format!("`{name}`: field `{}` is {w}", names[0]));
+                        }
+                    }
+                }
                 let ty = match self.go_type(ty_node, seen).and_then(|t| {
                     if contains_object(&t) {
                         Err(format!(
@@ -846,6 +918,7 @@ impl<'a> Decls<'a> {
                         ty: ty.clone(),
                         native: text(src, ty_node).to_string(),
                         len: None,
+                        shape: Vec::new(),
                     });
                 }
             }

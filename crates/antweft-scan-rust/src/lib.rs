@@ -667,14 +667,25 @@ fn callback(p: &syn::ParenthesizedGenericArguments, cx: &Types) -> Result<Type, 
                 None,
             ));
         }
-        if matches!(t, Type::Array { .. }) {
+        // A view: Python gets a NumPy copy, so it can't write into the caller's array.
+        if matches!(t, Type::Array { mutable: true, .. }) {
             return Err((
                 format!(
-                    "its argument {} is `{}`, an array, which a callback can't receive yet",
+                    "its argument {} is `{}`, an array to write into; a callback gets a copy",
                     i + 1,
                     pretty(input)
                 ),
-                Some("pass it a `Vec<f32>` (a list in Python), e.g. `view.to_vec()`"),
+                Some("take an `ArrayView` and return what the callback computes"),
+            ));
+        }
+        if matches!(t, Type::Array { .. }) && !pretty(input).contains("ArrayView") {
+            return Err((
+                format!(
+                    "its argument {} is `{}`; a callback receives arrays as views",
+                    i + 1,
+                    pretty(input)
+                ),
+                Some("take an `ArrayView1<f32>` (or `ArrayView2`, `ArrayViewD`, ...)"),
             ));
         }
         params.push((t, pretty(input)));
@@ -955,6 +966,26 @@ impl<'a> Types<'a> {
                     Some("make every field `pub`, or keep the struct private to Rust"),
                 ));
             }
+            // A fixed-size array of numbers: a list of exactly N items, or with two or more
+            // dimensions a NumPy array of that shape.
+            if let syn::Type::Array(_) = &f.ty {
+                match self.fixed_array(&f.ty, seen) {
+                    Ok((ty, len, shape)) => {
+                        fields.push(Field {
+                            name: fname,
+                            ty,
+                            native: pretty(&f.ty),
+                            len,
+                            shape,
+                        });
+                        continue;
+                    }
+                    Err((why, hint)) => {
+                        seen.pop();
+                        return Err((format!("`{name}`: field `{fname}`: {why}"), hint));
+                    }
+                }
+            }
             let ty = match self.field_type(&f.ty, seen).and_then(|t| {
                 if contains_object(&t) {
                     Err((
@@ -979,6 +1010,7 @@ impl<'a> Types<'a> {
                 ty,
                 native: pretty(&f.ty),
                 len: None,
+                shape: Vec::new(),
             });
         }
         seen.pop();
@@ -988,6 +1020,79 @@ impl<'a> Types<'a> {
             line: s.ident.span().start().line,
             union: false,
         }))
+    }
+
+    /// A record's fixed-size array field (`[f32; 3]`, `[[f32; 4]; 4]`) of numbers or `bool`: its
+    /// type, and its length (one dimension: a list) or shape (more: an array).
+    fn fixed_array(
+        &self,
+        ty: &syn::Type,
+        seen: &mut Vec<String>,
+    ) -> Result<(Type, Option<usize>, Vec<usize>), Why> {
+        let mut dims = Vec::new();
+        let mut cur = ty;
+        while let syn::Type::Array(a) = cur {
+            let n = match &a.len {
+                syn::Expr::Lit(syn::ExprLit {
+                    lit: syn::Lit::Int(i),
+                    ..
+                }) => i.base10_parse::<usize>().ok().filter(|n| *n > 0),
+                _ => None,
+            };
+            let Some(n) = n else {
+                return Err((
+                    format!(
+                        "`{}`: its length `{}` isn't a number written out",
+                        pretty(ty),
+                        a.len.to_token_stream()
+                    ),
+                    Some("write the length as a number, e.g. `[f32; 4]`"),
+                ));
+            };
+            dims.push(n);
+            cur = &a.elem;
+        }
+        let item = self.field_type(cur, seen)?;
+        if !matches!(item, Type::Int { .. } | Type::Float { .. } | Type::Bool) {
+            return Err((
+                format!(
+                    "`{}`, a fixed-size array of `{}`; only arrays of numbers or `bool` cross",
+                    pretty(ty),
+                    pretty(cur)
+                ),
+                Some("use `Vec<T>`"),
+            ));
+        }
+        if dims.len() > antweft_core::MAX_DIMS {
+            return Err((
+                format!(
+                    "`{}`: at most {} dimensions cross",
+                    pretty(ty),
+                    antweft_core::MAX_DIMS
+                ),
+                None,
+            ));
+        }
+        Ok(if dims.len() == 1 {
+            (
+                Type::List {
+                    item: Box::new(item),
+                    borrowed: false,
+                },
+                Some(dims[0]),
+                Vec::new(),
+            )
+        } else {
+            (
+                Type::Array {
+                    item: Box::new(item),
+                    ndim: Some(dims.len() as u8),
+                    mutable: false,
+                },
+                None,
+                dims,
+            )
+        })
     }
 
     /// A record field: owned types only (a record crosses by copy and outlives the call).

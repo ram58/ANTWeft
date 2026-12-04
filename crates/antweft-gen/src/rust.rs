@@ -291,6 +291,13 @@ fn record_impls(r: &Record) -> String {
     let (mut fields, mut from, mut into) = (String::new(), String::new(), String::new());
     for f in &r.fields {
         let n = &f.name;
+        // A fixed-size array of numbers (`[f32; 3]`, `[[f32; 4]; 4]`): the same inline array.
+        if f.len.is_some() || !f.shape.is_empty() {
+            let _ = writeln!(fields, "    f_{n}: {},", f.native);
+            let _ = writeln!(from, "            r#{n}: r.f_{n},");
+            let _ = writeln!(into, "            f_{n}: self.r#{n},");
+            continue;
+        }
         let _ = writeln!(fields, "    f_{n}: {},", raw_type(&f.ty));
         if matches!(f.ty, Type::Int { .. } | Type::Float { .. } | Type::Bool) {
             let _ = writeln!(from, "            r#{n}: r.f_{n} as _,");
@@ -382,7 +389,7 @@ fn free_fn(names: &Names, t: &Type) -> String {
         ),
         Type::Record(r) => {
             let mut b = String::new();
-            for f in r.fields.iter().filter(|f| needs_free(&f.ty)) {
+            for f in r.fields.iter().filter(|f| crate::field_needs_free(f)) {
                 let _ = writeln!(b, "    {}", free_value(&f.ty, &format!("l.f_{}", f.name)));
             }
             b
@@ -431,6 +438,12 @@ unsafe fn aw_nd_view_mut<'a, T, D: ::ndarray::Dimension>(a: AwArray) -> ::ndarra
     let v = unsafe { ::ndarray::ArrayViewMut::from_shape_ptr(::ndarray::IxDyn(&a.shape[..a.ndim]), aw_arr_ptr::<T>(a)) };
     v.into_dimensionality::<D>().expect("the extension module checked the number of dimensions")
 }
+/// A callback's array argument: its items in row-major order, borrowed for the call.
+fn aw_nd_arg<T, D: ::ndarray::Dimension>(a: &::ndarray::CowArray<'_, T, D>) -> AwArray {
+    let mut s = [0usize; 8];
+    s[..a.ndim()].copy_from_slice(a.shape());
+    AwArray { ptr: a.as_ptr() as *mut u8, ndim: a.ndim(), shape: s, bytes: a.len() * std::mem::size_of::<T>(), align: std::mem::align_of::<T>() }
+}
 /// An array result: its own memory when it's one row-major block, otherwise a row-major copy.
 fn aw_nd_out<T: Clone, D: ::ndarray::Dimension>(a: ::ndarray::Array<T, D>) -> AwArray {
     let shape: Vec<usize> = a.shape().to_vec();
@@ -452,7 +465,10 @@ fn module_uses_ndarray(module: &Module) -> bool {
         matches!(t, Type::Array { .. }) && !native.replace(' ', "").starts_with("&mut[")
     };
     let f_uses = |f: &Function| {
-        f.params.iter().any(|p| nd(&p.ty, &p.native))
+        f.params.iter().any(|p| {
+            nd(&p.ty, &p.native)
+                || matches!(&p.ty, Type::Callback { params, .. } if params.iter().any(|(t, _)| matches!(t, Type::Array { .. })))
+        })
             || f.result
                 .as_ref()
                 .is_some_and(|t| nd(t, f.native_result.as_deref().unwrap_or("")))
@@ -905,7 +921,21 @@ fn callback_closure(a: &str, params: &[(Type, String)], result: Option<&Type>) -
     let mut fields = String::new();
     let mut init = Vec::new();
     let mut frees = String::new();
+    let mut before = String::new();
     for (i, (t, native)) in params.iter().enumerate() {
+        // An `ndarray` view: its items in row-major order (a copy only when it isn't), which
+        // the extension copies into a NumPy array for Python.
+        if let Type::Array { item, ndim, .. } = t {
+            let dim = ndim.map_or("::ndarray::IxDyn".to_string(), |n| format!("::ndarray::Ix{n}"));
+            decl.push(format!(
+                "x{i}: ::ndarray::ArrayView<'_, {}, {dim}>",
+                raw_type(item)
+            ));
+            let _ = write!(fields, "f{i}: AwArray, ");
+            let _ = write!(before, "let c{i} = x{i}.as_standard_layout(); ");
+            init.push(format!("f{i}: aw_nd_arg(&c{i})"));
+            continue;
+        }
         // The closure's parameter types as the user's `Fn` names them, with their types qualified.
         let borrowed = native.trim_start().starts_with('&');
         decl.push(match t {
@@ -953,7 +983,7 @@ fn callback_closure(a: &str, params: &[(Type, String)], result: Option<&Type>) -
         }
     };
     format!(
-        "let f_{a} = move |{}| -> {ret_ty} {{ #[repr(C)] struct Raw {{ {fields} }} let raw = Raw {{ {} }}; {out_decl}\
+        "let f_{a} = move |{}| -> {ret_ty} {{ #[repr(C)] struct Raw {{ {fields} }} {before}let raw = Raw {{ {} }}; {out_decl}\
          let rc = {a}.invoke(&raw as *const Raw as *const std::ffi::c_void, {out_ptr}); \
          {frees}if rc != 0 {{ std::panic::resume_unwind(Box::new(AwPythonRaised)); }} {convert} }};",
         decl.join(", "),
@@ -1400,12 +1430,14 @@ mod tests {
                     ty: Type::Float { bits: 64 },
                     native: "f64".into(),
                     len: None,
+                    shape: Vec::new(),
                 },
                 antweft_core::Field {
                     name: "type".into(),
                     ty: Type::String,
                     native: "String".into(),
                     len: None,
+                    shape: Vec::new(),
                 },
             ],
             line: 1,

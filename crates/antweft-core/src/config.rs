@@ -18,6 +18,11 @@
 //! cflags = ["-Wno-deprecated"]
 //! ldflags = []
 //!
+//! [c.modules.engine]              # a C or C++ library in any layout, as `import engine`
+//! sources = ["third_party/engine/src/**/*.cpp"]
+//! api = ["third_party/engine/include/engine/*.hpp"]
+//! include-dirs = ["third_party/engine/include"]
+//!
 //! [functions]
 //! "mathx.checksum" = { gil = "release" }
 //! "fast.debug_dump" = { skip = true }
@@ -77,12 +82,40 @@ pub struct NativeLibs {
     pub cflags: Vec<String>,
     #[serde(default)]
     pub ldflags: Vec<String>,
+    /// `[c.modules.<name>]`: libraries in any layout, each one module.
+    #[serde(default, skip_serializing)]
+    pub modules: BTreeMap<String, CModule>,
 }
 
 impl NativeLibs {
+    /// No libraries or flags (the `[c.modules]` libraries aren't flags).
     pub fn is_empty(&self) -> bool {
-        *self == NativeLibs::default()
+        NativeLibs {
+            modules: BTreeMap::new(),
+            ..self.clone()
+        } == NativeLibs::default()
     }
+}
+
+/// A `[c.modules.<name>]` table: a C or C++ library's files, by globs relative to the project.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+pub struct CModule {
+    pub sources: Vec<String>,
+    pub api: Vec<String>,
+    #[serde(default)]
+    pub include_dirs: Vec<String>,
+    /// The files the globs matched, relative to the project (filled by [`read`]).
+    #[serde(skip)]
+    pub files: CModuleFiles,
+}
+
+/// A `[c.modules]` library's files, relative to the project.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct CModuleFiles {
+    pub sources: Vec<PathBuf>,
+    pub api: Vec<PathBuf>,
+    pub include_dirs: Vec<PathBuf>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -150,7 +183,82 @@ pub fn read(root: &Path) -> Result<Config, ConfigError> {
             });
         }
     };
-    parse(&text, root).map_err(|(line, message)| ConfigError { path, line, message })
+    let mut c = parse(&text, root).map_err(|(line, message)| ConfigError {
+        path: path.clone(),
+        line,
+        message,
+    })?;
+    resolve_modules(&mut c, &text).map_err(|(line, message)| ConfigError { path, line, message })?;
+    Ok(c)
+}
+
+/// Each `[c.modules.<name>]` table's globs, matched against the project's files.
+fn resolve_modules(c: &mut Config, text: &str) -> Result<(), (usize, String)> {
+    if c.c.modules.is_empty() {
+        return Ok(());
+    }
+    let all = crate::project::all_files(&c.root)
+        .map_err(|e| (0, format!("couldn't list the project's files: {e}")))?;
+    for (name, m) in &mut c.c.modules {
+        let line = line_of(text, &format!("modules.{name}"));
+        let pick = |globs: &[String], key: &str, exts: &[&str]| -> Result<Vec<PathBuf>, (usize, String)> {
+            let mut out = Vec::new();
+            for g in globs {
+                let found: Vec<&PathBuf> = all
+                    .iter()
+                    .filter(|p| crate::project::glob_match(g, &crate::project::display(p)))
+                    .filter(|p| {
+                        p.extension()
+                            .and_then(|e| e.to_str())
+                            .is_some_and(|e| exts.contains(&e))
+                    })
+                    .collect();
+                if found.is_empty() {
+                    return Err((
+                        line,
+                        format!(
+                            "[c.modules.{name}] {key} `{g}` matches no .{} file",
+                            exts.join("/.")
+                        ),
+                    ));
+                }
+                for p in found {
+                    if !out.contains(p) {
+                        out.push(p.clone());
+                    }
+                }
+            }
+            Ok(out)
+        };
+        let sources = pick(&m.sources, "sources", &["c", "cc", "cpp", "cxx"])?;
+        let api = pick(&m.api, "api", &["h", "hh", "hpp", "hxx"])?;
+        let include_dirs: Vec<PathBuf> = if m.include_dirs.is_empty() {
+            let mut dirs: Vec<PathBuf> = Vec::new();
+            for h in &api {
+                let d = h.parent().map(Path::to_path_buf).unwrap_or_default();
+                if !dirs.contains(&d) {
+                    dirs.push(d);
+                }
+            }
+            dirs
+        } else {
+            m.include_dirs.iter().map(PathBuf::from).collect()
+        };
+        for d in &include_dirs {
+            if !c.root.join(d).is_dir() {
+                return Err((
+                    line,
+                    format!("[c.modules.{name}] include-dirs `{}` isn't a folder", d.display()),
+                ));
+            }
+        }
+        m.files = CModuleFiles {
+            sources,
+            api,
+            include_dirs,
+        };
+    }
+    Ok(())
 }
 
 fn parse(text: &str, root: &Path) -> Result<Config, (usize, String)> {
@@ -181,6 +289,24 @@ fn parse(text: &str, root: &Path) -> Result<Config, (usize, String)> {
                 format!(
                     "`{bad}` in [c] {key} isn't a name; write e.g. \"zlib\" (flags go in cflags/ldflags)"
                 ),
+            ));
+        }
+    }
+    for (name, m) in &c.c.modules {
+        let line = line_of(text, &format!("modules.{name}"));
+        if let Some(problem) = crate::project::module_name_problem(name, "library") {
+            return Err((
+                line,
+                format!(
+                    "[c.modules.{name}]: {}",
+                    problem.replace("rename the file", "rename the table")
+                ),
+            ));
+        }
+        if m.sources.is_empty() || m.api.is_empty() {
+            return Err((
+                line,
+                format!("[c.modules.{name}] needs `sources` and `api` (globs of its sources and headers)"),
             ));
         }
     }
