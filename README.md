@@ -29,7 +29,7 @@ without being copied, so the pre- and post-processing around a model can be a na
 Apple M4 Pro, Python 3.13, NumPy 2.5, one thread; [how it's measured](guide/benchmarks.md). Then `antweft package
 --abi3` makes one wheel per platform for CPython 3.11 to 3.14, `manylinux_2_17` on Linux.
 
-> **Status: `0.1.1`.** Free for personal and noncommercial use, for a **30-day commercial
+> **Status: `0.1.2`.** Free for personal and noncommercial use, for a **30-day commercial
 > evaluation** at any company, and for companies with **fewer than 5 developers** using it. Other commercial use
 > needs a licence from RCT ([details](COMMERCIAL-LICENSE.md)).
 > - **Platforms:** Python calling Rust, C, C++ and Go works on macOS, Linux and Windows.
@@ -86,7 +86,7 @@ pip install antweft
 **From a wheel file** (any OS):
 
 ```sh
-pip install antweft-0.1.1-py3-none-<your-platform>.whl
+pip install antweft-0.1.2-py3-none-<your-platform>.whl
 ```
 
 **From source:**

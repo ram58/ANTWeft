@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.2 (4 December 2026)
 
 ### Crate folders and eject
 - **Rust crate folders are in the shared native core:** their `#[no_mangle] pub extern "C"` functions, from any
