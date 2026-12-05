@@ -5,7 +5,7 @@ Generated extension modules import this package and raise these classes, so user
 catch them by name, e.g. ``except antweft.RustPanic``.
 """
 
-__version__ = "0.1.2"
+__version__ = "0.1.3"
 __all__ = ["AntweftError", "GoPanic", "NativeError", "RustPanic", "export", "library"]
 
 def _operators(cls, names):

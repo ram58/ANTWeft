@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.3 (5 December 2026)
 
 ### Arrays
 - **Rust callbacks return arrays and write into them:** `impl Fn(..) -> Array1<f32>` takes what Python returns
