@@ -592,9 +592,12 @@ pub fn c_compiler(
                      (`winget install LLVM.LLVM`), then run this again",
                 ));
             };
+            // `-D_DLL` too: clang's link step picks ASan's dynamic-runtime thunk only when it sees
+            // it (or `/MD`); otherwise its static one clashes with the DLL C runtime's malloc.
             let flags = [
                 "--target=x86_64-pc-windows-msvc",
                 "-fms-runtime-lib=dll",
+                "-D_DLL",
                 "-fsanitize=address",
                 "-fno-omit-frame-pointer",
                 "-g",
