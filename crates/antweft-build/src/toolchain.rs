@@ -503,9 +503,9 @@ fn windows_clang() -> Option<PathBuf> {
     vs.or(llvm).or_else(on_path)
 }
 
-/// Windows: the ASan runtime DLL's folder first on PATH (python.exe loads it with the first
-/// sanitized module), and the same options as elsewhere.
-fn windows_sanitize_env() -> Result<Vec<(String, String)>, BuildError> {
+/// Windows: clang's ASan runtime DLL, which the build puts beside the modules (Python loads an
+/// extension's DLLs from its own folder, not from PATH).
+pub fn windows_asan_runtime() -> Result<PathBuf, BuildError> {
     let missing = || {
         BuildError::new(
             "can't find clang's AddressSanitizer runtime (clang_rt.asan_dynamic-x86_64.dll)",
@@ -519,11 +519,18 @@ fn windows_sanitize_env() -> Result<Vec<(String, String)>, BuildError> {
     let dir = PathBuf::from(resource.trim()).join("lib").join("windows");
     // Visual Studio keeps the DLL beside clang.exe; LLVM in the resource folder.
     let dll = "clang_rt.asan_dynamic-x86_64.dll";
-    let runtime = [dir, clang.parent().map(Path::to_path_buf).unwrap_or_default()]
+    [dir, clang.parent().map(Path::to_path_buf).unwrap_or_default()]
         .into_iter()
-        .find(|d| d.join(dll).is_file())
-        .ok_or_else(missing)?;
-    let mut paths = vec![runtime];
+        .map(|d| d.join(dll))
+        .find(|p| p.is_file())
+        .ok_or_else(missing)
+}
+
+/// Windows: the ASan runtime's folder on PATH too (for anything else that loads it), and the
+/// same options as elsewhere.
+fn windows_sanitize_env() -> Result<Vec<(String, String)>, BuildError> {
+    let runtime = windows_asan_runtime()?;
+    let mut paths = vec![runtime.parent().map(Path::to_path_buf).unwrap_or_default()];
     if let Some(p) = std::env::var_os("PATH") {
         paths.extend(std::env::split_paths(&p));
     }
