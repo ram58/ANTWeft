@@ -667,17 +667,7 @@ fn callback(p: &syn::ParenthesizedGenericArguments, cx: &Types) -> Result<Type, 
                 None,
             ));
         }
-        // A view: Python gets a NumPy copy, so it can't write into the caller's array.
-        if matches!(t, Type::Array { mutable: true, .. }) {
-            return Err((
-                format!(
-                    "its argument {} is `{}`, an array to write into; a callback gets a copy",
-                    i + 1,
-                    pretty(input)
-                ),
-                Some("take an `ArrayView` and return what the callback computes"),
-            ));
-        }
+        // A view: Python gets a NumPy copy (written back after the call for `ArrayViewMut`).
         if matches!(t, Type::Array { .. }) && !pretty(input).contains("ArrayView") {
             return Err((
                 format!(
@@ -693,9 +683,15 @@ fn callback(p: &syn::ParenthesizedGenericArguments, cx: &Types) -> Result<Type, 
     let result = match &p.output {
         ReturnType::Default => None,
         ReturnType::Type(_, t) => match return_type(t, cx) {
-            Ok(Some(Type::Array { .. })) => {
+            // An owned array: Rust gets a copy of what Python returns.
+            Ok(Some(Type::Array { .. }))
+                if !pretty(t).contains("Array") || pretty(t).contains("ArrayView") =>
+            {
                 return Err((
-                    "a callback returning an array; return a `Vec` (a list in Python)".into(),
+                    format!(
+                        "a callback returning `{}`; return an owned `Array` (e.g. `Array1<f32>`)",
+                        pretty(t)
+                    ),
                     None,
                 ));
             }

@@ -1902,7 +1902,7 @@ fn numpy_arrays_cross_in_every_language() {
 }
 
 /// NumPy arrays in class methods, in every language (Rust views, C and C++ `antweft: array`, Go
-/// slices named with their sizes); a callback taking an array is refused with why.
+/// slices named with their sizes), and Rust callbacks taking arrays.
 #[test]
 fn arrays_in_methods_in_every_language() {
     let dir = temp_project(
@@ -1950,7 +1950,7 @@ fn arrays_in_methods_in_every_language() {
         "{check}"
     );
     assert!(
-        check.contains("an array to write into; a callback gets a copy"),
+        check.contains("with_mut(f: Callable[[NDArray[float32]], None]) -> None"),
         "{check}"
     );
 }
@@ -1974,12 +1974,15 @@ fn arrays_in_records_and_callbacks() {
             ),
             (
                 "rrec.rs",
-                "//! ```cargo\n//! [dependencies]\n//! ndarray = \"0.16\"\n//! ```\nuse ndarray::{s, Array2, ArrayView1};\n\n\
+                "//! ```cargo\n//! [dependencies]\n//! ndarray = \"0.16\"\n//! ```\nuse ndarray::{s, Array1, Array2, ArrayView1, ArrayViewMut1, ArrayViewMut2};\n\n\
                  pub struct Mat { pub m: [[f32; 3]; 4], pub id: i32, pub v: [f64; 3] }\n\n\
                  pub fn ident() -> Mat { let mut m = [[0.0; 3]; 4]; for i in 0..3 { m[i][i] = 1.0; } m[3][0] = 7.0; Mat { m, id: 5, v: [0.0, 0.0, 9.0] } }\n\
                  pub fn trace(x: Mat) -> f64 { (x.m[0][0] + x.m[1][1] + x.m[2][2] + x.m[3][0] * 100.0) as f64 + x.v[2] }\n\
                  pub fn columns(f: impl Fn(ArrayView1<f32>) -> f64) -> f64 {\n    let m = Array2::from_shape_vec((3, 2), vec![1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0]).unwrap();\n    \
-                 f(m.slice(s![.., 0])) + f(m.slice(s![.., 1]))\n}\n",
+                 f(m.slice(s![.., 0])) + f(m.slice(s![.., 1]))\n}\n\
+                 pub fn make(n: i64, f: impl Fn(i64) -> Array1<f32>) -> f64 { let a = f(n); a.sum() as f64 + a.len() as f64 * 1000.0 }\n\
+                 pub fn fill(f: impl Fn(ArrayViewMut2<f64>), g: impl Fn(ArrayViewMut1<f64>)) -> Vec<f64> {\n    \
+                 let mut m = Array2::<f64>::zeros((2, 3));\n    f(m.view_mut());\n    g(m.slice_mut(s![.., 1]));\n    m.iter().cloned().collect()\n}\n",
             ),
             (
                 "grec.go",
@@ -1999,7 +2002,10 @@ fn arrays_in_records_and_callbacks() {
                  for bad in ({keys[0]: np.zeros((3, 3), np.float32), keys[1]: 1, keys[2]: [1.0, 2.0, 3.0]}, {keys[0]: a, keys[1]: 1, keys[2]: [1.0]}):\n        \
                  try:\n            trace(Mat(**bad))\n        except (TypeError, ValueError) as e:\n            print(mod.__name__, type(e).__name__, e)\n\
                  print('c rows', crec.rows(lambda r: (print(r), sum(r))[1]))\n\
-                 kept = []\nprint('rust columns', rrec.columns(lambda c: (kept.append(c), float(c.sum()))[1]), kept[0].tolist(), kept[0].dtype)\n",
+                 kept = []\nprint('rust columns', rrec.columns(lambda c: (kept.append(c), float(c.sum()))[1]), kept[0].tolist(), kept[0].dtype)\n\
+                 print('rust make', rrec.make(3, lambda n: np.arange(n, dtype=np.float32)), rrec.make(2, lambda n: [1.0, 2.0]))\n\
+                 def f(m):\n    m[:] = np.arange(6).reshape(2, 3)\ndef g(c):\n    c *= 100\nprint('rust fill', rrec.fill(f, g))\n\
+                 try:\n    rrec.make(3, lambda n: np.zeros(3))\nexcept TypeError as e:\n    print('rust make', e)\n",
             ),
         ],
     );
@@ -2023,6 +2029,9 @@ fn arrays_in_records_and_callbacks() {
     for want in [
         "[1.0, 2.0, 3.0]\n[2.0, 3.0]\n[]\nc rows 11.0",
         "rust columns 21.0 [1.0, 3.0, 5.0] float32",
+        "rust make 3003.0 2003.0",
+        "rust fill [0.0, 100.0, 2.0, 3.0, 400.0, 5.0]",
+        "rust make make() callback result 'f()' is an array of float64 ('d'); it needs float32 ('f')",
     ] {
         assert!(text.contains(want), "missing {want:?} in:\n{text}");
     }
@@ -2039,6 +2048,64 @@ fn arrays_in_records_and_callbacks() {
         stub.contains("def columns(f: Callable[[npt.NDArray[numpy.float32]], float]) -> float:"),
         "{stub}"
     );
+}
+
+/// Rust arrays in a Wasm build: views in, arrays out (also a class method), any dimension, and
+/// records with fixed-size array fields; types and shapes are checked as natively, and a
+/// function writing into an array is left out with why.
+#[test]
+fn rust_arrays_cross_into_wasm() {
+    let dir = temp_project(
+        "wasm-arrays",
+        &[
+            (
+                "wa.rs",
+                "//! ```cargo\n//! [dependencies]\n//! ndarray = \"0.16\"\n//! ```\n\
+                 use ndarray::{Array1, Array2, ArrayView1, ArrayView2, ArrayViewD, ArrayViewMut1};\n\n\
+                 pub struct Mat { pub m: [[f32; 3]; 2], pub v: [i32; 2], pub id: u8 }\n\n\
+                 pub fn scale(x: ArrayView2<f32>, k: f32) -> Array2<f32> { x.mapv(|v| v * k) }\n\
+                 pub fn total(x: ArrayViewD<f64>) -> f64 { x.sum() }\n\
+                 pub fn ones(n: u32) -> Array1<bool> { Array1::from_elem(n as usize, true) }\n\
+                 pub fn dot(a: ArrayView1<i64>, b: ArrayView1<i64>) -> i64 { a.dot(&b) }\n\
+                 pub fn fill(mut x: ArrayViewMut1<f32>) { x.fill(1.0) }\n\
+                 pub fn mat() -> Mat { Mat { m: [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]], v: [7, 8], id: 9 } }\n\
+                 pub fn msum(x: Mat) -> f32 { x.m.iter().flatten().sum::<f32>() + x.v[0] as f32 + x.v[1] as f32 }\n\n\
+                 pub struct Acc { t: f64 }\nimpl Acc {\n    pub fn new() -> Acc { Acc { t: 0.0 } }\n    \
+                 pub fn add(&mut self, x: ArrayView1<f64>) -> f64 { self.t += x.sum(); self.t }\n}\n",
+            ),
+            (
+                "main.py",
+                "# /// script\n# dependencies = [\"numpy\"]\n# ///\nimport numpy as np, wa\n\
+                 print(wa.scale(np.arange(6, dtype=np.float32).reshape(2, 3), 2.0).tolist())\n\
+                 print(wa.scale(np.arange(6, dtype=np.float32).reshape(3, 2).T, 1.0).tolist())\n\
+                 print(wa.total(np.ones((2, 2, 2))), wa.ones(3).tolist(), wa.dot([1, 2, 3], np.array([4, 5, 6])))\n\
+                 m = wa.mat()\nprint(m.m.shape, m.m.dtype, m.v, m.id, wa.msum(m), m == wa.mat())\n\
+                 print(wa.msum(wa.Mat(m=np.ones((2, 3), np.float32), v=[1, 1], id=0)))\n\
+                 a = wa.Acc()\na.add(np.ones(3))\nprint(a.add(np.ones(2)))\n\
+                 for f in (lambda: wa.scale(np.zeros((2, 2)), 1.0), lambda: wa.scale(np.zeros(3, np.float32), 1.0),\n          \
+                 lambda: wa.msum(wa.Mat(m=np.ones((3, 3), np.float32), v=[1, 1], id=0)), lambda: wa.msum(wa.Mat(m=m.m, v=[1], id=0))):\n    \
+                 try:\n        print(f())\n    except (TypeError, ValueError) as e:\n        print(type(e).__name__, e)\n\
+                 print(hasattr(wa, 'fill'))\n",
+            ),
+        ],
+    );
+    let (code, text) = run_in(&dir, &["run", "--wasm", "--yes", "main.py"], &[]);
+    assert_eq!(code, Some(0), "{text}");
+    for want in [
+        "[[0.0, 2.0, 4.0], [6.0, 8.0, 10.0]]",
+        "[[0.0, 2.0, 4.0], [1.0, 3.0, 5.0]]",
+        "8.0 [True, True, True] 32",
+        "(2, 3) float32 [7, 8] 9 36.0 True",
+        "8.0\n5.0",
+        "TypeError scale() argument 1 is an array of float64; it needs float32",
+        "TypeError scale() argument 1 has 1 dimension; it needs 2",
+        "ValueError msum() argument 1 has shape (3, 3); it needs (2, 3)",
+        "TypeError msum() argument 1 must have 2 items, not 1",
+        "`wa.fill` isn't in the Wasm build: it writes into an array",
+        "False",
+    ] {
+        assert!(text.contains(want), "missing {want:?} in:\n{text}");
+    }
 }
 
 /// `package --abi3`: one `cp311-abi3` wheel whose modules use only the stable ABI

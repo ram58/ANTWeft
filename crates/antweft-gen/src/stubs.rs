@@ -60,7 +60,10 @@ pub fn stub(module: &Module) -> String {
     let arrays = all.iter().any(|f| {
         f.params.iter().any(|p| match &p.ty {
             Type::Array { .. } => true,
-            Type::Callback { params, .. } => params.iter().any(|(t, _)| matches!(t, Type::Array { .. })),
+            Type::Callback { params, result } => {
+                params.iter().any(|(t, _)| matches!(t, Type::Array { .. }))
+                    || matches!(result.as_deref(), Some(Type::Array { .. }))
+            }
             _ => false,
         }) || matches!(f.result, Some(Type::Array { .. }))
     }) || types
@@ -265,7 +268,8 @@ fn param_type(t: &Type) -> String {
                 .map(|(t, _)| result_type(t))
                 .collect::<Vec<_>>()
                 .join(", "),
-            result.as_deref().map_or("None".into(), Type::python)
+            // What it may return: anything such a parameter takes.
+            result.as_deref().map_or("None".into(), param_type)
         ),
         t => t.python(),
     }

@@ -313,8 +313,8 @@ impl Type {
             // A WIT resource: borrowed for the call, or owned when returned.
             Type::Object { name, .. } => kebab(name),
             Type::Map { key, value } => format!("list<tuple<{}, {}>>", key.wit(), value.wit()),
-            // Not carried into Wasm; shown as its flat list.
-            Type::Array { item, .. } => format!("list<{}>", item.wit()),
+            // Its shape and its items' little-endian bytes.
+            Type::Array { .. } => "tuple<list<u64>, list<u8>>".into(),
             Type::Set { item } => format!("list<{}>", item.wit()),
             // Not in WIT 0.2; a component would import it as a function.
             Type::Callback { params, result } => format!(

@@ -31,6 +31,65 @@ def _wasmtime():
     return wasmtime
 
 
+def _numpy():
+    try:
+        import numpy
+    except ImportError:
+        raise TypeError("arrays in a Wasm build need NumPy: `pip install numpy`") from None
+    return numpy
+
+
+def _array_to(v, dtype, ndim, shape=None):
+    """An array argument as the component takes it: its shape and its items' little-endian bytes.
+    The item type and dimensions are checked as natively; a list is read as that item type."""
+    np = _numpy()
+    want = np.dtype(dtype)
+    if isinstance(v, (str, bytes)):
+        raise TypeError(f"must be an array of {want}, not {type(v).__name__}")
+    if hasattr(v, "__dlpack__") and not isinstance(v, np.ndarray):
+        v = np.from_dlpack(v)
+    if isinstance(v, np.ndarray) or isinstance(v, memoryview) or hasattr(v, "__array_interface__"):
+        a = np.asarray(v)
+        if a.dtype != want:
+            raise TypeError(f"is an array of {a.dtype}; it needs {want}")
+    else:
+        try:
+            a = np.asarray(v, dtype=want)
+        except (TypeError, ValueError) as e:
+            raise TypeError(f"can't be read as an array of {want}: {e}") from None
+    if ndim is not None and a.ndim != ndim:
+        raise TypeError(f"has {a.ndim} dimension{'s' if a.ndim != 1 else ''}; it needs {ndim}")
+    if shape is not None and tuple(a.shape) != tuple(shape):
+        raise ValueError(f"has shape {tuple(a.shape)}; it needs {tuple(shape)}")
+    a = np.ascontiguousarray(a, dtype=want.newbyteorder("<"))
+    return ([int(n) for n in a.shape], a.tobytes())
+
+
+def _array_from(v, dtype):
+    """An array result: a NumPy array of its own (a copy of the component's bytes)."""
+    np = _numpy()
+    shape, data = v
+    want = np.dtype(dtype)
+    a = np.frombuffer(bytes(data), dtype=want.newbyteorder("<")).reshape([int(n) for n in shape])
+    return a.astype(want, copy=True)
+
+
+def records_equal(self, other):
+    """``==`` for a record holding arrays: field by field, arrays by value."""
+    import dataclasses
+
+    if type(other) is not type(self):
+        return NotImplemented
+    for f in dataclasses.fields(self):
+        a, b = getattr(self, f.name), getattr(other, f.name)
+        if hasattr(a, "__array__") or hasattr(b, "__array__"):
+            if not _numpy().array_equal(a, b):
+                return False
+        elif a != b:
+            return False
+    return True
+
+
 class Component:
     def __init__(self, module_file, wasm_name, classes=None, callbacks=()):
         self._wt = _wasmtime()
@@ -102,7 +161,7 @@ class Component:
     def call(self, name, params, result, args):
         with self._lock:
             used = []
-            wasm_args = [self._to(a, d, used) for a, d in zip(args, params)]
+            wasm_args = self._args(name, params, args, used)
             try:
                 raw = self._invoke(self._func(name), wasm_args)
             finally:
@@ -115,7 +174,7 @@ class Component:
 
     # Classes: resources of the component, held as (resource, generation).
     def construct(self, res, params, args):
-        wasm_args = [self._to(a, d) for a, d in zip(args, params)]
+        wasm_args = self._args(res, params, args)
         with self._lock:
             raw = self._invoke(self._func(f"[constructor]{res}", True), wasm_args)
             return (raw, self._generation)
@@ -128,13 +187,13 @@ class Component:
         return held[0]
 
     def method(self, held, res, name, params, result, args):
-        wasm_args = [self._to(a, d) for a, d in zip(args, params)]
+        wasm_args = self._args(name, params, args)
         with self._lock:
             raw = self._invoke(self._func(f"[method]{res}.{name}", True), [self._live(held)] + wasm_args)
         return self._from(raw, result)
 
     def static(self, res, name, params, result, args):
-        wasm_args = [self._to(a, d) for a, d in zip(args, params)]
+        wasm_args = self._args(name, params, args)
         with self._lock:
             raw = self._invoke(self._func(f"[static]{res}.{name}", True), wasm_args)
         return self._from(raw, result)
@@ -144,6 +203,16 @@ class Component:
             return
         with self._lock:
             held[0].drop(self._store)
+
+    def _args(self, name, params, args, used=None):
+        """The arguments as wasmtime takes them; a value that doesn't fit names its position."""
+        out = []
+        for i, (a, d) in enumerate(zip(args, params)):
+            try:
+                out.append(self._to(a, d, used))
+            except (TypeError, ValueError) as e:
+                raise type(e)(f"{name.replace('-', '_')}() argument {i + 1} {e}") from None
+        return out
 
     # Python -> wasmtime
     def _to(self, v, d, used=None):
@@ -161,6 +230,13 @@ class Component:
             return v if isinstance(v, bytes) else bytes(v)
         if kind == "list":
             return [self._to(x, d[1]) for x in v]
+        if kind == "arr":
+            return _array_to(v, d[1], d[2], d[3] if len(d) > 3 else None)
+        if kind == "fixed":
+            items = list(v)
+            if len(items) != d[2]:
+                raise TypeError(f"must have {d[2]} items, not {len(items)}")
+            return [self._to(x, d[1]) for x in items]
         if kind == "opt":
             return None if v is None else self._to(v, d[1])
         if kind == "rec":
@@ -178,8 +254,10 @@ class Component:
         if d is None:
             return None
         kind = d[0]
-        if kind == "list":
+        if kind == "list" or kind == "fixed":
             return [self._from(x, d[1]) for x in v]
+        if kind == "arr":
+            return _array_from(v, d[1])
         if kind == "opt":
             return None if v is None else self._from(v, d[1])
         if kind == "rec":

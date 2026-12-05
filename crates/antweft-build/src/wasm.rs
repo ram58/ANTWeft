@@ -343,7 +343,7 @@ pub fn build_wasm(
             )
         })?;
         rm.path = m.path.clone();
-        let (manifest, guest) = antweft_gen::wasm_guest(&names, &rm, &user_dir);
+        let (manifest, guest) = antweft_gen::wasm_guest(&names, &rm, &user_dir, None);
         write_if_changed(&ws.join(&guest_dir).join("Cargo.toml"), &manifest)?;
         write_if_changed(&ws.join(&guest_dir).join("lib.rs"), &guest)?;
         write_if_changed(
@@ -365,7 +365,9 @@ pub fn build_wasm(
         // A crate folder: the guest depends on it, built from its own Cargo.toml for Wasm.
         if let Some(c) = &m.cargo {
             let dir = root.join(&c.dir);
-            let (manifest, lib) = antweft_gen::wasm_guest_on(&names, m, &c.package, &dir.to_string_lossy());
+            let deps = std::fs::read_to_string(dir.join("Cargo.toml")).ok();
+            let (manifest, lib) =
+                antweft_gen::wasm_guest_on(&names, m, &c.package, &dir.to_string_lossy(), deps.as_deref());
             write_if_changed(&ws.join(&guest_dir).join("Cargo.toml"), &manifest)?;
             write_if_changed(&ws.join(&guest_dir).join("lib.rs"), &lib)?;
             write_if_changed(
@@ -378,16 +380,12 @@ pub fn build_wasm(
         }
         let user_dir = format!("user-{}", m.name);
         let source = root.join(&m.path);
+        let deps = crate::deps::rust_dependencies(root, m)?;
         write_if_changed(
             &ws.join(&user_dir).join("Cargo.toml"),
-            &antweft_gen::user_crate_manifest(
-                &names,
-                &source,
-                false,
-                crate::deps::rust_dependencies(root, m)?.as_deref(),
-            ),
+            &antweft_gen::user_crate_manifest(&names, &source, false, deps.as_deref()),
         )?;
-        let (manifest, lib) = antweft_gen::wasm_guest(&names, m, &user_dir);
+        let (manifest, lib) = antweft_gen::wasm_guest(&names, m, &user_dir, deps.as_deref());
         write_if_changed(&ws.join(&guest_dir).join("Cargo.toml"), &manifest)?;
         write_if_changed(&ws.join(&guest_dir).join("lib.rs"), &lib)?;
         write_if_changed(

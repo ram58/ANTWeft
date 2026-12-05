@@ -67,11 +67,12 @@ pub fn not_in_wasm(f: &Function) -> Option<String> {
             Type::List { item, .. } => carried(item),
             Type::Option { some } => carried(some),
             Type::Result { ok, err } => ok.as_deref().is_none_or(carried) && carried(err),
-            // A fixed-size array field doesn't cross into Wasm yet.
-            Type::Record(r) => r
-                .fields
-                .iter()
-                .all(|f| f.len.is_none() && f.shape.is_empty() && carried(&f.ty)),
+            // Fixed-size array fields too: lists of their length, and arrays.
+            Type::Record(r) => r.fields.iter().all(|f| carried(&f.ty)),
+            // An array read, or made and returned: its shape and bytes (see `aw_nd_from`).
+            Type::Array {
+                mutable: false, item, ..
+            } => carried(item),
             Type::Enum(_) => true,
             // A callback crosses as a slot number; the component calls the host back.
             Type::Callback { params, result } => {
@@ -79,6 +80,15 @@ pub fn not_in_wasm(f: &Function) -> Option<String> {
             }
             Type::Object { .. } | Type::Map { .. } | Type::Set { .. } | Type::Array { .. } => false,
         }
+    }
+    if f.params
+        .iter()
+        .any(|p| matches!(p.ty, Type::Array { mutable: true, .. }))
+    {
+        return Some(
+            "it writes into an array, which a Wasm component can't: its memory is its own (return the array instead)"
+                .into(),
+        );
     }
     if f.params
         .iter()
@@ -121,6 +131,9 @@ fn plain_wit(t: &Type) -> bool {
         Type::Bool | Type::Int { .. } | Type::Float { .. } | Type::String | Type::Bytes => true,
         Type::List { item, .. } => plain_wit(item),
         Type::Option { some } => plain_wit(some),
+        Type::Array {
+            mutable: false, item, ..
+        } => plain_wit(item),
         _ => false,
     }
 }
@@ -352,6 +365,14 @@ pub fn wit_world(names: &Names, module: &Module) -> String {
 /// A WIT value (`expr`, of `wit-bindgen`'s type for `t`) as the user's owned type.
 fn to_user(expr: &str, t: &Type) -> String {
     match t {
+        // A view of the array made from the host's shape and bytes (alive for the call).
+        Type::Array { item, ndim, .. } => {
+            format!(
+                "aw_nd_from::<{}, {}>({expr}).view()",
+                wit_rust_type(item),
+                nd_dim(*ndim)
+            )
+        }
         Type::Record(r) => format!("<user::{}>::from({expr})", r.name),
         Type::Enum(e) => format!("<user::{}>::from({expr})", e.name),
         Type::List { item, .. } if needs_conversion(item) => {
@@ -368,6 +389,7 @@ fn to_user(expr: &str, t: &Type) -> String {
 /// A user value (`expr`, of the user's type for `t`) as `wit-bindgen`'s type.
 fn from_user(expr: &str, t: &Type) -> String {
     match t {
+        Type::Array { .. } => format!("aw_nd_to({expr})"),
         Type::Record(r) => format!("{}::from({expr})", camel(&kebab(&r.name))),
         Type::Enum(e) => format!("{}::from({expr})", camel(&kebab(&e.name))),
         Type::List { item, .. } if needs_conversion(item) => {
@@ -393,7 +415,7 @@ fn from_user(expr: &str, t: &Type) -> String {
 
 fn needs_conversion(t: &Type) -> bool {
     match t {
-        Type::Record(_) | Type::Enum(_) | Type::Result { .. } => true,
+        Type::Record(_) | Type::Enum(_) | Type::Result { .. } | Type::Array { .. } => true,
         Type::List { item, .. } => needs_conversion(item),
         Type::Option { some } => needs_conversion(some),
         _ => false,
@@ -402,14 +424,26 @@ fn needs_conversion(t: &Type) -> bool {
 
 /// The guest crate around the user's crate: `(Cargo.toml, src/lib.rs)`. `user_dir` is the
 /// user crate's folder, relative to the guest's.
-pub fn wasm_guest(names: &Names, module: &Module, user_dir: &str) -> (String, String) {
-    wasm_guest_on(names, module, &names.user_crate, &format!("../{user_dir}"))
+pub fn wasm_guest(names: &Names, module: &Module, user_dir: &str, deps: Option<&str>) -> (String, String) {
+    wasm_guest_on(names, module, &names.user_crate, &format!("../{user_dir}"), deps)
 }
 
 /// [`wasm_guest`] over any user crate: `package` is its Cargo package name and `path` its folder
 /// (a crate folder with its own `Cargo.toml`).
-pub fn wasm_guest_on(names: &Names, module: &Module, package: &str, path: &str) -> (String, String) {
-    let manifest = format!(
+pub fn wasm_guest_on(
+    names: &Names,
+    module: &Module,
+    package: &str,
+    path: &str,
+    deps: Option<&str>,
+) -> (String, String) {
+    let functions = wasm_functions(module);
+    // Arrays: the guest names the user's own `ndarray` (the version in their dependencies).
+    let ndarray = wasm_uses_arrays(module, &functions).then(|| {
+        deps.and_then(|d| crate::rust::dependency_line(d, "ndarray"))
+            .unwrap_or_else(|| "ndarray = \"0.16\"".into())
+    });
+    let mut manifest = format!(
         "# Generated by Antweft. Don't edit: it's rewritten on every build.\n\
          [package]\nname = {}\nversion = \"0.0.0\"\nedition = \"2024\"\npublish = false\n\n\
          [lib]\npath = \"lib.rs\"\ncrate-type = [\"cdylib\"]\n\n\
@@ -418,7 +452,10 @@ pub fn wasm_guest_on(names: &Names, module: &Module, package: &str, path: &str) 
         quoted(package),
         quoted(&path.replace('\\', "/")),
     );
-    let functions = wasm_functions(module);
+    if let Some(line) = &ndarray {
+        manifest.push_str(line);
+        manifest.push('\n');
+    }
     let world = kebab(&names.module);
     let mut s = format!(
         "// Generated by Antweft. Don't edit: it's rewritten on every build.\n\
@@ -434,22 +471,40 @@ pub fn wasm_guest_on(names: &Names, module: &Module, package: &str, path: &str) 
                     .fields
                     .iter()
                     .map(|f| {
-                        format!(
-                            "{}: {}",
-                            f.name,
-                            to_user(&format!("v.{}", snake(&kebab(&f.name))), &f.ty)
-                        )
+                        let v = format!("v.{}", snake(&kebab(&f.name)));
+                        let value = match (&f.ty, f.len) {
+                            // A fixed-size array: its items (the host checked how many).
+                            (Type::List { .. }, Some(n)) => {
+                                format!("<[_; {n}]>::try_from({v}).expect(\"the host sent {n} items\")")
+                            }
+                            (Type::Array { item, .. }, None) => {
+                                format!("aw_fixed_from::<{}, {}>({v})", f.native, wit_rust_type(item))
+                            }
+                            (t, _) => to_user(&v, t),
+                        };
+                        format!("{}: {value}", f.name)
                     })
                     .collect();
                 let from: Vec<String> = r
                     .fields
                     .iter()
                     .map(|f| {
-                        format!(
-                            "{}: {}",
-                            snake(&kebab(&f.name)),
-                            from_user(&format!("v.{}", f.name), &f.ty)
-                        )
+                        let v = format!("v.{}", f.name);
+                        let value = match (&f.ty, f.len) {
+                            (Type::List { .. }, Some(_)) => format!("{v}.to_vec()"),
+                            (Type::Array { item, .. }, None) => format!(
+                                "aw_fixed_to::<{}, {}>({v}, &[{}])",
+                                f.native,
+                                wit_rust_type(item),
+                                f.shape
+                                    .iter()
+                                    .map(|d| format!("{d}u64"))
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            ),
+                            (t, _) => from_user(&v, t),
+                        };
+                        format!("{}: {value}", snake(&kebab(&f.name)))
                     })
                     .collect();
                 let _ = writeln!(
@@ -483,6 +538,10 @@ pub fn wasm_guest_on(names: &Names, module: &Module, package: &str, path: &str) 
                 );
             }
         }
+    }
+    s.push_str(GUEST_ITEMS);
+    if ndarray.is_some() {
+        s.push_str(GUEST_ARRAYS);
     }
     let _ = writeln!(s, "struct Component;\n");
     // The user's traits in scope, for trait methods; a glob import gives way to every name here.
@@ -696,8 +755,101 @@ fn wit_rust_type(t: &Type) -> String {
         ),
         Type::Record(r) => camel(&kebab(&r.name)),
         Type::Enum(e) => camel(&kebab(&e.name)),
+        Type::Array { .. } => "(Vec<u64>, Vec<u8>)".into(),
         other => unreachable!("not carried into Wasm: {other:?}"),
     }
+}
+
+/// `ndarray`'s dimension type for `ndim` dimensions (`IxDyn` for any).
+fn nd_dim(ndim: Option<u8>) -> String {
+    ndim.map_or("::ndarray::IxDyn".to_string(), |n| format!("::ndarray::Ix{n}"))
+}
+
+/// Arrays in the guest: built from and turned into their shape and little-endian bytes. A
+/// record's fixed-size array fields use the same bytes.
+const GUEST_ITEMS: &str = r#"
+/// An array item as little-endian bytes (Wasm's own order).
+trait AwItem: Sized + Copy {
+    const N: usize;
+    fn get(b: &[u8]) -> Self;
+    fn put(self, out: &mut Vec<u8>);
+}
+macro_rules! aw_item {
+    ($($t:ty),*) => {$(
+        impl AwItem for $t {
+            const N: usize = std::mem::size_of::<$t>();
+            fn get(b: &[u8]) -> Self { <$t>::from_le_bytes(b.try_into().expect("whole items")) }
+            fn put(self, out: &mut Vec<u8>) { out.extend_from_slice(&self.to_le_bytes()) }
+        }
+    )*};
+}
+aw_item!(i8, i16, i32, i64, u8, u16, u32, u64, f32, f64);
+impl AwItem for bool {
+    const N: usize = 1;
+    fn get(b: &[u8]) -> Self { b[0] != 0 }
+    fn put(self, out: &mut Vec<u8>) { out.push(self as u8) }
+}
+/// A fixed-size array field (`[[f32; 3]; 4]`) from the host's bytes, which it checked.
+#[allow(dead_code)]
+fn aw_fixed_from<A: Copy, T: AwItem>(a: (Vec<u64>, Vec<u8>)) -> A {
+    let n = std::mem::size_of::<A>() / std::mem::size_of::<T>();
+    let v: Vec<T> = a.1.chunks_exact(T::N).map(T::get).collect();
+    assert_eq!(v.len(), n, "the host sent {} items for {}", v.len(), n);
+    let mut out = std::mem::MaybeUninit::<A>::zeroed();
+    // SAFETY: `A` is a nested array of `T`: `n` of them, one after another.
+    unsafe {
+        std::ptr::copy_nonoverlapping(v.as_ptr(), out.as_mut_ptr() as *mut T, n);
+        out.assume_init()
+    }
+}
+/// A fixed-size array field as its shape and bytes.
+#[allow(dead_code)]
+fn aw_fixed_to<A: Copy, T: AwItem>(a: A, shape: &[u64]) -> (Vec<u64>, Vec<u8>) {
+    let n = std::mem::size_of::<A>() / std::mem::size_of::<T>();
+    // SAFETY: as above.
+    let items = unsafe { std::slice::from_raw_parts(&a as *const A as *const T, n) };
+    let mut out = Vec::with_capacity(n * T::N);
+    for x in items {
+        x.put(&mut out);
+    }
+    (shape.to_vec(), out)
+}
+"#;
+
+/// The guest's `ndarray` conversions, for functions taking or returning arrays.
+const GUEST_ARRAYS: &str = r#"
+/// An array argument from the host's shape and bytes (it checked the item type and dimensions).
+fn aw_nd_from<T: AwItem, D: ::ndarray::Dimension>(a: (Vec<u64>, Vec<u8>)) -> ::ndarray::Array<T, D> {
+    let shape: Vec<usize> = a.0.iter().map(|&d| d as usize).collect();
+    let v: Vec<T> = a.1.chunks_exact(T::N).map(T::get).collect();
+    ::ndarray::Array::from_shape_vec(::ndarray::IxDyn(&shape), v)
+        .expect("the host sent a whole array")
+        .into_dimensionality::<D>()
+        .expect("the host checked the number of dimensions")
+}
+/// An array result as its shape and bytes, in row-major order.
+fn aw_nd_to<T: AwItem, D: ::ndarray::Dimension>(a: ::ndarray::Array<T, D>) -> (Vec<u64>, Vec<u8>) {
+    let shape = a.shape().iter().map(|&d| d as u64).collect();
+    let mut out = Vec::with_capacity(a.len() * T::N);
+    for x in a.iter() {
+        x.put(&mut out);
+    }
+    (shape, out)
+}
+"#;
+
+/// Does the Wasm build of `module` pass arrays (so the guest needs `ndarray`)?
+fn wasm_uses_arrays(module: &Module, functions: &[&Function]) -> bool {
+    let has = |f: &Function| {
+        f.params.iter().map(|p| &p.ty).chain(f.result.as_ref()).any(|t| {
+            matches!(t, Type::Array { .. })
+                || matches!(t, Type::Result { ok: Some(o), .. } if matches!(**o, Type::Array { .. }))
+        })
+    };
+    functions.iter().any(|f| has(f))
+        || wasm_classes(module).iter().any(|k| {
+            has(k.ctor) || k.methods.iter().any(|m| has(&m.function)) || k.statics.iter().any(|f| has(f))
+        })
 }
 
 /// A Python literal describing `t` for `antweft._wasm`'s converters.
@@ -710,6 +862,11 @@ fn py_desc(t: &Type) -> String {
         Type::Option { some } => format!("('opt', {})", py_desc(some)),
         Type::Result { ok, .. } => format!("('result', {})", ok.as_deref().map_or("None".into(), py_desc)),
         Type::Record(r) => format!("('rec', {})", r.name),
+        Type::Array { item, ndim, .. } => format!(
+            "('arr', {}, {})",
+            quoted(&item.numpy_dtype()),
+            ndim.map_or("None".into(), |n| n.to_string())
+        ),
         Type::Enum(e) => format!("('enum', {})", e.name),
         Type::Callback { .. } => "('cb',)".into(),
         other => unreachable!("not carried into Wasm: {other:?}"),
@@ -748,20 +905,46 @@ pub fn wasm_python(names: &Names, module: &Module) -> String {
     for d in definitions(module, &functions) {
         match d {
             Definition::Record(r) => {
-                let _ = writeln!(s, "\n@_dc.dataclass(frozen=True)\nclass {}:", r.name);
+                // A record holding arrays compares by value and isn't hashable, as natively.
+                let arrays = r.fields.iter().any(|f| !f.shape.is_empty());
+                let _ = writeln!(
+                    s,
+                    "\n@_dc.dataclass(frozen=True{})\nclass {}:",
+                    if arrays { ", eq=False" } else { "" },
+                    r.name
+                );
                 for f in &r.fields {
-                    let _ = writeln!(s, "    {}: {}", f.name, f.ty.python());
+                    let ann = if f.shape.is_empty() {
+                        f.ty.python()
+                    } else {
+                        "object".into()
+                    };
+                    let _ = writeln!(s, "    {}: {ann}", f.name);
+                }
+                if arrays {
+                    s.push_str("    __hash__ = None\n    __eq__ = _wasm.records_equal\n");
                 }
                 let fields: Vec<String> = r
                     .fields
                     .iter()
                     .map(|f| {
-                        format!(
-                            "({}, {}, {})",
-                            quoted(&f.name),
-                            quoted(&kebab(&f.name)),
-                            py_desc(&f.ty)
-                        )
+                        let desc = match (&f.ty, f.len) {
+                            (Type::List { item, .. }, Some(n)) => {
+                                format!("('fixed', {}, {n})", py_desc(item))
+                            }
+                            (Type::Array { item, .. }, None) => format!(
+                                "('arr', {}, {}, ({},))",
+                                quoted(&item.numpy_dtype()),
+                                f.shape.len(),
+                                f.shape
+                                    .iter()
+                                    .map(|d| d.to_string())
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            ),
+                            (t, _) => py_desc(t),
+                        };
+                        format!("({}, {}, {desc})", quoted(&f.name), quoted(&kebab(&f.name)))
                     })
                     .collect();
                 let _ = writeln!(s, "\n\n{}._aw_fields = [{}]\n", r.name, fields.join(", "));

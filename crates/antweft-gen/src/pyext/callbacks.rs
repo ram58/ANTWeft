@@ -227,6 +227,18 @@ pub(super) fn trampolines(f: &Function, shown: &str) -> String {
             };
             let _ = writeln!(body, "        if (!(pa[{k}] = {value})) goto fail;");
         }
+        // An array the callback may write into: what Python's copy holds goes back.
+        let mut write_back = String::new();
+        for (k, (t, _)) in params.iter().enumerate() {
+            if matches!(t, Type::Array { mutable: true, .. }) {
+                let _ = write!(
+                    write_back,
+                    "        {{\n            Py_buffer wb;\n            if (PyObject_GetBuffer(pa[{k}], &wb, PyBUF_C_CONTIGUOUS) < 0) goto fail;\n            \
+                     if ((size_t)wb.len == a->f{k}.bytes) memcpy(a->f{k}.ptr, wb.buf, a->f{k}.bytes);\n            \
+                     PyBuffer_Release(&wb);\n        }}\n"
+                );
+            }
+        }
         let fname = c_str(shown);
         let path = c_str(&format!("{}()", p.name));
         let bad = format!(
@@ -263,6 +275,14 @@ pub(super) fn trampolines(f: &Function, shown: &str) -> String {
                     Type::Bytes => format!(
                         "        if (aw_buf_in(r, {fname}, {path}, &c->ar, (aw_buf *)out) < 0) goto bad;\n"
                     ),
+                    // An array: checked like an argument, held in the call's arena until it ends.
+                    Type::Array { item, ndim, .. } => {
+                        let (kd, size) = super::arrays::kind(item);
+                        format!(
+                            "        if (aw_array_in(r, {fname}, {path}, '{kd}', {size}, {}, 0, &c->ar, (aw_array *)out) < 0) goto bad;\n",
+                            ndim.map_or(-1, i32::from)
+                        )
+                    }
                     other => format!(
                         "        if (aw_in_{}(r, {fname}, {path}, &c->ar, ({cty} *)out) < 0) goto bad;\n",
                         mangle(other)
@@ -277,7 +297,7 @@ pub(super) fn trampolines(f: &Function, shown: &str) -> String {
              aw_gil g = aw_gil_take(); /* a callback takes the GIL */\n    int32_t rc = 0;\n    \
              PyObject *pa[{cap}] = {{0}};\n    PyObject *r = NULL;\n    \
              if (c->type) {{\n        rc = 1; /* it already failed: stop the others too */\n        goto end;\n    }}\n    {{\n{body}        \
-             r = aw_vectorcall(c->fn, pa, {n});\n        if (!r) goto fail;\n{convert}        goto end;\n    }}\n\
+             r = aw_vectorcall(c->fn, pa, {n});\n        if (!r) goto fail;\n{write_back}{convert}        goto end;\n    }}\n\
              {bad_label}\
              fail:\n    rc = 1;\n    aw_cb_fail(c);\n\
              end:\n    Py_XDECREF(r);\n    for (int k = 0; k < {cap}; k++) Py_XDECREF(pa[k]);\n    aw_gil_give(g);\n    return rc;\n}}\n\n",

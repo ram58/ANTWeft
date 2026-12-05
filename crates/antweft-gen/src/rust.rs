@@ -438,11 +438,13 @@ unsafe fn aw_nd_view_mut<'a, T, D: ::ndarray::Dimension>(a: AwArray) -> ::ndarra
     let v = unsafe { ::ndarray::ArrayViewMut::from_shape_ptr(::ndarray::IxDyn(&a.shape[..a.ndim]), aw_arr_ptr::<T>(a)) };
     v.into_dimensionality::<D>().expect("the extension module checked the number of dimensions")
 }
-/// A callback's array argument: its items in row-major order, borrowed for the call.
-fn aw_nd_arg<T, D: ::ndarray::Dimension>(a: &::ndarray::CowArray<'_, T, D>) -> AwArray {
+/// A callback's array argument: its items (in row-major order: the caller made sure), lent for
+/// the call. `ptr` is where the extension writes back a callback's changes.
+fn aw_nd_arg<T>(ptr: *mut T, shape: &[usize]) -> AwArray {
     let mut s = [0usize; 8];
-    s[..a.ndim()].copy_from_slice(a.shape());
-    AwArray { ptr: a.as_ptr() as *mut u8, ndim: a.ndim(), shape: s, bytes: a.len() * std::mem::size_of::<T>(), align: std::mem::align_of::<T>() }
+    s[..shape.len()].copy_from_slice(shape);
+    let n: usize = shape.iter().product();
+    AwArray { ptr: ptr as *mut u8, ndim: shape.len(), shape: s, bytes: n * std::mem::size_of::<T>(), align: std::mem::align_of::<T>() }
 }
 /// An array result: its own memory when it's one row-major block, otherwise a row-major copy.
 fn aw_nd_out<T: Clone, D: ::ndarray::Dimension>(a: ::ndarray::Array<T, D>) -> AwArray {
@@ -467,7 +469,7 @@ fn module_uses_ndarray(module: &Module) -> bool {
     let f_uses = |f: &Function| {
         f.params.iter().any(|p| {
             nd(&p.ty, &p.native)
-                || matches!(&p.ty, Type::Callback { params, .. } if params.iter().any(|(t, _)| matches!(t, Type::Array { .. })))
+                || matches!(&p.ty, Type::Callback { params, result } if params.iter().any(|(t, _)| matches!(t, Type::Array { .. })) || matches!(result.as_deref(), Some(Type::Array { .. })))
         })
             || f.result
                 .as_ref()
@@ -922,18 +924,26 @@ fn callback_closure(a: &str, params: &[(Type, String)], result: Option<&Type>) -
     let mut init = Vec::new();
     let mut frees = String::new();
     let mut before = String::new();
+    let mut after = String::new();
     for (i, (t, native)) in params.iter().enumerate() {
         // An `ndarray` view: its items in row-major order (a copy only when it isn't), which
         // the extension copies into a NumPy array for Python.
-        if let Type::Array { item, ndim, .. } = t {
-            let dim = ndim.map_or("::ndarray::IxDyn".to_string(), |n| format!("::ndarray::Ix{n}"));
-            decl.push(format!(
-                "x{i}: ::ndarray::ArrayView<'_, {}, {dim}>",
-                raw_type(item)
-            ));
+        if let Type::Array { item, ndim, mutable } = t {
+            let (it, dim) = (raw_type(item), nd_dim(*ndim));
             let _ = write!(fields, "f{i}: AwArray, ");
-            let _ = write!(before, "let c{i} = x{i}.as_standard_layout(); ");
-            init.push(format!("f{i}: aw_nd_arg(&c{i})"));
+            if *mutable {
+                // Python writes into a copy; what it holds afterwards goes back into the view.
+                decl.push(format!("mut x{i}: ::ndarray::ArrayViewMut<'_, {it}, {dim}>"));
+                let _ = write!(before, "let mut c{i} = x{i}.as_standard_layout().into_owned(); ");
+                init.push(format!("f{i}: aw_nd_arg(c{i}.as_mut_ptr(), c{i}.shape())"));
+                let _ = write!(after, "x{i}.assign(&c{i}); ");
+            } else {
+                decl.push(format!("x{i}: ::ndarray::ArrayView<'_, {it}, {dim}>"));
+                let _ = write!(before, "let c{i} = x{i}.as_standard_layout(); ");
+                init.push(format!(
+                    "f{i}: aw_nd_arg(c{i}.as_ptr() as *mut {it}, c{i}.shape())"
+                ));
+            }
             continue;
         }
         // The closure's parameter types as the user's `Fn` names them, with their types qualified.
@@ -972,10 +982,21 @@ fn callback_closure(a: &str, params: &[(Type, String)], result: Option<&Type>) -
                 Type::Int { .. } | Type::Float { .. } | Type::Bool => {
                     "(unsafe { out.assume_init() }) as _".to_string()
                 }
+                // An array Python returned (held until the call ends): Rust's own copy.
+                Type::Array { item, ndim, .. } => format!(
+                    "unsafe {{ aw_nd_view::<{}, {}>(out.assume_init()) }}.to_owned()",
+                    raw_type(item),
+                    nd_dim(*ndim)
+                ),
                 _ => "unsafe { FromAw::from_raw(out.assume_init()) }".to_string(),
             };
             (
-                owned_type(t),
+                match t {
+                    Type::Array { item, ndim, .. } => {
+                        format!("::ndarray::Array<{}, {}>", raw_type(item), nd_dim(*ndim))
+                    }
+                    t => owned_type(t),
+                },
                 format!("let mut out = std::mem::MaybeUninit::<{raw}>::zeroed(); "),
                 "out.as_mut_ptr() as *mut std::ffi::c_void".to_string(),
                 conv,
@@ -985,10 +1006,15 @@ fn callback_closure(a: &str, params: &[(Type, String)], result: Option<&Type>) -
     format!(
         "let f_{a} = move |{}| -> {ret_ty} {{ #[repr(C)] struct Raw {{ {fields} }} {before}let raw = Raw {{ {} }}; {out_decl}\
          let rc = {a}.invoke(&raw as *const Raw as *const std::ffi::c_void, {out_ptr}); \
-         {frees}if rc != 0 {{ std::panic::resume_unwind(Box::new(AwPythonRaised)); }} {convert} }};",
+         {frees}if rc != 0 {{ std::panic::resume_unwind(Box::new(AwPythonRaised)); }} {after}{convert} }};",
         decl.join(", "),
         init.join(", "),
     )
+}
+
+/// `ndarray`'s dimension type for `ndim` dimensions (`IxDyn` for any).
+fn nd_dim(ndim: Option<u8>) -> String {
+    ndim.map_or("::ndarray::IxDyn".to_string(), |n| format!("::ndarray::Ix{n}"))
 }
 
 /// What a shim calls: a free function, a class's static function, or a method.
