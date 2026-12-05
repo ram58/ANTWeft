@@ -168,11 +168,12 @@ pub fn build(
     for d in [&build_dir, &py_dir] {
         std::fs::create_dir_all(d).map_err(|e| BuildError::io(e, d))?;
     }
-    // Sanitized on Windows: ASan's runtime DLL beside the modules, and the launcher Python runs
-    // in, which has that runtime from the start (see `asan_launcher`).
+    // Sanitized on Windows: the launcher Python runs in, with ASan's runtime DLL beside it, so
+    // it's loaded from the start (see `asan_launcher`). Only there: the modules use the one
+    // already loaded, and a second copy (beside them) would be a second, separate runtime.
     if tc.cc.is_msvc_clang() {
         let dll = toolchain::windows_asan_runtime()?;
-        copy_if_changed(&dll, &py_dir)?;
+        let _ = std::fs::remove_file(py_dir.join(dll.file_name().expect("a file")));
         copy_if_changed(&dll, &build_dir)?;
         asan_launcher(&build_dir, py, tc)?;
     }
@@ -223,9 +224,6 @@ pub fn build(
     let mut keep = native.as_ref().map(core::NativeCore::files).unwrap_or_default();
     if modules.iter().any(|m| m.lang == Lang::Go) {
         keep.push(go::library_name(&go::library_stem(root, modules)));
-    }
-    if tc.cc.is_msvc_clang() {
-        keep.push("clang_rt.asan_dynamic-x86_64.dll".into());
     }
     remove_stale_modules(&py_dir, modules, &py.ext_suffix, &keep);
     remove_set_aside(&build_dir);
