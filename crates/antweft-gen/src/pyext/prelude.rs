@@ -1537,7 +1537,20 @@ static LONG WINAPI aw_on_crash(EXCEPTION_POINTERS *info) {
     return EXCEPTION_CONTINUE_SEARCH; /* faulthandler (or Windows) handles it next */
 }
 
+/* Not under AddressSanitizer: it maps its shadow memory by catching access violations, and a
+   handler ahead of it (instrumented itself) would fault again inside; ASan names crashes itself. */
+#if defined(__SANITIZE_ADDRESS__)
+#define AW_ASAN 1
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define AW_ASAN 1
+#endif
+#endif
+#ifdef AW_ASAN
+static void aw_install_crash_names(void) { (void)aw_on_crash; }
+#else
 static void aw_install_crash_names(void) { AddVectoredExceptionHandler(1, aw_on_crash); }
+#endif
 #else
 static const int aw_signals[] = {SIGSEGV, SIGBUS, SIGFPE, SIGILL, SIGABRT};
 static struct sigaction aw_previous[5];
