@@ -384,7 +384,12 @@ fn exec_python(
     py_dir: Option<&Path>,
     wasmtime: Option<&Path>,
 ) -> ExitCode {
-    let mut cmd = Command::new(python);
+    // Sanitized on Windows: the launcher with ASan's runtime from the start, running `python`.
+    let launcher = py_dir
+        .and_then(Path::parent)
+        .map(|out| antweft_build::asan_launcher_path(&out.join("build")))
+        .filter(|l| antweft_build::toolchain::sanitize() && cfg!(windows) && l.is_file());
+    let mut cmd = Command::new(launcher.as_deref().unwrap_or(python));
     cmd.arg("-X").arg("faulthandler").arg(file).args(args);
     if antweft_build::toolchain::sanitize() {
         match antweft_build::toolchain::sanitize_env(python) {

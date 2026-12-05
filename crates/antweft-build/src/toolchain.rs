@@ -381,7 +381,7 @@ pub fn is_sanitize_flag(a: &str) -> bool {
 /// stop at the first error. Leak checking is off: Python keeps memory on purpose at exit.
 pub fn sanitize_env(python: &Path) -> Result<Vec<(String, String)>, BuildError> {
     if cfg!(windows) {
-        return windows_sanitize_env();
+        return windows_sanitize_env(python);
     }
     if cfg!(target_os = "macos") && hardened(python) {
         return Err(BuildError::new(
@@ -528,7 +528,7 @@ pub fn windows_asan_runtime() -> Result<PathBuf, BuildError> {
 
 /// Windows: the ASan runtime's folder on PATH too (for anything else that loads it), and the
 /// same options as elsewhere.
-fn windows_sanitize_env() -> Result<Vec<(String, String)>, BuildError> {
+fn windows_sanitize_env(python: &Path) -> Result<Vec<(String, String)>, BuildError> {
     let runtime = windows_asan_runtime()?;
     let mut paths = vec![runtime.parent().map(Path::to_path_buf).unwrap_or_default()];
     if let Some(p) = std::env::var_os("PATH") {
@@ -542,6 +542,11 @@ fn windows_sanitize_env() -> Result<Vec<(String, String)>, BuildError> {
         options = format!("{options}:{user}");
     }
     Ok(vec![
+        // The real Python, which the ASan launcher runs (`antweft_build::asan_launcher_path`).
+        (
+            "ANTWEFT_REAL_PYTHON".to_string(),
+            python.to_string_lossy().into_owned(),
+        ),
         ("PATH".to_string(), path.to_string_lossy().into_owned()),
         ("PYTHONMALLOC".to_string(), "malloc".to_string()),
         ("ASAN_OPTIONS".to_string(), options),
