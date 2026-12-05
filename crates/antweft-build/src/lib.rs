@@ -152,6 +152,16 @@ pub fn build(
     color: bool,
     log: Log,
 ) -> Result<Built, BuildError> {
+    // cgo builds for MinGW and the sanitizer for MSVC: on Windows the two can't meet.
+    if tc.cc.is_msvc_clang()
+        && let Some(m) = modules.iter().find(|m| m.lang == antweft_core::Lang::Go)
+    {
+        return Err(BuildError::new(
+            "Go files can't be built with --sanitize on Windows: cgo needs MinGW, and the sanitizer MSVC",
+            m.path.display().to_string(),
+            "run Go code under --sanitize on Linux or macOS, or leave it out here with antweft.toml's `exclude`",
+        ));
+    }
     let out = root.join(".antweft");
     let build_dir = out.join("build");
     let py_dir = out.join("py");
@@ -1299,7 +1309,8 @@ pub(crate) fn link_command(
 ) -> Result<Vec<String>, BuildError> {
     let s = |p: &Path| p.to_string_lossy().into_owned();
     let mut cmd = tc.cc.command();
-    cmd.extend(["-O2", "-shared", "-fPIC"].map(String::from));
+    cmd.extend(["-O2", "-shared"].map(String::from));
+    cmd.extend(tc.cc.pic());
     if py.gil_disabled {
         cmd.push("-DPy_GIL_DISABLED=1".into());
     }

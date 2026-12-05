@@ -522,9 +522,10 @@ fn ejected_native_cores_build_and_run_without_antweft() {
 // --- --sanitize address ------------------------------------------------------------
 
 /// Under `--sanitize address`, a heap overflow in a C file is reported with its file and line
-/// and the program stops; correct code runs as usual. Linux: macOS needs a Python without the
-/// hardened runtime (python.org's has it), which the test machines don't all have.
-#[cfg(target_os = "linux")]
+/// and the program stops; correct code runs as usual. Linux and Windows (clang for MSVC): macOS
+/// needs a Python without the hardened runtime (python.org's has it), which the test machines
+/// don't all have.
+#[cfg(any(target_os = "linux", windows))]
 #[test]
 fn the_address_sanitizer_catches_a_c_overflow() {
     let c = "#include <stdint.h>\n#include <stdlib.h>\n\

@@ -25,7 +25,8 @@ pub(crate) fn build(
     let fresh = staging.join(crate::core::lib_file(EXPORTS_LIB));
     let s = |p: &Path| p.to_string_lossy().into_owned();
     let mut cmd = tc.cc.command();
-    cmd.extend(["-O2", "-shared", "-fPIC"].map(String::from));
+    cmd.extend(["-O2", "-shared"].map(String::from));
+    cmd.extend(tc.cc.pic());
     if py.gil_disabled {
         cmd.push("-DPy_GIL_DISABLED=1".into());
     }
@@ -39,7 +40,7 @@ pub(crate) fn build(
     let implib = dest.with_file_name(format!("lib{EXPORTS_LIB}.dll.a"));
     if cfg!(windows) {
         cmd.push(s(&py.windows_import_lib()));
-        cmd.push(format!("-Wl,--out-implib,{}", implib.display()));
+        cmd.push(tc.cc.implib_flag(&implib));
     } else if cfg!(target_os = "macos") {
         // Python's own symbols come from the process, as for an extension module.
         cmd.push("-Wl,-undefined,dynamic_lookup".into());

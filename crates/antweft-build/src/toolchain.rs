@@ -80,18 +80,58 @@ impl CCompiler {
                             .file_name()
                             .map(|n| n.to_string_lossy().into_owned())
                             .unwrap_or_default();
-                        let swapped = match name.as_str() {
+                        // `clang.exe` → `clang++.exe` on Windows.
+                        let (stem, exe) = match name.strip_suffix(".exe") {
+                            Some(s) => (s.to_string(), ".exe"),
+                            None => (name.clone(), ""),
+                        };
+                        let swapped = match stem.as_str() {
                             "cc" => "c++".to_string(),
                             n if n.ends_with("clang") => format!("{n}++"),
                             n if n.ends_with("gcc") => format!("{}g++", &n[..n.len() - 3]),
                             _ => "c++".to_string(),
                         };
-                        p.with_file_name(swapped).to_string_lossy().into_owned()
+                        p.with_file_name(format!("{swapped}{exe}"))
+                            .to_string_lossy()
+                            .into_owned()
                     });
                 let mut c = vec![cxx];
                 c.extend(flags.iter().cloned());
                 c
             }
+        }
+    }
+
+    /// Clang for MSVC on Windows (`--sanitize`): no `-fPIC` (it refuses it), and the MSVC linker's
+    /// own flags for import libraries and `.def` files.
+    pub fn is_msvc_clang(&self) -> bool {
+        cfg!(windows) && matches!(self, CCompiler::System { .. })
+    }
+
+    /// `-fPIC`, where the compiler takes it.
+    pub fn pic(&self) -> Vec<String> {
+        if self.is_msvc_clang() {
+            Vec::new()
+        } else {
+            vec!["-fPIC".into()]
+        }
+    }
+
+    /// The linker flag writing a DLL's import library to `path`.
+    pub fn implib_flag(&self, path: &Path) -> String {
+        if self.is_msvc_clang() {
+            format!("-Wl,/IMPLIB:{}", path.display())
+        } else {
+            format!("-Wl,--out-implib,{}", path.display())
+        }
+    }
+
+    /// The linker argument for a `.def` file listing what a DLL exports.
+    pub fn def_arg(&self, def: &Path) -> String {
+        if self.is_msvc_clang() {
+            format!("-Wl,/DEF:{}", def.display())
+        } else {
+            def.to_string_lossy().into_owned()
         }
     }
 
@@ -340,6 +380,9 @@ pub fn is_sanitize_flag(a: &str) -> bool {
 /// built with it), the system allocator (so ASan sees Python's objects too), and options that
 /// stop at the first error. Leak checking is off: Python keeps memory on purpose at exit.
 pub fn sanitize_env(python: &Path) -> Result<Vec<(String, String)>, BuildError> {
+    if cfg!(windows) {
+        return windows_sanitize_env();
+    }
     if cfg!(target_os = "macos") && hardened(python) {
         return Err(BuildError::new(
             format!(
@@ -430,6 +473,74 @@ pub fn sanitize_env(python: &Path) -> Result<Vec<(String, String)>, BuildError> 
     ])
 }
 
+/// clang for Windows: Visual Studio's (its LLVM component), else LLVM's own installation, else
+/// `clang` on PATH.
+fn windows_clang() -> Option<PathBuf> {
+    let vs = std::env::var_os("ProgramFiles(x86)").and_then(|pf| {
+        let vswhere = PathBuf::from(pf).join("Microsoft Visual Studio/Installer/vswhere.exe");
+        let cmd = vec![vswhere.to_string_lossy().into_owned()];
+        let out = run(
+            &cmd,
+            &[
+                "-latest",
+                "-products",
+                "*",
+                "-find",
+                "VC\\Tools\\Llvm\\x64\\bin\\clang.exe",
+            ],
+        )?;
+        out.lines().map(|l| PathBuf::from(l.trim())).find(|p| p.is_file())
+    });
+    let llvm = std::env::var_os("ProgramFiles")
+        .map(|pf| PathBuf::from(pf).join("LLVM").join("bin").join("clang.exe"))
+        .filter(|p| p.is_file());
+    let on_path = || {
+        let path = std::env::var_os("PATH")?;
+        std::env::split_paths(&path)
+            .map(|d| d.join("clang.exe"))
+            .find(|p| p.is_file())
+    };
+    vs.or(llvm).or_else(on_path)
+}
+
+/// Windows: the ASan runtime DLL's folder first on PATH (python.exe loads it with the first
+/// sanitized module), and the same options as elsewhere.
+fn windows_sanitize_env() -> Result<Vec<(String, String)>, BuildError> {
+    let missing = || {
+        BuildError::new(
+            "can't find clang's AddressSanitizer runtime (clang_rt.asan_dynamic-x86_64.dll)",
+            "--sanitize address",
+            "repair the clang install (Visual Studio Installer's \"C++ Clang Compiler for Windows\", or LLVM)",
+        )
+    };
+    let clang = windows_clang().ok_or_else(missing)?;
+    let cmd = vec![clang.to_string_lossy().into_owned()];
+    let resource = run(&cmd, &["-print-resource-dir"]).ok_or_else(missing)?;
+    let dir = PathBuf::from(resource.trim()).join("lib").join("windows");
+    // Visual Studio keeps the DLL beside clang.exe; LLVM in the resource folder.
+    let dll = "clang_rt.asan_dynamic-x86_64.dll";
+    let runtime = [dir, clang.parent().map(Path::to_path_buf).unwrap_or_default()]
+        .into_iter()
+        .find(|d| d.join(dll).is_file())
+        .ok_or_else(missing)?;
+    let mut paths = vec![runtime];
+    if let Some(p) = std::env::var_os("PATH") {
+        paths.extend(std::env::split_paths(&p));
+    }
+    let path = std::env::join_paths(paths).unwrap_or_default();
+    let mut options = "detect_leaks=0:halt_on_error=1:abort_on_error=0".to_string();
+    if let Ok(user) = std::env::var("ASAN_OPTIONS")
+        && !user.is_empty()
+    {
+        options = format!("{options}:{user}");
+    }
+    Ok(vec![
+        ("PATH".to_string(), path.to_string_lossy().into_owned()),
+        ("PYTHONMALLOC".to_string(), "malloc".to_string()),
+        ("ASAN_OPTIONS".to_string(), options),
+    ])
+}
+
 /// Is this Python (or the framework app it re-executes) signed with the hardened runtime?
 fn hardened(python: &Path) -> bool {
     let real = std::fs::canonicalize(python).unwrap_or_else(|_| python.to_path_buf());
@@ -464,10 +575,38 @@ pub fn c_compiler(
 ) -> Result<(CCompiler, Option<Windows>), BuildError> {
     if sanitize() {
         if cfg!(windows) {
-            return Err(BuildError::new(
-                "--sanitize isn't supported on Windows yet",
-                "--sanitize address",
-                "run it on Linux or macOS",
+            // Visual Studio's clang (or LLVM's) for MSVC, with the DLL C runtime: an
+            // instrumented DLL in an uninstrumented python.exe needs ASan's dynamic runtime.
+            if sanitizing(UNDEFINED) {
+                return Err(BuildError::new(
+                    "--sanitize undefined isn't available on Windows (clang has no UBSan runtime for DLLs there)",
+                    "--sanitize undefined",
+                    "use --sanitize address on Windows, and undefined on Linux or macOS",
+                ));
+            }
+            let Some(clang) = windows_clang() else {
+                return Err(BuildError::new(
+                    "--sanitize on Windows needs clang for MSVC; it wasn't found",
+                    "--sanitize address",
+                    "add \"C++ Clang Compiler for Windows\" in the Visual Studio Installer, or install LLVM \
+                     (`winget install LLVM.LLVM`), then run this again",
+                ));
+            };
+            let flags = [
+                "--target=x86_64-pc-windows-msvc",
+                "-fms-runtime-lib=dll",
+                "-fsanitize=address",
+                "-fno-omit-frame-pointer",
+                "-g",
+            ]
+            .map(String::from)
+            .to_vec();
+            return Ok((
+                CCompiler::System {
+                    command: clang.to_string_lossy().into_owned(),
+                    flags,
+                },
+                Some(Windows::Msvc),
             ));
         }
         let Some(CCompiler::System { command, .. }) = find_system_cc() else {

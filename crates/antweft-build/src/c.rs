@@ -439,7 +439,8 @@ fn shared_library(
     } else {
         tc.cc.command()
     };
-    cmd.extend(["-shared", "-fPIC"].map(String::from));
+    cmd.push("-shared".into());
+    cmd.extend(tc.cc.pic());
     cmd.extend(objs.iter().map(|o| o.to_string_lossy().into_owned()));
     cmd.extend(["-o".into(), fresh.to_string_lossy().into_owned()]);
     cmd.extend(crate::core::id_flags(name));
@@ -450,12 +451,12 @@ fn shared_library(
         // list every function the file defines, so Rust, Go and Python all find them.
         let def = build_dir.join(format!("{name}.def"));
         write_if_changed(&def, &def_file(m))?;
-        cmd.push(def.to_string_lossy().into_owned());
+        cmd.push(tc.cc.def_arg(&def));
     }
     if cfg!(windows) {
         // An import library beside it, so `-l<name>` links on Windows too.
         let implib = dest.with_file_name(format!("lib{name}.dll.a"));
-        cmd.push(format!("-Wl,--out-implib,{}", implib.display()));
+        cmd.push(tc.cc.implib_flag(&implib));
     }
     cmd.extend(extra.iter().cloned());
     // Not `<name>.lib`: on Windows that is an import library's name, which the linker may find.
@@ -526,7 +527,8 @@ fn compile_source(
     let cpp = is_cpp(src);
     let mut cmd = if cpp { tc.cc.cxx_command() } else { tc.cc.command() };
     let deps = build_dir.join(format!("{tag}.user.d"));
-    cmd.extend(["-c", "-O2", "-fPIC"].map(String::from));
+    cmd.extend(["-c", "-O2"].map(String::from));
+    cmd.extend(tc.cc.pic());
     if cpp {
         let text = std::fs::read_to_string(root.join(src)).unwrap_or_default();
         cmd.push(format!("-std={}", cpp_std(&text)));
@@ -622,7 +624,8 @@ fn cpp_class_wrappers(
     let obj = build_dir.join(format!("{tag}.classes.o"));
     let user = std::fs::read_to_string(root.join(&m.path)).unwrap_or_default();
     let mut cmd = tc.cc.cxx_command();
-    cmd.extend(["-c", "-O2", "-fPIC"].map(String::from));
+    cmd.extend(["-c", "-O2"].map(String::from));
+    cmd.extend(tc.cc.pic());
     cmd.push(format!("-std={}", cpp_std(&user)));
     cmd.extend(flags.iter().cloned());
     cmd.push(src.to_string_lossy().into_owned());
