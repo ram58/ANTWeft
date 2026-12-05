@@ -1103,10 +1103,15 @@ fn check_imports(py: &Python, built: &Built, modules: &[Module]) -> Result<(), B
         \x20   except BaseException as e:\n\
         \x20       bad[name] = f'{type(e).__name__}: {e}'\n\
         print(json.dumps(bad))\n";
-    let out = Command::new(&py.executable)
-        .args(["-I", "-c", SCRIPT])
-        .arg(&built.py_dir)
-        .args(&built.linked)
+    let mut cmd = Command::new(&py.executable);
+    cmd.args(["-I", "-c", SCRIPT]).arg(&built.py_dir).args(&built.linked);
+    // Sanitized modules load with the sanitizer's runtime, as `antweft run` starts Python.
+    if toolchain::sanitize()
+        && let Ok(env) = toolchain::sanitize_env(&py.executable)
+    {
+        cmd.envs(env);
+    }
+    let out = cmd
         .output()
         .map_err(|e| {
             BuildError::new(
