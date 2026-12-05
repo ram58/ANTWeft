@@ -394,7 +394,12 @@ pub(crate) fn build_c(
 /// skipped ones (Rust or Go may still call them), destructors and class functions.
 fn def_file(m: &antweft_core::Module) -> String {
     let mut fns: Vec<&antweft_core::Function> = m.functions.iter().collect();
-    let mut names: std::collections::BTreeSet<String> = m.skipped.iter().map(|s| s.name.clone()).collect();
+    // A C file's skipped functions are still its symbols; a C++ file's skipped members aren't.
+    let mut names: std::collections::BTreeSet<String> = if is_cpp(&m.path) {
+        Default::default()
+    } else {
+        m.skipped.iter().map(|s| s.name.clone()).collect()
+    };
     for c in &m.classes {
         fns.extend(
             c.constructor
@@ -446,7 +451,8 @@ fn shared_library(
     cmd.extend(crate::core::id_flags(name));
     // The C compiler's own target: `rust_target` is empty in a project with only C files.
     // C++ builds for MinGW (see `cxx_command`), which exports every function by itself.
-    if tc.windows == Some(crate::toolchain::Windows::Msvc) && !is_cpp(&m.path) {
+    // (clang for MSVC, under `--sanitize`, builds C++ for MSVC too: it needs the list as well.)
+    if tc.windows == Some(crate::toolchain::Windows::Msvc) && (!is_cpp(&m.path) || tc.cc.is_msvc_clang()) {
         // lld-link exports nothing that isn't `__declspec(dllexport)` (MinGW exports everything):
         // list every function the file defines, so Rust, Go and Python all find them.
         let def = build_dir.join(format!("{name}.def"));
