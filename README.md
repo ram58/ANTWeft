@@ -311,9 +311,12 @@ installed). [examples/08-ml-pipeline](examples/08-ml-pipeline) uses all three ki
   (`t.cpu()`).
 - **Records:** a fixed-size array field of two or more dimensions is a NumPy array (see "Data in more detail").
 - **Callbacks:** a Rust callback taking a view (`impl Fn(ArrayView2<f32>)`) gets a NumPy array, a copy it may keep.
-  A C callback's `const float *p, size_t n` pair is a list, as for a C function, and a Go callback's slice is a list.
-- **Not yet:** callbacks returning arrays (return a `Vec` or list), callbacks writing into an array, and arrays in
-  Wasm.
+  One taking `ArrayViewMut2<f32>` gets a copy too, and what Python leaves in it is copied back when it returns. One
+  returning an owned array (`impl Fn(i64) -> Array1<f32>`) takes whatever an array parameter takes, checked the same
+  way. A C callback's `const float *p, size_t n` pair is a list, as for a C function, and a Go callback's slice is a
+  list.
+- **Wasm:** Rust functions and methods taking views and returning arrays work under `--wasm` too (NumPy needed); see
+  "Running as Wasm".
 
 ### C outputs
 
@@ -662,8 +665,11 @@ with the same name, functions, records and enums, so the same `main.py` runs eit
   numbers, `bool` and strings cross, and a panic raises `antweft.GoPanic`. Go module folders, cgo and dependencies
   stay native-only for now.
 - **Library folders** and `[c.modules]` libraries build too: zig compiles every source.
-- **Not yet:** Rust `async fn`s and Go functions taking a context, dicts and sets, NumPy arrays, and records with
-  fixed-size array fields.
+- **NumPy arrays (Rust):** functions and methods taking `ArrayView*` and returning `Array*` work, and records with
+  fixed-size array fields: each array crosses as its shape and bytes, a copy. A function writing into an array
+  (`ArrayViewMut*`, `&mut [T]`) is left out with a note: the component's memory is its own, so return the array
+  instead. C and Go functions in Wasm keep to numbers, `bool` and strings.
+- **Not yet:** Rust `async fn`s and Go functions taking a context, dicts and sets, and callbacks taking arrays.
 - **Speed:** a call into Wasm costs about 15 µs, against tens of nanoseconds natively, so batch the work.
 
 ## 9. Using Antweft in CI and production
@@ -688,7 +694,10 @@ generated C code around every Rust, C, C++ and Go module, with AddressSanitizer 
 uses the system compiler (clang or gcc), then runs Python with the sanitizer's runtime. Out-of-bounds access, use after
 free, double free, signed overflow and other undefined behaviour stop the program with the file and line.
 
-- **Linux and macOS only.**
+- **Linux, macOS and Windows.** On Windows, `address` only, with clang for MSVC: Visual Studio's "C++ Clang Compiler
+  for Windows" component, or LLVM (`winget install LLVM.LLVM`). Python runs inside a small launcher Antweft builds
+  with AddressSanitizer (Windows can't load ASan's runtime into a running Python), and Go files are refused there
+  (cgo needs MinGW, the sanitizer MSVC).
 - **Not instrumented:** Rust code itself (that needs nightly Rust), and cgo's C.
 - **macOS:** use a Python without the hardened runtime (uv's or Homebrew's; python.org's has it) and point
   `ANTWEFT_PYTHON` at it. Antweft tells you if yours has it.
@@ -753,8 +762,8 @@ The same settings as environment variables win over the file:
 - **C++:** a C++ file needs a header (a library folder needs its `include/`, or a `[c.modules]` table). Not yet
   crossing: returned pointers or references to classes, `std::` types other than strings, vectors, and maps, and
   overloads after the first. In Wasm, C++ outputs and class parameters don't cross yet.
-- **Arrays:** CPU memory only: a GPU tensor is refused, so pass `t.cpu()`. Callbacks can't return arrays or write into
-  them, and arrays don't cross into Wasm yet.
+- **Arrays:** CPU memory only: a GPU tensor is refused, so pass `t.cpu()` (CUDA arrays aren't supported yet). In
+  Wasm, only Rust functions carry arrays, and none writes into one; Wasm callbacks don't take arrays.
 - **Wasm:** a narrower set of types than native code (see "Running as Wasm"); system libraries, Go module folders,
   cgo and Go dependencies stay native-only.
 - **Crate folders:** their own `[profile]` and `[patch]` sections don't apply.
@@ -764,7 +773,8 @@ The same settings as environment variables win over the file:
   instead of shared, so other threads can't change them mid-call.
 - **Packages:** wheels only, no single-file executable; a wheel is built on the platform it's for (`--ci` does that
   for you on GitHub).
-- **Windows:** `--sanitize` isn't available. Callbacks cost more there (within 2.5x of PyO3, against 2x elsewhere).
+- **Windows:** `--sanitize undefined` isn't available (`address` is), nor `--sanitize` with Go files. Callbacks cost
+  more there (within 2.5x of PyO3, against 2x elsewhere).
   The first run without Visual Studio takes 1–4 minutes (zig builds its Windows C runtime once; see
   [First run](#7-first-run-by-platform)).
 - **Memory on Linux with many threads:** glibc gives each thread its own memory pool and keeps memory freed there,

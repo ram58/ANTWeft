@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+### Arrays
+- **Rust callbacks return arrays and write into them:** `impl Fn(..) -> Array1<f32>` takes what Python returns
+  (checked like an array argument); `impl Fn(ArrayViewMut2<f32>)` gets a copy, and what Python leaves in it goes back.
+- **Arrays in Wasm (Rust):** functions and methods taking `ArrayView*` and returning `Array*`, and records with
+  fixed-size array fields, work under `--wasm`. A function writing into an array is left out with why.
+
+### Sanitizers
+- **`--sanitize address` on Windows**, with clang for MSVC (Visual Studio's or LLVM's): Python runs in a launcher
+  built with AddressSanitizer, so a heap overflow in C or C++ is reported with its file and line, as on Linux and
+  macOS. `undefined` and Go files are refused there with why.
+- **The build's import check loads sanitized modules with the sanitizer's runtime** (before, on Linux, it passed
+  without loading them).
+
 ## 0.1.2 (4 December 2026)
 
 ### Crate folders and eject
