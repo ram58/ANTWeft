@@ -390,7 +390,12 @@ fn exec_python(
         .map(|out| antweft_build::asan_launcher_path(&out.join("build")))
         .filter(|l| antweft_build::toolchain::sanitize() && cfg!(windows) && l.is_file());
     let mut cmd = Command::new(launcher.as_deref().unwrap_or(python));
-    cmd.arg("-X").arg("faulthandler").arg(file).args(args);
+    // Not with ASan on Windows: it maps its shadow memory by catching access violations, which
+    // faulthandler would report as crashes.
+    if launcher.is_none() {
+        cmd.arg("-X").arg("faulthandler");
+    }
+    cmd.arg(file).args(args);
     if antweft_build::toolchain::sanitize() {
         match antweft_build::toolchain::sanitize_env(python) {
             Ok(env) => {

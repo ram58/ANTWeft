@@ -530,7 +530,23 @@ pub fn windows_asan_runtime() -> Result<PathBuf, BuildError> {
 /// same options as elsewhere.
 fn windows_sanitize_env(python: &Path) -> Result<Vec<(String, String)>, BuildError> {
     let runtime = windows_asan_runtime()?;
-    let mut paths = vec![runtime.parent().map(Path::to_path_buf).unwrap_or_default()];
+    // Python's own folder, where `python3XY.dll` is: a virtual environment's `pyvenv.cfg`
+    // names it as `home`.
+    let dir = python.parent().map(Path::to_path_buf).unwrap_or_default();
+    let home = [
+        dir.join("pyvenv.cfg"),
+        dir.parent().map(|d| d.join("pyvenv.cfg")).unwrap_or_default(),
+    ]
+    .iter()
+    .find_map(|cfg| {
+        let text = std::fs::read_to_string(cfg).ok()?;
+        text.lines().find_map(|l| {
+            let (k, v) = l.split_once('=')?;
+            (k.trim() == "home").then(|| PathBuf::from(v.trim()))
+        })
+    })
+    .unwrap_or(dir);
+    let mut paths = vec![runtime.parent().map(Path::to_path_buf).unwrap_or_default(), home];
     if let Some(p) = std::env::var_os("PATH") {
         paths.extend(std::env::split_paths(&p));
     }

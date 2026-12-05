@@ -1114,7 +1114,8 @@ fn copy_if_changed(file: &Path, dir: &Path) -> Result<(), BuildError> {
 /// runtime after the process has started allocating, so it must be there from the start; the
 /// launcher then runs the real Python (named by `ANTWEFT_REAL_PYTHON`) through its embedding
 /// API, so its standard library, virtual environment and `sys.executable` are the real one's.
-/// Python's DLLs are copied beside it, where Windows looks first.
+/// It loads `python3XY.dll` from Python's own folder (on PATH, see `sanitize_env`): Python finds
+/// its standard library from where that DLL is.
 pub fn asan_launcher_path(build_dir: &Path) -> PathBuf {
     build_dir.join("python-asan.exe")
 }
@@ -1150,15 +1151,6 @@ fail:
 "#;
     let src = build_dir.join("python-asan.c");
     write_if_changed(&src, LAUNCHER)?;
-    // Python's DLLs (python3XY.dll, the C runtime it ships) beside the launcher.
-    if let Ok(entries) = std::fs::read_dir(&py.base_prefix) {
-        for e in entries.flatten() {
-            let p = e.path();
-            if p.extension().is_some_and(|x| x.eq_ignore_ascii_case("dll")) {
-                copy_if_changed(&p, build_dir)?;
-            }
-        }
-    }
     let exe = asan_launcher_path(build_dir);
     let t = if py.gil_disabled { "t" } else { "" };
     let lib = py
